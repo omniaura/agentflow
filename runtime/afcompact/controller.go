@@ -138,7 +138,6 @@ func NewController(cfg ContextConfig) *Controller {
 		state:           state,
 		adapter:         adapter,
 		recoveryAdapter: recoveryAdapter,
-		baseLenInit:     state.BaseLen > 0,
 	}
 }
 
@@ -215,6 +214,10 @@ func (c *Controller) recoverOnce(ctx context.Context, messages []afagent.Message
 			limitUpdated = ApplyRejectedContextLimit(&c.state.Limits, window, c.cfg.Budget.DefaultReservedOutput)
 		}
 	}
+	// Clear any prior async fold mapping so deterministic emergency fallback
+	// cannot replay a stale marker remap from an earlier proactive fold.
+	c.async.AppliedEnd = 0
+	c.async.AppliedPrefix = -1
 	next, changed := RecoverContextOnce(ctx, &c.state.EmergencyAttempted, &c.async, messages, turn, AsyncOptions[afagent.Message]{
 		Compactor: c.cfg.Summarizer,
 		Emit:      c.cfg.OnEvent,
@@ -222,7 +225,11 @@ func (c *Controller) recoverOnce(ctx context.Context, messages []afagent.Message
 		Config:    c.cfg.Proactive,
 	}, c.cfg.Emergency)
 	if changed {
-		c.state.PrefixMarker = c.async.RemapMarker(c.state.PrefixMarker)
+		if c.async.AppliedEnd > 0 {
+			c.state.PrefixMarker = c.async.RemapMarker(c.state.PrefixMarker)
+		} else {
+			c.state.PrefixMarker = min(c.state.PrefixMarker, max(0, len(next)-1))
+		}
 		c.state.BaseLen = len(next)
 		c.state.ContextCompactions++
 		c.resetObserved()
@@ -298,6 +305,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 
 		check := c.checkBudget(messages, sysChars, turnTools)
 
+		messagesChanged := false
 		// Proactive background/blocking snapshot compaction.
 		if c.cfg.EnableProactive && c.cfg.Summarizer != nil && check.InputBudgetChars > 0 {
 			started := time.Now()
@@ -309,6 +317,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			})
 			if changed && err == nil {
 				messages = next
+				messagesChanged = true
 				c.state.PrefixMarker = c.async.RemapMarker(c.state.PrefixMarker)
 				c.state.BaseLen = c.async.RemapMarker(c.state.BaseLen)
 				c.state.ContextCompactions++
@@ -339,6 +348,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			})
 			if outcome.Changed {
 				messages = outcome.Messages
+				messagesChanged = true
 				c.state.ContextCompactions++
 				c.resetObserved()
 				if c.cfg.OnCompact != nil {
@@ -352,6 +362,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 		if check.Action == BudgetExceeded && c.cfg.EnableRecover && c.cfg.Summarizer != nil {
 			if recovered, ok := c.recoverOnce(ctx, messages, turn, nil); ok {
 				messages = recovered
+				messagesChanged = true
 				check = c.checkBudget(messages, sysChars, turnTools)
 			}
 		}
@@ -377,7 +388,16 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 					Content: prompt,
 					Source:  afagent.SourceLoop,
 				})
+				messagesChanged = true
 			}
+		}
+
+		// If messages changed during compaction or synthesis, invalidate the
+		// pre-compaction ToolsForTurn cache so the loop resolves tools from the
+		// final turn messages.
+		if messagesChanged {
+			c.cachedTurn = 0
+			c.cachedTools = nil
 		}
 
 		c.lastRequestChars = c.messageChars(messages, sysChars)

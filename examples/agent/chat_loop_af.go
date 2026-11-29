@@ -128,7 +128,7 @@ func (a *ChatLoopAgent) Run(ctx context.Context, messages ...afagent.Message) (a
 		} else if stall < 0 {
 			stall = 0
 		}
-		if a.FirstOutputBudget != nil {
+		if a.FirstChunkTimeout >= 0 && a.FirstOutputBudget != nil {
 			model = afmodel.WatchdogFunc(model, a.FirstOutputBudget, stall)
 		} else {
 			model = afmodel.Watchdog(model, firstChunk, stall)

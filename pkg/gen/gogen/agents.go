@@ -232,7 +232,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 			buf.WriteString("model := a.Model\nif model != nil {\n")
 			fmt.Fprintf(buf, "firstChunk := a.FirstChunkTimeout\nif firstChunk == 0 {\nfirstChunk = %s\n} else if firstChunk < 0 {\nfirstChunk = 0\n}\n", goDuration(a.WatchdogFirstChunk))
 			fmt.Fprintf(buf, "stall := a.StallTimeout\nif stall == 0 {\nstall = %s\n} else if stall < 0 {\nstall = 0\n}\n", goDuration(a.WatchdogStall))
-			buf.WriteString("if a.FirstOutputBudget != nil {\nmodel = afmodel.WatchdogFunc(model, a.FirstOutputBudget, stall)\n} else {\nmodel = afmodel.Watchdog(model, firstChunk, stall)\n}\n}\n")
+			buf.WriteString("if a.FirstChunkTimeout >= 0 && a.FirstOutputBudget != nil {\nmodel = afmodel.WatchdogFunc(model, a.FirstOutputBudget, stall)\n} else {\nmodel = afmodel.Watchdog(model, firstChunk, stall)\n}\n}\n")
 		}
 		declaredDispatch := "nil"
 		if len(tools) > 0 {
