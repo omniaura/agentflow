@@ -185,9 +185,19 @@ func IsUnstructuredContextRejectionError(err error, requestChars int) bool {
 	msg := ""
 	if me.Err != nil {
 		msg = strings.TrimSpace(me.Err.Error())
-		if strings.HasSuffix(msg, "400 Bad Request") || msg == "400" {
+		if isStatusOnly400(msg) {
 			msg = ""
 		}
 	}
 	return IsUnstructuredContextRejection(me.Status, raw, "", msg, requestChars, DefaultUnstructuredContextRecoveryMinChars)
+}
+
+func isStatusOnly400(msg string) bool {
+	if msg == "400" || msg == "400 Bad Request" || msg == "HTTP 400 Bad Request" {
+		return true
+	}
+	if (strings.HasPrefix(msg, "POST ") || strings.HasPrefix(msg, "GET ")) && strings.HasSuffix(msg, `": 400 Bad Request`) {
+		return true
+	}
+	return false
 }

@@ -207,4 +207,14 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 	if !IsContextOverflow(whitespaceInnerWrap) {
 		t.Fatal("whitespace-only inner RawJSON must fall back to outer overflow payload")
 	}
+
+	// Diagnostic error ending in "400 Bad Request" without RawJSON must not be classified as bodyless.
+	diagnostic400 := &afagent.ModelError{Status: 400, Err: errors.New("invalid tool schema: 400 Bad Request")}
+	if IsUnstructuredContextRejectionError(diagnostic400, DefaultUnstructuredContextRecoveryMinChars) {
+		t.Fatal("diagnostic 400 message must not be treated as bodyless")
+	}
+	transport400 := &afagent.ModelError{Status: 400, Err: errors.New(`POST "https://api.openai.com/v1/chat/completions": 400 Bad Request`)}
+	if !IsUnstructuredContextRejectionError(transport400, DefaultUnstructuredContextRecoveryMinChars) {
+		t.Fatal("bodyless HTTP transport 400 must be recognized on huge requests")
+	}
 }

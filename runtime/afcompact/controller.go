@@ -1,9 +1,10 @@
 package afcompact
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/omniaura/agentflow/runtime/afagent"
@@ -94,7 +95,7 @@ type Controller struct {
 	adapter             Adapter[afagent.Message]
 	recoveryAdapter     Adapter[afagent.Message]
 	async               AsyncCompactor[afagent.Message]
-	lastObservedHashes  [][32]byte
+	lastObservedPrefix  []afagent.Message
 	lastRequestChars    int
 	lastEffectiveReq    afagent.Request
 	hasLastEffectiveReq bool
@@ -237,43 +238,42 @@ func (c *Controller) messageChars(messages []afagent.Message, systemChars int) i
 func (c *Controller) resetObserved() {
 	c.state.LastPromptTokens = 0
 	c.state.CharsSincePrompt = 0
-	c.lastObservedHashes = nil
+	c.lastObservedPrefix = nil
 }
 
-func (c *Controller) hashMessage(m afagent.Message) ([32]byte, bool) {
-	if c.adapter.MarshalMessage != nil {
-		b, err := c.adapter.MarshalMessage(m)
-		if err != nil {
-			return [32]byte{}, false
+func messagesEqual(a, b afagent.Message) bool {
+	if a.Role != b.Role || a.Content != b.Content || a.ToolCallID != b.ToolCallID || a.IsError != b.IsError || a.Source != b.Source {
+		return false
+	}
+	if len(a.ToolCalls) != len(b.ToolCalls) || len(a.Parts) != len(b.Parts) {
+		return false
+	}
+	for i := range a.ToolCalls {
+		if a.ToolCalls[i] != b.ToolCalls[i] {
+			return false
 		}
-		return sha256.Sum256(b), true
 	}
-	b, err := json.Marshal(m)
-	if err != nil {
-		return [32]byte{}, false
-	}
-	return sha256.Sum256(b), true
-}
-
-func (c *Controller) hashMessages(messages []afagent.Message) [][32]byte {
-	hashes := make([][32]byte, len(messages))
-	for i, m := range messages {
-		h, ok := c.hashMessage(m)
-		if !ok {
-			return nil
+	for i := range a.Parts {
+		pa, pb := a.Parts[i], b.Parts[i]
+		if pa.Kind != pb.Kind || pa.Text != pb.Text || pa.URL != pb.URL || pa.MIMEType != pb.MIMEType || pa.Filename != pb.Filename || pa.EstimatedTokens != pb.EstimatedTokens || !bytes.Equal(pa.Data, pb.Data) {
+			return false
 		}
-		hashes[i] = h
 	}
-	return hashes
+	if (a.Native == nil) != (b.Native == nil) {
+		return false
+	}
+	if a.Native != nil && (a.Native.Provider != b.Native.Provider || !bytes.Equal(a.Native.Data, b.Native.Data)) {
+		return false
+	}
+	return true
 }
 
 func (c *Controller) prefixMatchesObserved(messages []afagent.Message) bool {
-	if len(messages) < len(c.lastObservedHashes) {
+	if len(messages) < len(c.lastObservedPrefix) {
 		return false
 	}
-	for i, want := range c.lastObservedHashes {
-		got, ok := c.hashMessage(messages[i])
-		if !ok || got != want {
+	for i := range c.lastObservedPrefix {
+		if !messagesEqual(messages[i], c.lastObservedPrefix[i]) {
 			return false
 		}
 	}
@@ -382,9 +382,9 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			c.state.BaseLen = len(messages)
 		}
 
-		if len(c.lastObservedHashes) > 0 {
+		if len(c.lastObservedPrefix) > 0 {
 			if c.prefixMatchesObserved(messages) && c.adapter.Size != nil {
-				c.state.CharsSincePrompt = c.adapter.Size(messages[len(c.lastObservedHashes):])
+				c.state.CharsSincePrompt = c.adapter.Size(messages[len(c.lastObservedPrefix):])
 			} else {
 				c.resetObserved()
 			}
@@ -549,7 +549,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			if err == nil && resp.Usage.InputTokens > 0 {
 				c.state.LastPromptTokens = int64(resp.Usage.InputTokens)
 				c.state.CharsSincePrompt = 0
-				c.lastObservedHashes = c.hashMessages(req.Messages)
+				c.lastObservedPrefix = slices.Clone(req.Messages)
 			}
 			return resp, err
 		})
