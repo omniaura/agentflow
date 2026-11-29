@@ -461,10 +461,12 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			}
 			// Keep working with tools while a background snapshot fold is
 			// distilling, as long as the full with-tools prompt remains below
-			// the blocking watermark and synthesis was not already forced.
-			if !c.state.SynthesisForced && c.async.Pending() && check.MessageChars+check.ToolSchemaChars < blockingThreshold {
+			// the blocking watermark, budget is not already exceeded, and
+			// synthesis was not already forced.
+			if !c.state.SynthesisForced && c.async.Pending() && check.Action != BudgetExceeded && check.MessageChars+check.ToolSchemaChars < blockingThreshold {
 				check.Action = BudgetContinue
 				check.ToolsDisabled = false
+				check.EstimatedInputChars = check.MessageChars + check.ToolSchemaChars
 			}
 		}
 
