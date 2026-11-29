@@ -725,7 +725,12 @@ func (c *Compactor) BeforeTurn(ctx context.Context, turn int, msgs []afagent.Mes
 		return msgs, nil
 	}
 	keepResults, keepMessages, head := or(c.KeepResults, 4), or(c.KeepMessages, 6), or(c.Head, 200)
-	prefix := max(c.PreservePrefix, 0)
+	prefix := min(max(c.PreservePrefix, 0), len(msgs))
+	// Never split an assistant tool-call message in the preserved prefix from
+	// its matching tool results across any compaction stage.
+	for prefix > 0 && prefix < len(msgs) && msgs[prefix].Role == afagent.Tool {
+		prefix++
+	}
 	compacted := msgs
 	try := func(stage string, next []afagent.Message) {
 		if after := c.estimate(next); after < size {

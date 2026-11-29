@@ -130,7 +130,10 @@ func sanitizeSchemaMapListBounds(list []map[string]any) ([]map[string]any, bool)
 func boundOutOfRange(v any) bool {
 	switch n := v.(type) {
 	case float64:
-		return math.Abs(n) > MaxSafeNumericBound
+		return math.IsNaN(n) || math.IsInf(n, 0) || math.Abs(n) > MaxSafeNumericBound
+	case float32:
+		f := float64(n)
+		return math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) > MaxSafeNumericBound
 	case int:
 		return int64(n) > MaxSafeNumericBound || int64(n) < -MaxSafeNumericBound
 	case int64:
@@ -141,7 +144,10 @@ func boundOutOfRange(v any) bool {
 		return n > MaxSafeNumericBound
 	case json.Number:
 		r, ok := new(big.Rat).SetString(string(n))
-		return ok && new(big.Rat).Abs(r).Cmp(new(big.Rat).SetInt64(MaxSafeNumericBound)) > 0
+		if !ok {
+			return true
+		}
+		return new(big.Rat).Abs(r).Cmp(new(big.Rat).SetInt64(MaxSafeNumericBound)) > 0
 	}
 	return false
 }

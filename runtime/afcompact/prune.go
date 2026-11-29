@@ -59,7 +59,7 @@ func PruneTools(msgs []afagent.Message, match func(toolName string) bool, keepLa
 		}
 		rawText, hasTextParts := toolMessageText(m)
 		next := summarize(toolName, rawText)
-		if !hasTextParts && next == m.Content {
+		if next == rawText {
 			continue
 		}
 		if out == nil {

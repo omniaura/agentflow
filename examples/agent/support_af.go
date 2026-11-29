@@ -269,6 +269,9 @@ func (a *SupportAgent) AsTool(system *Support) func(ctx context.Context, task st
 		if err != nil {
 			return "", err
 		}
+		if res.StopReason != "" {
+			return "", fmt.Errorf("agent stopped: %s", res.StopReason)
+		}
 		return res.Final, nil
 	}
 }
@@ -797,6 +800,9 @@ func (a *TrackerAgent) AsTool(system *Support) func(ctx context.Context, task st
 		if err != nil {
 			return "", err
 		}
+		if res.StopReason != "" {
+			return "", fmt.Errorf("agent stopped: %s", res.StopReason)
+		}
 		return res.Final, nil
 	}
 }
@@ -1004,6 +1010,9 @@ func (a *ConciergeAgent) AsTool(system *Support) func(ctx context.Context, task 
 		if err != nil {
 			return "", err
 		}
+		if res.StopReason != "" {
+			return "", fmt.Errorf("agent stopped: %s", res.StopReason)
+		}
 		return res.Final, nil
 	}
 }
@@ -1206,6 +1215,9 @@ func (a *CoordinatorAgent) AsTool(system *Support) func(ctx context.Context, tas
 		res, err := a.Run(ctx, system, afagent.Message{Role: afagent.User, Content: task})
 		if err != nil {
 			return "", err
+		}
+		if res.StopReason != "" {
+			return "", fmt.Errorf("agent stopped: %s", res.StopReason)
 		}
 		return res.Final, nil
 	}

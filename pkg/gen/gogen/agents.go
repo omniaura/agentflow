@@ -247,10 +247,10 @@ func genAgentAsTool(buf *bytes.Buffer, a *decl.Agent, name, system string, retur
 		buf.WriteString(", the\n// decoded output as JSON")
 	}
 	buf.WriteString(".\n")
-	fmt.Fprintf(buf, "func (a *%sAgent) AsTool(%s) func(ctx context.Context, task string) (string, error) {\nreturn func(ctx context.Context, task string) (string, error) {\nctx, err := afagent.Nest(ctx)\nif err != nil {\nreturn \"\", err\n}\nres, err := a.Run(ctx, %safagent.Message{Role: afagent.User, Content: task})\nif err != nil {\nreturn \"\", err\n}\n", name, param, arg)
+	imports["fmt"] = true
+	fmt.Fprintf(buf, "func (a *%sAgent) AsTool(%s) func(ctx context.Context, task string) (string, error) {\nreturn func(ctx context.Context, task string) (string, error) {\nctx, err := afagent.Nest(ctx)\nif err != nil {\nreturn \"\", err\n}\nres, err := a.Run(ctx, %safagent.Message{Role: afagent.User, Content: task})\nif err != nil {\nreturn \"\", err\n}\nif res.StopReason != \"\" {\nreturn \"\", fmt.Errorf(\"agent stopped: %%s\", res.StopReason)\n}\n", name, param, arg)
 	if returns != nil {
-		imports["fmt"] = true
-		buf.WriteString("if res.StopReason != \"\" {\nreturn \"\", fmt.Errorf(\"agent stopped: %s\", res.StopReason)\n}\nb, err := json.Marshal(res.Output)\n")
+		buf.WriteString("b, err := json.Marshal(res.Output)\n")
 	}
 	fmt.Fprintf(buf, "return %s\n}\n}\n\n", answer)
 }

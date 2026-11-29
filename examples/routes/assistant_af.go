@@ -432,6 +432,9 @@ func (a *NotesAgent) AsTool(system *NotesAssistant) func(ctx context.Context, ta
 		if err != nil {
 			return "", err
 		}
+		if res.StopReason != "" {
+			return "", fmt.Errorf("agent stopped: %s", res.StopReason)
+		}
 		return res.Final, nil
 	}
 }

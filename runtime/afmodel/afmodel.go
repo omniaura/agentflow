@@ -222,8 +222,17 @@ func Watchdog(m afagent.Model, firstChunkTimeout, stallTimeout time.Duration) af
 		}
 
 		done := make(chan struct{})
+		var stopOnce sync.Once
 		var reason atomic.Int32 // 1 = first chunk, 2 = stall
 		var wg sync.WaitGroup
+		stopWatchdog := func() {
+			stopOnce.Do(func() {
+				cancel()
+				close(done)
+				wg.Wait()
+			})
+		}
+		defer stopWatchdog()
 		wg.Go(func() {
 			var timer *time.Timer
 			var timerCh <-chan time.Time
@@ -249,12 +258,15 @@ func Watchdog(m afagent.Model, firstChunkTimeout, stallTimeout time.Duration) af
 				select {
 				case <-done:
 					return
-				case <-ctx.Done():
+				case <-callCtx.Done():
 					return
 				case <-activity:
 					seen = true
 					resetTimer(stallTimeout)
 				case <-timerCh:
+					if ctx.Err() != nil {
+						return
+					}
 					// Prioritize any activity queued concurrently with timer expiry.
 					select {
 					case <-activity:
@@ -275,10 +287,9 @@ func Watchdog(m afagent.Model, firstChunkTimeout, stallTimeout time.Duration) af
 		})
 
 		resp, err := m.Complete(callCtx, req)
-		close(done)
-		wg.Wait()
-		if err == nil {
-			return resp, nil
+		stopWatchdog()
+		if err == nil || ctx.Err() != nil {
+			return resp, err
 		}
 		switch reason.Load() {
 		case 1:

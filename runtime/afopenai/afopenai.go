@@ -87,6 +87,7 @@ func (m *Model) Complete(ctx context.Context, req afagent.Request) (afagent.Resp
 			}
 		}
 	}
+	defer finishReasoning()
 	for stream.Next() {
 		chunk := stream.Current()
 		if !acc.AddChunk(chunk) {
