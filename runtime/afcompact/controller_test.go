@@ -2,6 +2,7 @@ package afcompact_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -476,5 +477,257 @@ func TestControllerHostRecoverReceivesEffectiveSynthesisRequest(t *testing.T) {
 	}
 	if !seenReq.NoToolCalls || len(seenReq.Tools) != 0 {
 		t.Fatalf("expected effective request with NoToolCalls=true and omitted tools, got NoToolCalls=%v tools=%d", seenReq.NoToolCalls, len(seenReq.Tools))
+	}
+}
+
+func TestControllerDefersMidTurnMicrocompactWhileProactiveFoldingActive(t *testing.T) {
+	// With both EnableCompact and EnableProactive + Summarizer, crossing 70%
+	// should not microcompact the prefix before proactive folding handles the
+	// 75%-90% band.
+	calls := 0
+	var seenMsgs [][]afagent.Message
+	loop := afagent.Loop{
+		Model: afagent.ModelFunc(func(_ context.Context, req afagent.Request) (afagent.Response, error) {
+			calls++
+			seenMsgs = append(seenMsgs, req.Messages)
+			if calls <= 4 {
+				return afagent.Response{
+					Message: afagent.Message{
+						Role:      afagent.Assistant,
+						ToolCalls: []afagent.ToolCall{{ID: "c" + string(rune('0'+calls)), Name: "search", Arguments: `{"n":` + string(rune('0'+calls)) + `}`}},
+					},
+				}, nil
+			}
+			return afagent.Response{Message: afagent.Message{Role: afagent.Assistant, Content: "done"}}, nil
+		}),
+		Tools: []afagent.ToolSpec{{Name: "search", Schema: []byte(`{"type":"object"}`)}},
+		Dispatch: func(_ context.Context, _ afagent.ToolCall) (string, error) {
+			return strings.Repeat("r", 3000), nil
+		},
+	}
+	summarizer := &stubSummarizer{summary: "folded earlier search rounds"}
+	var events []afcompact.TurnEvent
+	// 3600-token window, MaxOutput 600 -> 3000 available = 12000 chars.
+	// 70% = 8400, 75% = 9000, 90% = 10800.
+	// Round 3 result pushes total to ~9300 (starts proactive fold, stays below 90%).
+	// Round 4 pushes past 90% blocking -> applies folded snapshot with summarizer.
+	ctrl := afcompact.NewController(afcompact.ContextConfig{
+		Limits:          afcompact.ModelLimits{MaxInputTokens: 3600, MaxOutputTokens: 600},
+		EnableBudget:    true,
+		EnableCompact:   true,
+		EnableProactive: true,
+		Summarizer:      summarizer,
+		OnEvent:         func(ev afcompact.TurnEvent) { events = append(events, ev) },
+	})
+	defer ctrl.Close()
+	ctrl.WrapLoop(&loop)
+
+	res, err := loop.Run(context.Background(), []afagent.Message{{Role: afagent.User, Content: "research"}})
+	if err != nil || res.Final != "done" {
+		t.Fatalf("run failed: err=%v final=%q", err, res.Final)
+	}
+	if summarizer.calls == 0 {
+		t.Fatalf("expected proactive fold summarizer to run instead of premature mid-turn microcompact; events=%+v", events)
+	}
+	sawFoldCompleted := false
+	for _, ev := range events {
+		if ev.Stage == afcompact.StageFold && ev.Phase == afcompact.PhaseCompleted {
+			sawFoldCompleted = true
+		}
+	}
+	if !sawFoldCompleted {
+		t.Fatalf("expected StageFold:PhaseCompleted event, got %+v", events)
+	}
+}
+
+func TestControllerUnpinnedCustomRetainStillPreservesLatestUser(t *testing.T) {
+	// Custom adapter with no Pinned predicate whose Retain keeps only an older
+	// user turn must still preserve the latest user request during recovery.
+	baseAd := afcompact.MessageAdapter(afcompact.MessageAdapterConfig{KeepRounds: 2})
+	baseAd.Pinned = nil
+	baseAd.Retain = func(msgs []afagent.Message) []afagent.Message {
+		if len(msgs) > 0 {
+			return []afagent.Message{msgs[0]}
+		}
+		return nil
+	}
+	var seenMsgs []afagent.Message
+	calls := 0
+	loop := afagent.Loop{
+		Model: afagent.ModelFunc(func(_ context.Context, req afagent.Request) (afagent.Response, error) {
+			calls++
+			if calls == 1 {
+				return afagent.Response{}, &afagent.ModelError{Status: 400, Err: errors.New("prompt is too long")}
+			}
+			seenMsgs = req.Messages
+			return afagent.Response{Message: afagent.Message{Role: afagent.Assistant, Content: "ok"}}, nil
+		}),
+	}
+	ctrl := afcompact.NewController(afcompact.ContextConfig{
+		Adapter:       &baseAd,
+		Summarizer:    &stubSummarizer{summary: "summary"},
+		EnableRecover: true,
+		IsOverflow:    func(error) bool { return true },
+	})
+	defer ctrl.Close()
+	ctrl.WrapLoop(&loop)
+
+	res, err := loop.Run(context.Background(), []afagent.Message{
+		{Role: afagent.User, Content: "older user message"},
+		{Role: afagent.Assistant, Content: strings.Repeat("long reply ", 300)},
+		{Role: afagent.User, Content: "latest request must survive"},
+	})
+	if err != nil || res.Final != "ok" {
+		t.Fatalf("run failed: err=%v final=%q", err, res.Final)
+	}
+	found := false
+	for _, m := range seenMsgs {
+		if m.Role == afagent.User && m.Content == "latest request must survive" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("latest user request dropped when unpinned custom Retain kept an older user message: %+v", seenMsgs)
+	}
+}
+
+type blockingSummarizer struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingSummarizer) SummarizeTurn(ctx context.Context, _ string) (string, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		return "summary", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func TestControllerPendingFoldUsesWithToolsSizeForBlockingThreshold(t *testing.T) {
+	// Window 3600, MaxOutput 600 -> 3000 available tokens = 12000 chars.
+	// 75% proactive = 9000, 85% synthesis = 10200, 90% blocking = 10800.
+	// Tool schema is ~2020 chars.
+	// After round 3, messages ~7350 + tools ~2020 = ~9370 (>= 9000 proactive -> starts pending fold on turn 4).
+	// After round 4, messages ~9400 (< 10800 alone!) + tools ~2020 = ~11420 (>= 10800 blocking!).
+	// Because with-tools size crosses blockingThreshold, pending fold must NOT
+	// rewrite BudgetForceSynthesis back to BudgetContinue with tools attached.
+	sum := &blockingSummarizer{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	defer close(sum.release)
+
+	calls := 0
+	var synthesisReq *afagent.Request
+	loop := afagent.Loop{
+		Model: afagent.ModelFunc(func(_ context.Context, req afagent.Request) (afagent.Response, error) {
+			calls++
+			if req.NoToolCalls {
+				cp := req
+				synthesisReq = &cp
+				return afagent.Response{Message: afagent.Message{Role: afagent.Assistant, Content: "synthesized"}}, nil
+			}
+			if calls == 4 {
+				// Let background summarizer start before round 5 check.
+				select {
+				case <-sum.started:
+				case <-time.After(2 * time.Second):
+					t.Error("proactive summarizer did not start on turn 4")
+				}
+			}
+			if calls <= 5 {
+				return afagent.Response{
+					Message: afagent.Message{
+						Role:      afagent.Assistant,
+						ToolCalls: []afagent.ToolCall{{ID: "c" + string(rune('0'+calls)), Name: "search", Arguments: `{"n":` + string(rune('0'+calls)) + `}`}},
+					},
+				}, nil
+			}
+			return afagent.Response{Message: afagent.Message{Role: afagent.Assistant, Content: "unexpected tool loop finish"}}, nil
+		}),
+		Tools: []afagent.ToolSpec{
+			{Name: "search", Description: strings.Repeat("d", 1950), Schema: []byte(`{"type":"object"}`)},
+		},
+		OmitToolsWhenNoToolCalls: true,
+		Dispatch: func(_ context.Context, _ afagent.ToolCall) (string, error) {
+			if calls <= 3 {
+				return strings.Repeat("r", 2400), nil
+			}
+			return strings.Repeat("r", 2000), nil
+		},
+	}
+
+	state := &afcompact.RunState{}
+	ctrl := afcompact.NewController(afcompact.ContextConfig{
+		Limits:          afcompact.ModelLimits{MaxInputTokens: 3600, MaxOutputTokens: 600},
+		EnableBudget:    true,
+		EnableProactive: true,
+		Proactive: afcompact.AsyncConfig{
+			FoldTimeout: 20 * time.Millisecond,
+		},
+		Summarizer: sum,
+		State:      state,
+	})
+	defer ctrl.Close()
+	ctrl.WrapLoop(&loop)
+
+	res, err := loop.Run(context.Background(), []afagent.Message{{Role: afagent.User, Content: "research"}})
+	if err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if !state.SynthesisForced || synthesisReq == nil {
+		t.Fatalf("expected forced synthesis once messages+tools crossed blocking threshold; state=%+v final=%q", state, res.Final)
+	}
+}
+
+func TestControllerProactiveFoldMarshalErrorDoesNotAbortTurn(t *testing.T) {
+	// If the adapter's MarshalMessage fails while preparing a proactive fold
+	// snapshot, BeforeTurn must not abort the run when ctx is still active;
+	// mid-turn compaction or normal execution should proceed.
+	baseAd := afcompact.MessageAdapter(afcompact.MessageAdapterConfig{KeepRounds: 2})
+	baseAd.MarshalMessage = func(afagent.Message) (json.RawMessage, error) {
+		return nil, errors.New("marshal boom")
+	}
+	calls := 0
+	loop := afagent.Loop{
+		Model: afagent.ModelFunc(func(_ context.Context, _ afagent.Request) (afagent.Response, error) {
+			calls++
+			if calls <= 3 {
+				return afagent.Response{
+					Message: afagent.Message{
+						Role:      afagent.Assistant,
+						ToolCalls: []afagent.ToolCall{{ID: "c" + string(rune('0'+calls)), Name: "search", Arguments: `{"n":` + string(rune('0'+calls)) + `}`}},
+					},
+				}, nil
+			}
+			return afagent.Response{Message: afagent.Message{Role: afagent.Assistant, Content: "survived marshal error"}}, nil
+		}),
+		Tools: []afagent.ToolSpec{{Name: "search", Schema: []byte(`{"type":"object"}`)}},
+		Dispatch: func(_ context.Context, _ afagent.ToolCall) (string, error) {
+			return strings.Repeat("r", 3100), nil
+		},
+	}
+
+	ctrl := afcompact.NewController(afcompact.ContextConfig{
+		Limits:          afcompact.ModelLimits{MaxInputTokens: 3600, MaxOutputTokens: 600},
+		EnableBudget:    true,
+		EnableCompact:   true,
+		EnableProactive: true,
+		Adapter:         &baseAd,
+		Summarizer:      &stubSummarizer{summary: "summary"},
+	})
+	defer ctrl.Close()
+	ctrl.WrapLoop(&loop)
+
+	res, err := loop.Run(context.Background(), []afagent.Message{{Role: afagent.User, Content: "go"}})
+	if err != nil || res.Final != "survived marshal error" {
+		t.Fatalf("expected turn to continue despite proactive marshal error, got err=%v final=%q", err, res.Final)
 	}
 }

@@ -41,7 +41,9 @@ type ContextConfig struct {
 	Emergency EmergencyConfig
 	// KeepRounds is the number of recent tool rounds preserved by mid-turn compaction.
 	KeepRounds int
-	// EnableCompact enables mid-turn compaction when CheckBudget returns BudgetCompact.
+	// EnableCompact enables mid-turn compaction under context pressure (before
+	// SynthesisForced) so older current-turn tool rounds are cleared or folded
+	// before falling back to forced synthesis or BudgetExceeded.
 	EnableCompact bool
 	// EnableBudget enables pre-turn context-window budgeting.
 	EnableBudget bool
@@ -131,10 +133,13 @@ func retainWithLatestUser(
 	}
 	// If the custom Retain already kept a non-pinned user turn (for example a
 	// rewritten or truncated copy of the latest request), do not append a
-	// duplicate copy.
-	for i, m := range base {
-		if i >= pinnedCount && turnStart(m) {
-			return base
+	// duplicate copy. Only apply this positional shortcut when there is a
+	// non-empty pinned prefix; otherwise fall through to the exact-message check.
+	if pinnedCount > 0 {
+		for i, m := range base {
+			if i >= pinnedCount && turnStart(m) {
+				return base
+			}
 		}
 	}
 	marshalOne := marshalFn
@@ -424,6 +429,9 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 
 		check := c.checkBudget(messages, sysChars, turnTools, omitTools)
 
+		blockingRatio := c.cfg.Proactive.withDefaults().BlockingRatio
+		blockingThreshold := int(float64(check.InputBudgetChars) * blockingRatio)
+
 		// Proactive background/blocking snapshot compaction.
 		if c.cfg.EnableProactive && c.cfg.Summarizer != nil && check.InputBudgetChars > 0 {
 			started := time.Now()
@@ -433,6 +441,9 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 				Adapter:   c.adapter,
 				Config:    c.cfg.Proactive,
 			})
+			if stepErr != nil && ctx.Err() != nil {
+				return messages, stepErr
+			}
 			if changed && stepErr == nil {
 				messages = next
 				c.state.PrefixMarker = c.async.RemapMarker(c.state.PrefixMarker)
@@ -446,11 +457,27 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 					return messages, err
 				}
 				check = c.checkBudget(messages, sysChars, turnTools, omitTools)
+				blockingThreshold = int(float64(check.InputBudgetChars) * blockingRatio)
+			}
+			// Keep working with tools while a background snapshot fold is
+			// distilling, as long as the full with-tools prompt remains below
+			// the blocking watermark and synthesis was not already forced.
+			if !c.state.SynthesisForced && c.async.Pending() && check.MessageChars+check.ToolSchemaChars < blockingThreshold {
+				check.Action = BudgetContinue
+				check.ToolsDisabled = false
 			}
 		}
 
-		// Mid-turn compaction of current-turn tool rounds.
-		if c.cfg.EnableCompact && check.Action == BudgetCompact {
+		// Mid-turn compaction of current-turn tool rounds under context
+		// pressure: try compacting older tool rounds before falling through to
+		// forced synthesis or BudgetExceeded. When proactive snapshot folding
+		// is active with a summarizer, defer mid-turn compaction until the
+		// blocking watermark (where check.Action may already be
+		// BudgetForceSynthesis or BudgetExceeded) so the prompt prefix stays
+		// cache-stable while proactive folding handles the 75%-90% band.
+		withToolsChars := check.MessageChars + check.ToolSchemaChars
+		if c.cfg.EnableCompact && check.Action != BudgetContinue && !c.state.SynthesisForced && !c.async.Pending() &&
+			(!c.cfg.EnableProactive || c.cfg.Summarizer == nil || withToolsChars >= blockingThreshold) {
 			started := time.Now()
 			keepRounds := c.cfg.KeepRounds
 			if keepRounds <= 0 {
