@@ -178,9 +178,10 @@ func (a *ChatLoopAgent) Run(ctx context.Context, messages ...afagent.Message) (a
 	}
 	if ctxCfg.Budget.SynthesisRatio <= 0 {
 		ctxCfg.Budget.SynthesisRatio = 0.85
-		if ctxCfg.Budget.SynthesisRatio <= ctxCfg.Budget.CompactRatio {
-			ctxCfg.Budget.SynthesisRatio = 1
-		}
+	}
+	if ctxCfg.Budget.SynthesisRatio <= ctxCfg.Budget.CompactRatio {
+		ctxCfg.Budget.CompactRatio = 0.7
+		ctxCfg.Budget.SynthesisRatio = 0.85
 	}
 	ctxCfg.EnableProactive = true
 	if ctxCfg.Proactive.ProactiveRatio <= 0 {
@@ -188,9 +189,10 @@ func (a *ChatLoopAgent) Run(ctx context.Context, messages ...afagent.Message) (a
 	}
 	if ctxCfg.Proactive.BlockingRatio <= 0 {
 		ctxCfg.Proactive.BlockingRatio = 0.9
-		if ctxCfg.Proactive.BlockingRatio <= ctxCfg.Proactive.ProactiveRatio {
-			ctxCfg.Proactive.BlockingRatio = 1
-		}
+	}
+	if ctxCfg.Proactive.BlockingRatio <= ctxCfg.Proactive.ProactiveRatio {
+		ctxCfg.Proactive.ProactiveRatio = 0.75
+		ctxCfg.Proactive.BlockingRatio = 0.9
 	}
 	if ctxCfg.Proactive.ProactiveMinYieldRatio <= 0 {
 		ctxCfg.Proactive.ProactiveMinYieldRatio = 0.1
