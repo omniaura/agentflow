@@ -109,6 +109,7 @@ func retainWithLatestUser(
 	messages []afagent.Message,
 	base []afagent.Message,
 	turnStart func(afagent.Message) bool,
+	pinned func(int, afagent.Message) bool,
 	marshalFn func(afagent.Message) (json.RawMessage, error),
 ) []afagent.Message {
 	lastUser := -1
@@ -119,6 +120,22 @@ func retainWithLatestUser(
 	}
 	if lastUser < 0 {
 		return base
+	}
+	pinnedCount := 0
+	if pinned != nil {
+		for i, m := range messages {
+			if pinned(i, m) {
+				pinnedCount++
+			}
+		}
+	}
+	// If the custom Retain already kept a non-pinned user turn (for example a
+	// rewritten or truncated copy of the latest request), do not append a
+	// duplicate copy.
+	for i, m := range base {
+		if i >= pinnedCount && turnStart(m) {
+			return base
+		}
 	}
 	marshalOne := marshalFn
 	if marshalOne == nil {
@@ -173,13 +190,12 @@ func NewController(cfg ContextConfig) *Controller {
 			baseRetain := recoveryAdapter.Retain
 			turnStart := recoveryAdapter.TurnStart
 			if turnStart == nil {
-				turnStart = func(m afagent.Message) bool {
-					return m.Role == afagent.User && m.Source != afagent.SourceLoop
-				}
+				turnStart = MessageAdapter(MessageAdapterConfig{KeepRounds: keepRounds, RetainLatestUser: true}).TurnStart
 			}
+			pinnedFn := recoveryAdapter.Pinned
 			marshalFn := recoveryAdapter.MarshalMessage
 			recoveryAdapter.Retain = func(m []afagent.Message) []afagent.Message {
-				return retainWithLatestUser(m, baseRetain(m), turnStart, marshalFn)
+				return retainWithLatestUser(m, baseRetain(m), turnStart, pinnedFn, marshalFn)
 			}
 		}
 	} else {
@@ -189,10 +205,11 @@ func NewController(cfg ContextConfig) *Controller {
 		cfg.Emergency.IsContextRejection = cfg.IsOverflow
 	}
 	return &Controller{
-		cfg:             cfg,
-		state:           state,
-		adapter:         adapter,
-		recoveryAdapter: recoveryAdapter,
+		cfg:                cfg,
+		state:              state,
+		adapter:            adapter,
+		recoveryAdapter:    recoveryAdapter,
+		emergencyAttempted: state.EmergencyAttempted,
 	}
 }
 
@@ -249,7 +266,7 @@ func messagesEqual(a, b afagent.Message) bool {
 		return false
 	}
 	for i := range a.ToolCalls {
-		if a.ToolCalls[i] != b.ToolCalls[i] {
+		if a.ToolCalls[i].ID != b.ToolCalls[i].ID || a.ToolCalls[i].Name != b.ToolCalls[i].Name || a.ToolCalls[i].Arguments != b.ToolCalls[i].Arguments {
 			return false
 		}
 	}

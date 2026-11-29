@@ -213,7 +213,7 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 	if IsUnstructuredContextRejectionError(diagnostic400, DefaultUnstructuredContextRecoveryMinChars) {
 		t.Fatal("diagnostic 400 message must not be treated as bodyless")
 	}
-	transport400 := &afagent.ModelError{Status: 400, Err: errors.New(`POST "https://api.openai.com/v1/chat/completions": 400 Bad Request`)}
+	transport400 := &afagent.ModelError{Status: 400, Err: errors.New(`Post "https://api.openai.com/v1/chat/completions": 400 Bad Request`)}
 	if !IsUnstructuredContextRejectionError(transport400, DefaultUnstructuredContextRecoveryMinChars) {
 		t.Fatal("bodyless HTTP transport 400 must be recognized on huge requests")
 	}

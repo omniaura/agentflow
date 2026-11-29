@@ -193,10 +193,11 @@ func IsUnstructuredContextRejectionError(err error, requestChars int) bool {
 }
 
 func isStatusOnly400(msg string) bool {
-	if msg == "400" || msg == "400 Bad Request" || msg == "HTTP 400 Bad Request" {
+	lower := strings.ToLower(msg)
+	if lower == "400" || lower == "400 bad request" || lower == "http 400 bad request" {
 		return true
 	}
-	if (strings.HasPrefix(msg, "POST ") || strings.HasPrefix(msg, "GET ")) && strings.HasSuffix(msg, `": 400 Bad Request`) {
+	if (strings.HasPrefix(lower, "post ") || strings.HasPrefix(lower, "get ")) && strings.HasSuffix(lower, `": 400 bad request`) {
 		return true
 	}
 	return false
