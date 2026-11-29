@@ -206,3 +206,10 @@ func TestLintBuiltinTools(t *testing.T) {
 		t.Fatalf("built-ins flagged: %#v", d)
 	}
 }
+
+func TestLintAgentSystemNone(t *testing.T) {
+	src := ".title A\nHi.\n\n.title B\nYo.\n\n.agent chat_loop\n.system none\n.loopbreak 4\n.omittools\n.watchdog 90s 120s\n.compact 2\n.budget 0.70 0.85\n.proactive 0.75 0.90 0.10\n.recover\n"
+	if d := lintString(t, src); len(d) != 0 {
+		t.Fatalf(".system none with runtime directives flagged: %#v", d)
+	}
+}

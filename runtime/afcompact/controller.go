@@ -80,7 +80,7 @@ type ContextConfig struct {
 	// OnRecovered runs after emergency recovery adjusts limits or messages.
 	OnRecovered func(turn int, limits ModelLimits, limitUpdated bool, elapsed time.Duration)
 	// OnCompact runs after mid-turn compaction completes.
-	OnCompact func(turn int, outcome TurnOutcome, elapsed time.Duration)
+	OnCompact func(turn int, outcome TurnCompactionOutcome[afagent.Message], elapsed time.Duration)
 	// OnProactiveFold runs after proactive async folding replaces messages.
 	OnProactiveFold func(turn int, elapsed time.Duration)
 }
@@ -327,7 +327,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			if keepRounds <= 0 {
 				keepRounds = DefaultTurnKeepRounds
 			}
-			outcome := RunTurnCompaction(ctx, TurnInput[afagent.Message]{
+			outcome := RunTurnCompaction(ctx, TurnCompactionInput[afagent.Message]{
 				Messages:    messages,
 				BaseLen:     c.state.BaseLen,
 				TargetChars: check.CompactTargetChars,

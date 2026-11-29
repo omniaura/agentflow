@@ -170,7 +170,7 @@ func TestGenAgentRuntimeDirectives(t *testing.T) {
 		"ctxCfg.EnableRecover = true",
 		"ctxCfg.IsOverflow = afmodel.IsContextOverflow",
 		"ctxCfg.ParseContextLimit = afmodel.ParseContextLimit",
-		"ctxCfg.IsUnstructuredOverflow = afmodel.IsUnstructuredContextRejection",
+		"ctxCfg.IsUnstructuredOverflow = afmodel.IsUnstructuredContextRejectionError",
 		"ctxCtrl := afcompact.NewController(ctxCfg)",
 		"defer ctxCtrl.Close()",
 		"ctxCtrl.WrapLoop(&loop)",

@@ -391,7 +391,7 @@ func writeContextControllerWiring(buf *bytes.Buffer, a *decl.Agent) {
 		buf.WriteString("ctxCfg.EnableRecover = true\n")
 		buf.WriteString("if ctxCfg.IsOverflow == nil {\nctxCfg.IsOverflow = afmodel.IsContextOverflow\n}\n")
 		buf.WriteString("if ctxCfg.ParseContextLimit == nil {\nctxCfg.ParseContextLimit = afmodel.ParseContextLimit\n}\n")
-		buf.WriteString("if ctxCfg.IsUnstructuredOverflow == nil {\nctxCfg.IsUnstructuredOverflow = afmodel.IsUnstructuredContextRejection\n}\n")
+		buf.WriteString("if ctxCfg.IsUnstructuredOverflow == nil {\nctxCfg.IsUnstructuredOverflow = afmodel.IsUnstructuredContextRejectionError\n}\n")
 	}
 	buf.WriteString("ctxCtrl := afcompact.NewController(ctxCfg)\ndefer ctxCtrl.Close()\nctxCtrl.WrapLoop(&loop)\n")
 }

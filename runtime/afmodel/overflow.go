@@ -144,6 +144,10 @@ func IsContextOverflow(err error) bool {
 	return IsHTTPContextOverflow(400, raw)
 }
 
+// DefaultUnstructuredContextRecoveryMinChars is the minimum outgoing request
+// size for treating a bodyless HTTP 400 as a likely context-window rejection.
+const DefaultUnstructuredContextRecoveryMinChars = 512_000
+
 // IsUnstructuredContextRejection reports whether a bodyless HTTP 400 on a very
 // large outgoing request (>= minChars) should be treated as a likely context
 // rejection.
@@ -154,4 +158,29 @@ func IsUnstructuredContextRejection(status int, rawJSON, code, message string, r
 	return strings.TrimSpace(rawJSON) == "" &&
 		strings.TrimSpace(code) == "" &&
 		strings.TrimSpace(message) == ""
+}
+
+// IsUnstructuredContextRejectionError inspects err for a bodyless HTTP 400
+// *afagent.ModelError on a very large outgoing request.
+func IsUnstructuredContextRejectionError(err error, requestChars int) bool {
+	if err == nil || requestChars < DefaultUnstructuredContextRecoveryMinChars {
+		return false
+	}
+	var me *afagent.ModelError
+	if !errors.As(err, &me) || me.Status != 400 {
+		return false
+	}
+	raw := ""
+	var rj rawJSONProviderError
+	if errors.As(err, &rj) {
+		raw = rj.RawJSON()
+	}
+	msg := ""
+	if me.Err != nil {
+		msg = strings.TrimSpace(me.Err.Error())
+		if strings.HasSuffix(msg, "400 Bad Request") || msg == "400" {
+			msg = ""
+		}
+	}
+	return IsUnstructuredContextRejection(me.Status, raw, "", msg, requestChars, DefaultUnstructuredContextRecoveryMinChars)
 }
