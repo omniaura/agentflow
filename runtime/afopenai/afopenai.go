@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/openai/openai-go/v3"
@@ -60,7 +62,7 @@ func (m *Model) Complete(ctx context.Context, req afagent.Request) (afagent.Resp
 		c := openai.NewClient(m.Options...)
 		client = &c
 	}
-	if req.OnText == nil {
+	if !wantsStream(req) {
 		cc, err := client.Chat.Completions.New(ctx, params)
 		if err != nil {
 			return afagent.Response{}, apiError(err)
@@ -72,21 +74,107 @@ func (m *Model) Complete(ctx context.Context, req afagent.Request) (afagent.Resp
 	stream := client.Chat.Completions.NewStreaming(ctx, params)
 	defer stream.Close()
 	var acc openai.ChatCompletionAccumulator
+	type seenCall struct {
+		id, name string
+	}
+	seenCalls := map[int64]seenCall{}
+	inReasoning := false
+	finishReasoning := func() {
+		if inReasoning {
+			inReasoning = false
+			if req.OnReasoningDone != nil {
+				req.OnReasoningDone()
+			}
+		}
+	}
 	for stream.Next() {
 		chunk := stream.Current()
 		if !acc.AddChunk(chunk) {
-			return afagent.Response{}, errors.New("afopenai: the stream sent an inconsistent chunk")
+			return partialChatResponse(&acc.ChatCompletion), errors.New("afopenai: the stream sent an inconsistent chunk")
 		}
 		for _, c := range chunk.Choices {
-			if c.Index == 0 && c.Delta.Content != "" {
-				req.OnText(c.Delta.Content)
+			if c.Index != 0 {
+				continue
+			}
+			if reasoning := chatReasoningDelta(c.Delta); reasoning != "" {
+				inReasoning = true
+				if req.OnReasoning != nil {
+					req.OnReasoning(reasoning)
+				}
+			}
+			if c.Delta.Content != "" {
+				finishReasoning()
+				if req.OnText != nil {
+					req.OnText(c.Delta.Content)
+				}
+			}
+			for _, tc := range c.Delta.ToolCalls {
+				finishReasoning()
+				cur := seenCalls[tc.Index]
+				if tc.ID != "" {
+					cur.id = tc.ID
+				}
+				if tc.Function.Name != "" {
+					cur.name = tc.Function.Name
+				}
+				seenCalls[tc.Index] = cur
+				if req.OnToolCallDelta != nil && (tc.ID != "" || tc.Function.Name != "" || tc.Function.Arguments != "") {
+					req.OnToolCallDelta(cur.id, cur.name, tc.Function.Arguments)
+				}
 			}
 		}
 	}
 	if err := stream.Err(); err != nil {
-		return afagent.Response{}, apiError(err)
+		return partialChatResponse(&acc.ChatCompletion), apiError(err)
+	}
+	finishReasoning()
+	if req.OnToolCallDone != nil && len(seenCalls) > 0 {
+		for _, idx := range slices.Sorted(maps.Keys(seenCalls)) {
+			c := seenCalls[idx]
+			req.OnToolCallDone(c.id, c.name)
+		}
 	}
 	return response(&acc.ChatCompletion)
+}
+
+func wantsStream(req afagent.Request) bool {
+	return req.OnText != nil || req.OnReasoning != nil || req.OnReasoningDone != nil || req.OnToolCallDelta != nil || req.OnToolCallDone != nil
+}
+
+func chatReasoningDelta(delta openai.ChatCompletionChunkChoiceDelta) string {
+	raw := delta.RawJSON()
+	if raw == "" || !strings.Contains(raw, "reasoning") {
+		return ""
+	}
+	var extra struct {
+		ReasoningContent string `json:"reasoning_content"`
+		Reasoning        string `json:"reasoning"`
+	}
+	if err := json.Unmarshal([]byte(raw), &extra); err != nil {
+		return ""
+	}
+	if extra.ReasoningContent != "" {
+		return extra.ReasoningContent
+	}
+	return extra.Reasoning
+}
+
+func partialChatResponse(cc *openai.ChatCompletion) afagent.Response {
+	u := cc.Usage
+	resp := afagent.Response{Usage: afagent.Usage{
+		InputTokens:       int(u.PromptTokens),
+		CachedInputTokens: int(u.PromptTokensDetails.CachedTokens),
+		OutputTokens:      int(u.CompletionTokens),
+		ReasoningTokens:   int(u.CompletionTokensDetails.ReasoningTokens),
+	}}
+	if len(cc.Choices) > 0 {
+		c := cc.Choices[0]
+		resp.FinishReason = c.FinishReason
+		if c.Message.Content != "" {
+			resp.Message = afagent.Message{Role: afagent.Assistant, Content: c.Message.Content}
+		}
+	}
+	return resp
 }
 
 func (m *Model) params(req afagent.Request) (openai.ChatCompletionNewParams, error) {
@@ -238,6 +326,7 @@ func response(cc *openai.ChatCompletion) (afagent.Response, error) {
 		InputTokens:       int(u.PromptTokens),
 		CachedInputTokens: int(u.PromptTokensDetails.CachedTokens),
 		OutputTokens:      int(u.CompletionTokens),
+		ReasoningTokens:   int(u.CompletionTokensDetails.ReasoningTokens),
 	}}
 	if len(cc.Choices) == 0 {
 		return resp, errors.New("afopenai: the response has no choices")

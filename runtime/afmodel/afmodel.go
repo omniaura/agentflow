@@ -22,14 +22,25 @@ package afmodel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/omniaura/agentflow/runtime/afagent"
 	"github.com/omniaura/go-kit/errs"
+)
+
+var (
+	// ErrFirstChunkTimeout is returned by Watchdog when a model produces no
+	// stream output within firstChunkTimeout.
+	ErrFirstChunkTimeout = errors.New("first chunk timeout")
+	// ErrStreamStall is returned by Watchdog when a streaming model stops
+	// emitting chunks for stallTimeout.
+	ErrStreamStall = errors.New("stream stalled")
 )
 
 // statusOverloaded is the status Anthropic answers with when it is
@@ -122,6 +133,17 @@ func Retry(m afagent.Model, policy errs.RetryPolicy) afagent.Model {
 // that isn't transient, such as a bad request, would fail everywhere, so
 // it returns at once, as does a call that streamed text.
 func Fallback(models ...afagent.Model) afagent.Model {
+	return FallbackIf(Transient, models...)
+}
+
+// FallbackIf calls models in order, moving to the next when shouldFallback(err)
+// returns true, and returns the last model's error when all do. A nil
+// shouldFallback defaults to Transient. A canceled context or a call that
+// already streamed output never falls back.
+func FallbackIf(shouldFallback func(error) bool, models ...afagent.Model) afagent.Model {
+	if shouldFallback == nil {
+		shouldFallback = Transient
+	}
 	return afagent.ModelFunc(func(ctx context.Context, req afagent.Request) (afagent.Response, error) {
 		if len(models) == 0 {
 			return afagent.Response{}, errors.New("afmodel: Fallback has no models")
@@ -131,11 +153,122 @@ func Fallback(models ...afagent.Model) afagent.Model {
 		var err error
 		for _, m := range models {
 			resp, err = m.Complete(ctx, req)
-			if err == nil || !Transient(err) || streamed.Load() {
+			if err == nil || ctx.Err() != nil || streamed.Load() || !shouldFallback(err) {
 				return resp, err
 			}
 		}
 		return resp, err
+	})
+}
+
+// Watchdog cancels m if it produces no stream callback within firstChunkTimeout
+// or goes silent for stallTimeout between callbacks. A non-positive timeout
+// disables that phase. If both are non-positive, m is returned unchanged.
+func Watchdog(m afagent.Model, firstChunkTimeout, stallTimeout time.Duration) afagent.Model {
+	if firstChunkTimeout <= 0 && stallTimeout <= 0 {
+		return m
+	}
+	return afagent.ModelFunc(func(ctx context.Context, req afagent.Request) (afagent.Response, error) {
+		callCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		activity := make(chan struct{}, 1)
+		ping := func() {
+			select {
+			case activity <- struct{}{}:
+			default:
+			}
+		}
+		if on := req.OnText; on != nil {
+			req.OnText = func(s string) {
+				ping()
+				on(s)
+			}
+		}
+		if on := req.OnReasoning; on != nil {
+			req.OnReasoning = func(s string) {
+				ping()
+				on(s)
+			}
+		}
+		if on := req.OnReasoningDone; on != nil {
+			req.OnReasoningDone = func() {
+				ping()
+				on()
+			}
+		}
+		if on := req.OnToolCallDelta; on != nil {
+			req.OnToolCallDelta = func(id, name, argsDelta string) {
+				ping()
+				on(id, name, argsDelta)
+			}
+		}
+		if on := req.OnToolCallDone; on != nil {
+			req.OnToolCallDone = func(id, name string) {
+				ping()
+				on(id, name)
+			}
+		}
+
+		done := make(chan struct{})
+		var reason atomic.Int32 // 1 = first chunk, 2 = stall
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			var timer *time.Timer
+			var timerCh <-chan time.Time
+			stopTimer := func() {
+				if timer != nil {
+					timer.Stop()
+					timer = nil
+					timerCh = nil
+				}
+			}
+			resetTimer := func(d time.Duration) {
+				stopTimer()
+				if d > 0 {
+					timer = time.NewTimer(d)
+					timerCh = timer.C
+				}
+			}
+			defer stopTimer()
+
+			seen := false
+			resetTimer(firstChunkTimeout)
+			for {
+				select {
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				case <-activity:
+					seen = true
+					resetTimer(stallTimeout)
+				case <-timerCh:
+					if !seen {
+						reason.Store(1)
+					} else {
+						reason.Store(2)
+					}
+					cancel()
+					return
+				}
+			}
+		})
+
+		resp, err := m.Complete(callCtx, req)
+		close(done)
+		wg.Wait()
+		if err == nil {
+			return resp, nil
+		}
+		switch reason.Load() {
+		case 1:
+			return resp, fmt.Errorf("afmodel: %w", ErrFirstChunkTimeout)
+		case 2:
+			return resp, fmt.Errorf("afmodel: %w", ErrStreamStall)
+		default:
+			return resp, err
+		}
 	})
 }
 

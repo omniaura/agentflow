@@ -116,7 +116,7 @@ func TestAgentLoopOnResponses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Final != "A-1 is late." || res.Usage != (afagent.Usage{InputTokens: 200, CachedInputTokens: 128, OutputTokens: 40}) {
+	if res.Final != "A-1 is late." || res.Usage != (afagent.Usage{InputTokens: 200, CachedInputTokens: 128, OutputTokens: 40, ReasoningTokens: 16}) {
 		t.Errorf("res = %+v", res)
 	}
 	if c := res.Messages[1].ToolCalls; len(c) != 2 || c[1].ID != "call_2" || c[1].Arguments != `{"order_id":"B-2"}` {
@@ -236,7 +236,7 @@ func TestResponsesStreams(t *testing.T) {
 	if strings.Join(events, "|") != want || res.Final != "A-1 is late." {
 		t.Errorf("events %q, final %q", events, res.Final)
 	}
-	if res.Usage != (afagent.Usage{InputTokens: 100, CachedInputTokens: 64, OutputTokens: 20}) {
+	if res.Usage != (afagent.Usage{InputTokens: 100, CachedInputTokens: 64, OutputTokens: 20, ReasoningTokens: 8}) {
 		t.Errorf("usage = %+v", res.Usage)
 	}
 	if f.bodies[0]["stream"] != true {

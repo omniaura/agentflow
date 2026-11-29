@@ -62,14 +62,26 @@ func (m *Model) Complete(ctx context.Context, req afagent.Request) (afagent.Resp
 	}
 	stream := client.Messages.NewStreaming(ctx, params)
 	defer stream.Close()
+	type blockInfo struct {
+		kind, id, name string
+	}
+	blocks := map[int64]blockInfo{}
 	var msg anthropic.Message
 	for stream.Next() {
 		event := stream.Current()
 		if err := msg.Accumulate(event); err != nil {
-			return afagent.Response{}, fmt.Errorf("afanthropic: %w", err)
+			return partialResponse(msg), fmt.Errorf("afanthropic: %w", err)
 		}
-		if d, ok := event.AsAny().(anthropic.ContentBlockDeltaEvent); ok {
-			switch t := d.Delta.AsAny().(type) {
+		switch ev := event.AsAny().(type) {
+		case anthropic.ContentBlockStartEvent:
+			info := blockInfo{kind: ev.ContentBlock.Type}
+			if ev.ContentBlock.Type == "tool_use" {
+				info.id = ev.ContentBlock.ID
+				info.name = ev.ContentBlock.Name
+			}
+			blocks[ev.Index] = info
+		case anthropic.ContentBlockDeltaEvent:
+			switch t := ev.Delta.AsAny().(type) {
 			case anthropic.TextDelta:
 				if req.OnText != nil {
 					req.OnText(t.Text)
@@ -78,13 +90,53 @@ func (m *Model) Complete(ctx context.Context, req afagent.Request) (afagent.Resp
 				if req.OnReasoning != nil {
 					req.OnReasoning(t.Thinking)
 				}
+			case anthropic.InputJSONDelta:
+				if req.OnToolCallDelta != nil {
+					b := blocks[ev.Index]
+					req.OnToolCallDelta(b.id, b.name, t.PartialJSON)
+				}
+			}
+		case anthropic.ContentBlockStopEvent:
+			b := blocks[ev.Index]
+			switch b.kind {
+			case "thinking":
+				if req.OnReasoningDone != nil {
+					req.OnReasoningDone()
+				}
+			case "tool_use":
+				if req.OnToolCallDone != nil {
+					req.OnToolCallDone(b.id, b.name)
+				}
 			}
 		}
 	}
 	if err := stream.Err(); err != nil {
-		return afagent.Response{}, apiError(err)
+		return partialResponse(msg), apiError(err)
 	}
 	return response(msg)
+}
+
+func partialResponse(msg anthropic.Message) afagent.Response {
+	u := msg.Usage
+	resp := afagent.Response{
+		FinishReason: string(msg.StopReason),
+		Usage: afagent.Usage{
+			InputTokens:              int(u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens),
+			CachedInputTokens:        int(u.CacheReadInputTokens),
+			CacheCreationInputTokens: int(u.CacheCreationInputTokens),
+			OutputTokens:             int(u.OutputTokens),
+		},
+	}
+	var text []string
+	for _, block := range msg.Content {
+		if b, ok := block.AsAny().(anthropic.TextBlock); ok {
+			text = append(text, b.Text)
+		}
+	}
+	if len(text) > 0 {
+		resp.Message = afagent.Message{Role: afagent.Assistant, Content: strings.Join(text, "")}
+	}
+	return resp
 }
 
 func (m *Model) params(req afagent.Request) (anthropic.MessageNewParams, error) {
