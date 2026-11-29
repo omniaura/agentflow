@@ -156,6 +156,19 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 	if IsContextOverflow(outerWrap) {
 		t.Fatal("outer RawJSON wrapper must not override ModelError.Err RawJSON payload")
 	}
+	emptyInnerWrap := outerRawWrapper{
+		raw: `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"maximum context length is 32768 tokens"}}`,
+		err: &afagent.ModelError{
+			Status: 400,
+			Err: stubRawErr{
+				msg: "400 Bad Request",
+				raw: "",
+			},
+		},
+	}
+	if !IsContextOverflow(emptyInnerWrap) {
+		t.Fatal("outer RawJSON wrapper should be used when inner RawJSON is empty")
+	}
 
 	// Unstructured bodyless 400 check.
 	if !IsUnstructuredContextRejection(400, "", "", "", 600_000, 512_000) {
