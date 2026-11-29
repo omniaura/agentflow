@@ -43,7 +43,19 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 		t.Fatalf("ParseContextLimit(sseErr) = (%d, %v), want (200000, true)", limit, ok)
 	}
 
-	// OpenAI streaming plain error prefix (both flat and nested {"error":{...}}).
+	// Nested HTTP 200 error envelope with explicit JSON null code.
+	nullCodeSSE := &afagent.ModelError{
+		Status: 200,
+		Err: stubRawErr{
+			msg: "POST 200 OK",
+			raw: `{"type":"error","error":{"type":"invalid_request_error","code":null,"message":"prompt is too long: 215000 tokens > 200000 maximum"}}`,
+		},
+	}
+	if !IsContextOverflow(nullCodeSSE) {
+		t.Fatal("expected nested HTTP 200 envelope with null code to be treated as context overflow")
+	}
+
+	// OpenAI streaming plain error prefix (bare, nested, and afopenai-wrapped).
 	streamErr := errors.New(`received error while streaming: {"code":"context_length_exceeded","message":"maximum context length is 32768 tokens"}`)
 	if !IsContextOverflow(streamErr) {
 		t.Fatal("expected OpenAI streaming context overflow")
@@ -52,8 +64,21 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 	if !IsContextOverflow(nestedStreamErr) {
 		t.Fatal("expected nested OpenAI streaming context overflow")
 	}
+	adapterStreamErr := errors.New(`afopenai: received error while streaming: {"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"maximum context length is 32768 tokens"}}`)
+	if !IsContextOverflow(adapterStreamErr) {
+		t.Fatal("expected afopenai-wrapped streaming context overflow")
+	}
 
-	// HTTP 413 with invalid_request_error envelope or quoted "413" code.
+	// Unwrapped RawJSON() provider error without ModelError.
+	rawOnlyErr := stubRawErr{
+		msg: "request failed",
+		raw: `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"maximum context length is 32768 tokens"}}`,
+	}
+	if !IsContextOverflow(rawOnlyErr) {
+		t.Fatal("expected wrapped RawJSON() error without ModelError to match")
+	}
+
+	// Generic HTTP 413 payload-size rejections must NOT match; explicit context-overflow 413 MUST match.
 	err413 := &afagent.ModelError{
 		Status: 413,
 		Err: stubRawErr{
@@ -61,8 +86,8 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 			raw: `{"type":"error","error":{"type":"invalid_request_error","message":"request body too big"}}`,
 		},
 	}
-	if !IsContextOverflow(err413) {
-		t.Fatal("expected HTTP 413 invalid_request_error envelope to be treated as context overflow")
+	if IsContextOverflow(err413) {
+		t.Fatal("generic HTTP 413 request body too big must not be treated as context overflow")
 	}
 	quoted413 := &afagent.ModelError{
 		Status: 413,
@@ -71,8 +96,18 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 			raw: `{"code":"413","message":"payload too large"}`,
 		},
 	}
-	if !IsContextOverflow(quoted413) {
-		t.Fatal("expected HTTP 413 quoted code envelope to be treated as context overflow")
+	if IsContextOverflow(quoted413) {
+		t.Fatal("generic HTTP 413 payload too large must not be treated as context overflow")
+	}
+	context413 := &afagent.ModelError{
+		Status: 413,
+		Err: stubRawErr{
+			msg: "413",
+			raw: `{"code":"413","message":"prompt is too long: 215000 tokens > 200000 maximum"}`,
+		},
+	}
+	if !IsContextOverflow(context413) {
+		t.Fatal("HTTP 413 with explicit prompt-is-too-long body must be treated as context overflow")
 	}
 
 	// Auth / rate-limit errors must NOT match.

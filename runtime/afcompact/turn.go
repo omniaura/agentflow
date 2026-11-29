@@ -151,7 +151,7 @@ func FoldedContextSnapshotMessage(summary string) string {
 // OmittedHistoryNotice builds the disclosure note for deterministic reduction.
 func OmittedHistoryNotice(omitted int) string {
 	return "[Earlier conversation omitted] " + strconv.Itoa(omitted) +
-		" older messages were left out of this request to fit the context window. The saved conversation is unchanged and is being summarized in the background. Search memories if an older detail is needed; do not invent it."
+		" older messages were left out of this request to fit the context window. The saved conversation is unchanged. Search memories if an older detail is needed; do not invent it."
 }
 
 // FoldFeasible reports whether transcript fits within maxChunks chunks of
@@ -203,6 +203,19 @@ type Adapter[M any] struct {
 	MarshalMessage func(M) (json.RawMessage, error)
 	// Summarize overrides the default chunked snapshot summarizer.
 	Summarize func(context.Context, TurnSummarizer, string) (string, error)
+}
+
+func messageText(m afagent.Message) string {
+	var parts []string
+	if m.Content != "" {
+		parts = append(parts, m.Content)
+	}
+	for _, p := range m.Parts {
+		if p.Kind == afagent.PartText && p.Text != "" && p.Text != m.Content {
+			parts = append(parts, p.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 func marshalMessagesJSON[M any](msgs []M, fn func(M) (json.RawMessage, error)) ([]byte, error) {
@@ -331,7 +344,7 @@ func MessageAdapter(cfg MessageAdapterConfig) Adapter[afagent.Message] {
 			m := msgs[i]
 			switch m.Role {
 			case afagent.Assistant:
-				if text := strings.TrimSpace(m.Content); text != "" {
+				if text := strings.TrimSpace(messageText(m)); text != "" {
 					fmt.Fprintf(&sb, "assistant: %s\n", text)
 				}
 				for _, tc := range m.ToolCalls {
@@ -341,7 +354,7 @@ func MessageAdapter(cfg MessageAdapterConfig) Adapter[afagent.Message] {
 				raw, _ := toolMessageText(m)
 				fmt.Fprintf(&sb, "tool result [id %s]: %s\n", m.ToolCallID, TruncateRunes(raw, DefaultFoldTranscriptToolResultChars))
 			default:
-				if text := strings.TrimSpace(m.Content); text != "" {
+				if text := strings.TrimSpace(messageText(m)); text != "" {
 					fmt.Fprintf(&sb, "user: %s\n", text)
 				}
 			}
@@ -356,7 +369,7 @@ func MessageAdapter(cfg MessageAdapterConfig) Adapter[afagent.Message] {
 		MicrocompactRange: microcompactRange,
 		Transcript:        transcript,
 		TurnStart: func(m afagent.Message) bool {
-			return m.Role == afagent.User && !isLoopNote(m)
+			return m.Role == afagent.User && !isLoopNote(m) && (cfg.IsTrailingObs == nil || !cfg.IsTrailingObs(m))
 		},
 		Pinned: func(i int, _ afagent.Message) bool { return i < prefix },
 		Size:   sizeFn,
@@ -464,7 +477,7 @@ func RunTurnCompaction[M any](ctx context.Context, in TurnCompactionInput[M]) Tu
 		}
 	}
 	report(TurnEvent{Phase: PhaseCompleted, Stage: StageMicrocompact, FoldedMessages: touched, CharsBefore: outcome.CharsBefore, CharsAfter: outcome.CharsAfter})
-	if outcome.CharsAfter <= in.TargetChars || in.Compactor == nil {
+	if (ad.Size != nil && outcome.CharsAfter <= in.TargetChars) || in.Compactor == nil {
 		return outcome
 	}
 
@@ -472,6 +485,13 @@ func RunTurnCompaction[M any](ctx context.Context, in TurnCompactionInput[M]) Tu
 	segs = ad.Segments(current, in.BaseLen)
 	end := FoldableEnd(segs, in.BaseLen, keepRounds)
 	if end <= in.BaseLen {
+		return outcome
+	}
+	noteFn := ad.TurnFoldNote
+	if noteFn == nil {
+		noteFn = ad.Note
+	}
+	if noteFn == nil {
 		return outcome
 	}
 	report(TurnEvent{Phase: PhaseRunning, Stage: StageFold, CharsBefore: outcome.CharsAfter})
@@ -504,13 +524,6 @@ func RunTurnCompaction[M any](ctx context.Context, in TurnCompactionInput[M]) Tu
 	if strings.TrimSpace(summary) == "" {
 		outcome.FoldErr = fmt.Errorf("empty turn fold summary")
 		report(TurnEvent{Phase: PhaseFailed, Stage: StageFold, FoldedMessages: end - in.BaseLen, CharsBefore: outcome.CharsAfter, CharsAfter: outcome.CharsAfter, Err: outcome.FoldErr})
-		return outcome
-	}
-	noteFn := ad.TurnFoldNote
-	if noteFn == nil {
-		noteFn = ad.Note
-	}
-	if noteFn == nil {
 		return outcome
 	}
 	folded := make([]M, 0, in.BaseLen+1+len(current)-end)
@@ -583,13 +596,15 @@ type AsyncOptions[M any] struct {
 }
 
 type asyncJob[M any] struct {
-	done     chan asyncJobResult
-	cancel   context.CancelFunc
-	retained []M
-	digest   [32]byte
-	end      int
-	turn     int
-	chars    int
+	done            chan asyncJobResult
+	ctx             context.Context
+	cancel          context.CancelFunc
+	retained        []M
+	retainedIndices []int
+	digest          [32]byte
+	end             int
+	turn            int
+	chars           int
 }
 
 type asyncJobResult struct {
@@ -601,11 +616,12 @@ type asyncJobResult struct {
 // ProactiveRatio) and blocking handoff or deterministic reduction (at
 // BlockingRatio). Only the loop goroutine mutates AsyncCompactor.
 type AsyncCompactor[M any] struct {
-	pending         *asyncJob[M]
-	lastAttemptTurn int
-	AppliedEnd      int
-	AppliedPrefix   int
-	attempted       bool
+	pending            *asyncJob[M]
+	lastAttemptTurn    int
+	AppliedEnd         int
+	AppliedPrefix      int
+	appliedRetainedIdx map[int]int
+	attempted          bool
 }
 
 // Pending reports whether a background fold job is currently in flight.
@@ -622,7 +638,8 @@ func (a *AsyncCompactor[M]) Close() {
 }
 
 // RemapMarker translates a message-index marker across the most recent applied
-// compaction or deterministic reduction.
+// compaction or deterministic reduction, including non-contiguous retained
+// messages.
 func (a *AsyncCompactor[M]) RemapMarker(marker int) int {
 	if a.AppliedPrefix < 0 || a.AppliedEnd <= 0 {
 		return marker
@@ -630,10 +647,66 @@ func (a *AsyncCompactor[M]) RemapMarker(marker int) int {
 	if marker >= a.AppliedEnd {
 		return marker - a.AppliedEnd + a.AppliedPrefix + 1
 	}
+	if a.appliedRetainedIdx != nil {
+		if idx, ok := a.appliedRetainedIdx[marker]; ok {
+			return idx
+		}
+		return a.AppliedPrefix
+	}
 	if marker < a.AppliedPrefix {
 		return marker
 	}
 	return a.AppliedPrefix
+}
+
+// matchRetainedIndices finds the original indices in prefix corresponding to
+// each message in retained (in order) using marshaled JSON equality.
+func matchRetainedIndices[M any](prefix, retained []M, marshalFn func(M) (json.RawMessage, error)) []int {
+	if len(retained) == 0 || len(prefix) == 0 {
+		return nil
+	}
+	marshalOne := marshalFn
+	if marshalOne == nil {
+		marshalOne = func(m M) (json.RawMessage, error) {
+			b, err := json.Marshal(m)
+			return json.RawMessage(b), err
+		}
+	}
+	prefixBytes := make([]string, len(prefix))
+	for i, m := range prefix {
+		b, err := marshalOne(m)
+		if err != nil {
+			return nil
+		}
+		prefixBytes[i] = string(b)
+	}
+	indices := make([]int, 0, len(retained))
+	cursor := 0
+	for _, r := range retained {
+		b, err := marshalOne(r)
+		if err != nil {
+			return nil
+		}
+		target := string(b)
+		found := -1
+		for j := cursor; j < len(prefixBytes); j++ {
+			if prefixBytes[j] == target {
+				found = j
+				cursor = j + 1
+				break
+			}
+		}
+		if found < 0 {
+			for j := 0; j < len(prefixBytes); j++ {
+				if prefixBytes[j] == target {
+					found = j
+					break
+				}
+			}
+		}
+		indices = append(indices, found)
+	}
+	return indices
 }
 
 // ReclaimableChars estimates how many characters folding prefix can reclaim,
@@ -666,8 +739,11 @@ func (a *AsyncCompactor[M]) Step(ctx context.Context, messages []M, check Budget
 		return messages, false, err
 	}
 	blocking := check.InputBudgetChars > 0 && check.EstimatedInputChars >= int(float64(check.InputBudgetChars)*cfg.BlockingRatio)
+	if a.pending == nil && compactor == nil && blocking {
+		return a.Reduce(ctx, messages, check, turn, opts)
+	}
 	if a.pending == nil && compactor != nil && check.InputBudgetChars > 0 &&
-		check.EstimatedInputChars >= int(float64(check.InputBudgetChars)*cfg.ProactiveRatio) &&
+		(blocking || check.EstimatedInputChars >= int(float64(check.InputBudgetChars)*cfg.ProactiveRatio)) &&
 		(!a.attempted || turn-a.lastAttemptTurn >= 2 || blocking) {
 		end := 0
 		if ad.Boundary != nil {
@@ -705,18 +781,21 @@ func (a *AsyncCompactor[M]) Step(ctx context.Context, messages []M, check Budget
 			if ad.Retain != nil {
 				retained = ad.Retain(messages[:end])
 			}
+			retainedIndices := matchRetainedIndices(messages[:end], retained, ad.MarshalMessage)
 			chars := 0
 			if ad.Size != nil {
 				chars = ad.Size(messages[:end])
 			}
 			job := &asyncJob[M]{
-				done:     make(chan asyncJobResult, 1),
-				cancel:   cancel,
-				retained: retained,
-				digest:   sha256.Sum256(raw),
-				end:      end,
-				turn:     turn,
-				chars:    chars,
+				done:            make(chan asyncJobResult, 1),
+				ctx:             foldCtx,
+				cancel:          cancel,
+				retained:        retained,
+				retainedIndices: retainedIndices,
+				digest:          sha256.Sum256(raw),
+				end:             end,
+				turn:            turn,
+				chars:           chars,
 			}
 			a.pending, a.attempted, a.lastAttemptTurn = job, true, turn
 			if emit != nil {
@@ -744,8 +823,16 @@ func (a *AsyncCompactor[M]) Step(ctx context.Context, messages []M, check Budget
 		select {
 		case result = <-job.done:
 		case <-ctx.Done():
+			a.pending = nil
 			job.cancel()
 			return messages, false, ctx.Err()
+		case <-job.ctx.Done():
+			a.pending = nil
+			job.cancel()
+			if emit != nil {
+				emit(TurnEvent{Phase: PhaseFailed, Stage: StageFold, Turn: job.turn, CharsBefore: job.chars, CharsAfter: job.chars, Err: job.ctx.Err()})
+			}
+			return a.Reduce(ctx, messages, check, turn, opts)
 		}
 	} else {
 		select {
@@ -793,6 +880,16 @@ func (a *AsyncCompactor[M]) Step(ctx context.Context, messages []M, check Budget
 	}
 	replacement = append(replacement, messages[job.end:]...)
 	a.AppliedEnd, a.AppliedPrefix = job.end, len(job.retained)
+	if len(job.retainedIndices) > 0 {
+		a.appliedRetainedIdx = make(map[int]int, len(job.retainedIndices))
+		for newIdx, origIdx := range job.retainedIndices {
+			if origIdx >= 0 {
+				a.appliedRetainedIdx[origIdx] = newIdx
+			}
+		}
+	} else {
+		a.appliedRetainedIdx = nil
+	}
 	if emit != nil {
 		emit(TurnEvent{Phase: PhaseCompleted, Stage: StageFold, Turn: job.turn, FoldedMessages: job.end, CharsBefore: job.chars, CharsAfter: replChars, Summary: result.summary})
 	}
@@ -805,12 +902,20 @@ func (a *AsyncCompactor[M]) Reduce(_ context.Context, messages []M, check Budget
 	cfg := opts.Config.withDefaults()
 	target := int(float64(check.InputBudgetChars) * cfg.DeterministicReductionRatio)
 	next, reduction, ok := ReduceDeterministically(messages, target, opts.Adapter, cfg.OmittedNotice)
-	if !ok {
+	if !ok && !reduction.Reduced {
 		return messages, false, nil
 	}
 	a.AppliedEnd, a.AppliedPrefix = reduction.Cut, reduction.Pinned
 	if reduction.Cut == 0 {
 		a.AppliedPrefix = -1
+		a.appliedRetainedIdx = nil
+	} else if len(reduction.PinnedIndices) > 0 {
+		a.appliedRetainedIdx = make(map[int]int, len(reduction.PinnedIndices))
+		for newIdx, origIdx := range reduction.PinnedIndices {
+			a.appliedRetainedIdx[origIdx] = newIdx
+		}
+	} else {
+		a.appliedRetainedIdx = nil
 	}
 	stage := StageFold
 	if reduction.Omitted == 0 {
@@ -825,12 +930,18 @@ func (a *AsyncCompactor[M]) Reduce(_ context.Context, messages []M, check Budget
 // ContextReduction summarizes what ReduceDeterministically changed.
 type ContextReduction struct {
 	Cut, Pinned, Omitted    int
+	PinnedIndices           []int
 	CharsBefore, CharsAfter int
+	Reduced                 bool
+	FitsTarget              bool
 }
 
 // ReduceDeterministically shrinks messages to at most targetChars without a
 // model call: first clearing older tool results, then omitting oldest whole
 // human turns while preserving pinned messages and inserting a disclosure note.
+// The boolean return reports whether the reduced request both shrank and fits
+// within targetChars; ContextReduction.Reduced indicates partial shrinkage when
+// targetChars could not be reached.
 func ReduceDeterministically[M any](messages []M, targetChars int, ad Adapter[M], noticeFn func(omitted int) string) ([]M, ContextReduction, bool) {
 	var r ContextReduction
 	if ad.TurnStart == nil || ad.Pinned == nil || ad.Note == nil || ad.Size == nil || targetChars <= 0 {
@@ -844,44 +955,47 @@ func ReduceDeterministically[M any](messages []M, targetChars int, ad Adapter[M]
 	if ad.ClearOldToolResults != nil {
 		current = ad.ClearOldToolResults(messages)
 	}
-	sizes := make([]int, len(current))
-	for i := range current {
-		sizes[i] = ad.Size(current[i : i+1])
-	}
-	suffix := make([]int, len(current)+1)
-	for i := len(current) - 1; i >= 0; i-- {
-		suffix[i] = suffix[i+1] + sizes[i]
-	}
-	r.CharsAfter = suffix[0]
+	r.CharsAfter = ad.Size(current)
 	if r.CharsAfter > targetChars {
-		cut, pinnedChars, pinnedCount := -1, 0, 0
+		var pinned []M
+		var pinnedIndices []int
+		var best []M
+		bestCut := -1
+		var bestPinnedIndices []int
+		bestChars := r.CharsAfter
 		for i := range current {
-			if i > pinnedCount && ad.TurnStart(current[i]) {
-				noteChars := ad.Size([]M{ad.Note(noticeFn(i - pinnedCount))})
-				cut, r.Pinned = i, pinnedCount
-				if pinnedChars+noteChars+suffix[i] <= targetChars {
+			if i > len(pinned) && ad.TurnStart(current[i]) {
+				omitted := i - len(pinned)
+				cand := make([]M, 0, len(pinned)+1+len(current)-i)
+				cand = append(cand, pinned...)
+				cand = append(cand, ad.Note(noticeFn(omitted)))
+				cand = append(cand, current[i:]...)
+				candChars := ad.Size(cand)
+				best = cand
+				bestCut = i
+				bestPinnedIndices = slices.Clone(pinnedIndices)
+				bestChars = candChars
+				if candChars <= targetChars {
 					break
 				}
 			}
 			if ad.Pinned(i, current[i]) {
-				pinnedChars += sizes[i]
-				pinnedCount++
+				pinned = append(pinned, current[i])
+				pinnedIndices = append(pinnedIndices, i)
 			}
 		}
-		if cut > 0 {
-			out := make([]M, 0, r.Pinned+1+len(current)-cut)
-			for i := range cut {
-				if ad.Pinned(i, current[i]) {
-					out = append(out, current[i])
-				}
-			}
-			r.Cut, r.Omitted = cut, cut-r.Pinned
-			out = append(out, ad.Note(noticeFn(r.Omitted)))
-			current = append(out, current[cut:]...)
-			r.CharsAfter = ad.Size(current)
+		if bestCut > 0 {
+			r.Cut = bestCut
+			r.Pinned = len(bestPinnedIndices)
+			r.PinnedIndices = bestPinnedIndices
+			r.Omitted = bestCut - r.Pinned
+			current = best
+			r.CharsAfter = bestChars
 		}
 	}
-	return current, r, r.CharsAfter < r.CharsBefore
+	r.Reduced = r.CharsAfter < r.CharsBefore
+	r.FitsTarget = r.CharsAfter <= targetChars
+	return current, r, r.Reduced && r.FitsTarget
 }
 
 // SummarizeContextSnapshot bounds each distiller call by chunking transcripts
@@ -896,10 +1010,10 @@ func SummarizeContextSnapshot(ctx context.Context, compactor TurnSummarizer, tra
 	if maxChunks <= 0 {
 		maxChunks = DefaultMaxFoldChunks
 	}
-	if !FoldFeasible(transcript, chunkRunes, maxChunks) {
-		return "", ErrFoldTooLarge
-	}
 	for range 4 {
+		if !FoldFeasible(transcript, chunkRunes, maxChunks) {
+			return "", ErrFoldTooLarge
+		}
 		runes := []rune(transcript)
 		if len(runes) <= chunkRunes {
 			return compactor.SummarizeTurn(ctx, transcript)
@@ -1015,10 +1129,11 @@ func EmergencyCandidates[M any](messages []M, ad Adapter[M], cfg EmergencyConfig
 		return fmt.Sprintf("%s\nOmitted messages: %d of %d. Retained messages follow in original order:\n%s", cfg.Notice, len(messages)-len(out), len(messages), b)
 	}
 	var candidates []string
-	previous := len(raw)
-	for budget, attempt := min(cfg.LossyMaxChars, len(raw)/2), 0; attempt < 4 && budget >= 512; budget, attempt = budget/2, attempt+1 {
+	rawRunes := utf8.RuneCount(raw)
+	previous := rawRunes
+	for budget, attempt := min(cfg.LossyMaxChars, rawRunes/2), 0; attempt < 4 && budget >= 512; budget, attempt = budget/2, attempt+1 {
 		selected := slices.Clone(keep)
-		used := len(render(selected))
+		used := utf8.RuneCountInString(render(selected))
 		if used > budget {
 			break
 		}
@@ -1028,7 +1143,7 @@ func EmergencyCandidates[M any](messages []M, ad Adapter[M], cfg EmergencyConfig
 			}
 			cost := 0
 			for j := segments[i].Start; j < segments[i].End; j++ {
-				cost += len(parts[j]) + 1
+				cost += utf8.RuneCount(parts[j]) + 1
 			}
 			if used+cost <= budget {
 				selected[i] = true
@@ -1036,9 +1151,10 @@ func EmergencyCandidates[M any](messages []M, ad Adapter[M], cfg EmergencyConfig
 			}
 		}
 		candidate := render(selected)
-		if len(candidate) < previous {
+		candRunes := utf8.RuneCountInString(candidate)
+		if candRunes < previous {
 			candidates = append(candidates, candidate)
-			previous = len(candidate)
+			previous = candRunes
 		}
 	}
 	return candidates
@@ -1049,7 +1165,7 @@ func EmergencyCandidates[M any](messages []M, ad Adapter[M], cfg EmergencyConfig
 // rejects the context size.
 func SummarizeEmergency(ctx context.Context, compactor TurnSummarizer, transcript string, candidates []string, cfg EmergencyConfig) (string, error) {
 	cfg = cfg.withDefaults()
-	if len(transcript) > cfg.DirectLossyChars && len(candidates) > 0 {
+	if utf8.RuneCountInString(transcript) > cfg.DirectLossyChars && len(candidates) > 0 {
 		return summarizeEmergencyCandidates(ctx, compactor, candidates, cfg)
 	}
 	summary, err := SummarizeContextSnapshot(ctx, compactor, transcript, cfg.FoldChunkRunes, cfg.MaxFoldChunks)
@@ -1130,6 +1246,11 @@ func RecoverContextOnce[M any](ctx context.Context, attempted *bool, state *Asyn
 		summarizeErr = err
 		return summary, err
 	}
+	// Ensure the synthetic 1/1 budget always triggers a synchronous blocking
+	// fold regardless of the caller's BlockingRatio/ProactiveRatio settings so
+	// summarizeErr is written before this call inspects it.
+	opts.Config.ProactiveRatio = 1
+	opts.Config.BlockingRatio = 1
 	next, changed, err := state.Step(ctx, messages, BudgetCheck{InputBudgetChars: 1, EstimatedInputChars: 1}, turn, opts)
 	if !changed && ctx.Err() == nil && summarizeErr != nil && !errors.Is(summarizeErr, ErrEmptyEmergencyContextSummary) && (cfg.IsDeterministicEligible == nil || cfg.IsDeterministicEligible(summarizeErr)) {
 		if fallback := DeterministicEmergencyRecovery(messages, opts.Adapter, cfg); fallback != nil {

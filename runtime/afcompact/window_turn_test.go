@@ -116,9 +116,14 @@ func TestRunTurnCompactionAndAsyncAndRecovery(t *testing.T) {
 		{Role: afagent.Assistant, Content: "reply 1 " + strings.Repeat("b", 500)},
 		{Role: afagent.User, Content: "turn 2 latest"},
 	}
-	reduced, info, ok := ReduceDeterministically(longHistory, 400, ad, nil)
-	if !ok || info.Omitted != 2 || len(reduced) != 2 || !strings.Contains(reduced[0].Content, "Earlier conversation omitted") {
+	reduced, info, ok := ReduceDeterministically(longHistory, 600, ad, nil)
+	if !ok || !info.FitsTarget || !info.Reduced || info.Omitted != 2 || len(reduced) != 2 || !strings.Contains(reduced[0].Content, "Earlier conversation omitted") {
 		t.Fatalf("reduced = %+v info = %+v ok = %v", reduced, info, ok)
+	}
+	// When reduction shrinks the prompt but still cannot reach targetChars, ok is false while info.Reduced is true.
+	_, partialInfo, partialOK := ReduceDeterministically(longHistory, 300, ad, nil)
+	if partialOK || !partialInfo.Reduced || partialInfo.FitsTarget {
+		t.Fatalf("partial reduction = %+v ok = %v", partialInfo, partialOK)
 	}
 
 	// Emergency recovery falls back to deterministic recovery when helper fails.
@@ -207,5 +212,103 @@ func TestRunTurnCompactionAndAsyncAndRecovery(t *testing.T) {
 	segs := []Segment{{Start: 0, End: 2}, {Start: 2, End: 4}, {Start: 4, End: 6}}
 	if got := FoldableEnd(segs, 0, 0); got != 2 {
 		t.Fatalf("FoldableEnd(..., 0) = %d, want 2", got)
+	}
+
+	// CompactTargetChars must equal compactThreshold without subtracting reserved twice.
+	cTarget := CheckBudget(BudgetInput{
+		Limits:       ModelLimits{MaxInputTokens: 1000, MaxOutputTokens: 200},
+		MessageChars: 2300,
+		HasTools:     true,
+	})
+	if cTarget.CompactTargetChars != 2240 {
+		t.Fatalf("CompactTargetChars = %d, want 2240", cTarget.CompactTargetChars)
+	}
+
+	// Nil Adapter.Size must still allow folding when Compactor is present.
+	nilSizeAd := MessageAdapter(MessageAdapterConfig{KeepRounds: 2, KeepChars: 100})
+	nilSizeAd.Size = nil
+	foldCalls := 0
+	nilSizeOut := RunTurnCompaction(t.Context(), TurnCompactionInput[afagent.Message]{
+		Compactor: fakeTurnSummarizer{fn: func(_ context.Context, _ string) (string, error) {
+			foldCalls++
+			return "folded with nil size", nil
+		}},
+		Adapter:     nilSizeAd,
+		Messages:    msgs,
+		BaseLen:     1,
+		TargetChars: 1000,
+		Turn:        2,
+		KeepRounds:  2,
+	})
+	if foldCalls != 1 || !nilSizeOut.Changed {
+		t.Fatalf("expected fold with nil Size: foldCalls=%d outcome=%+v", foldCalls, nilSizeOut)
+	}
+
+	// RemapMarker must preserve non-contiguous retained user message index.
+	var remapState AsyncCompactor[afagent.Message]
+	remapMsgs := []afagent.Message{
+		{Role: afagent.User, Content: "pinned system context"},
+		{Role: afagent.User, Content: strings.Repeat("old-a ", 200)},
+		{Role: afagent.Assistant, Content: strings.Repeat("old-b ", 200)},
+		{Role: afagent.User, Content: "latest retained user"},
+		{Role: afagent.Assistant, Content: "recent reply"},
+	}
+	remapAd := MessageAdapter(MessageAdapterConfig{ProtectedPrefix: 1, KeepRounds: 1, RetainLatestUser: true})
+	remapAd.Boundary = func(m []afagent.Message) int { return 4 }
+	_, remapChanged, remapErr := remapState.Step(t.Context(), remapMsgs, BudgetCheck{InputBudgetChars: 100, EstimatedInputChars: 100}, 1, AsyncOptions[afagent.Message]{
+		Compactor: fakeTurnSummarizer{fn: func(_ context.Context, _ string) (string, error) { return "short", nil }},
+		Adapter:   remapAd,
+		Config:    AsyncConfig{BlockingRatio: 1.0, ProactiveRatio: 1.0},
+	})
+	if remapErr != nil || !remapChanged {
+		t.Fatalf("remap Step failed: changed=%v err=%v", remapChanged, remapErr)
+	}
+	// Original index 0 -> 0 (prefix), index 3 -> 1 (retained latest user), omitted index 1 -> 2 (summary note), index 4 -> 3 (tail).
+	if got := remapState.RemapMarker(3); got != 1 {
+		t.Fatalf("RemapMarker(3) = %d, want 1", got)
+	}
+	if got := remapState.RemapMarker(1); got != 2 {
+		t.Fatalf("RemapMarker(1) = %d, want 2", got)
+	}
+	if got := remapState.RemapMarker(4); got != 3 {
+		t.Fatalf("RemapMarker(4) = %d, want 3", got)
+	}
+
+	// EmergencyCandidates counts runes consistently for multibyte CJK input (matching ASCII parity).
+	cjkMsgs := []afagent.Message{
+		{Role: afagent.User, Content: strings.Repeat("漢", 800)},
+		{Role: afagent.Assistant, Content: strings.Repeat("字", 800)},
+		{Role: afagent.User, Content: "question"},
+	}
+	asciiMsgs := []afagent.Message{
+		{Role: afagent.User, Content: strings.Repeat("a", 800)},
+		{Role: afagent.Assistant, Content: strings.Repeat("b", 800)},
+		{Role: afagent.User, Content: "question"},
+	}
+	cjkAd := MessageAdapter(MessageAdapterConfig{KeepRounds: 1, RetainLatestUser: true})
+	cjkCands := EmergencyCandidates(cjkMsgs, cjkAd, EmergencyConfig{LossyMaxChars: 1200})
+	asciiCands := EmergencyCandidates(asciiMsgs, cjkAd, EmergencyConfig{LossyMaxChars: 1200})
+	if len(cjkCands) == 0 || len(cjkCands) != len(asciiCands) {
+		t.Fatalf("expected CJK emergency candidates to match ASCII by rune count: cjk=%d ascii=%d", len(cjkCands), len(asciiCands))
+	}
+
+	// SynthesisForced=true must not re-trigger BudgetForceSynthesis even when HasTools=true.
+	forcedCheck := CheckBudget(BudgetInput{
+		Limits:          ModelLimits{MaxInputTokens: 1000, MaxOutputTokens: 200},
+		MessageChars:    2800,
+		HasTools:        true,
+		SynthesisForced: true,
+	})
+	if forcedCheck.Action != BudgetContinue {
+		t.Fatalf("SynthesisForced=true should continue within budget, got %+v", forcedCheck)
+	}
+
+	// Blocking without a compactor dispatches deterministic reduction.
+	var noCompState AsyncCompactor[afagent.Message]
+	reducedNoComp, changedNoComp, errNoComp := noCompState.Step(t.Context(), longHistory, BudgetCheck{InputBudgetChars: 500, EstimatedInputChars: 500}, 1, AsyncOptions[afagent.Message]{
+		Adapter: ad,
+	})
+	if errNoComp != nil || !changedNoComp || len(reducedNoComp) >= len(longHistory) {
+		t.Fatalf("blocking without compactor: changed=%v err=%v len=%d", changedNoComp, errNoComp, len(reducedNoComp))
 	}
 }

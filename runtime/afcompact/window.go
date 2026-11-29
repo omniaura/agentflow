@@ -42,36 +42,36 @@ func (l ModelLimits) AvailableInputBudgetChars(charsPerToken, defaultReservedOut
 	if defaultReservedOutput <= 0 {
 		defaultReservedOutput = DefaultReservedOutputTokens
 	}
-	contextWindowTokens := l.ContextWindowTokens()
+	contextWindowTokens := int(l.ContextWindowTokens())
 	if contextWindowTokens <= 0 {
 		return 0, 0
 	}
-	reservedTokens := int32(defaultReservedOutput)
+	reservedTokens := defaultReservedOutput
 	if l.ReservedOutputTokens > 0 {
-		reservedTokens = l.ReservedOutputTokens
+		reservedTokens = int(l.ReservedOutputTokens)
 	}
 	if l.MaxOutputTokens > 0 {
-		reservedTokens = min(reservedTokens, l.MaxOutputTokens)
+		reservedTokens = min(reservedTokens, int(l.MaxOutputTokens))
 	}
 	// Never let output reservation consume the whole window (leaving zero input
 	// budget for even tiny messages). Cap default reservations at window/4 and
 	// explicit caller reservations at window/2.
 	if l.ReservedOutputTokens > 0 {
-		reservedTokens = min(reservedTokens, max(int32(1), contextWindowTokens/2))
+		reservedTokens = min(reservedTokens, max(1, contextWindowTokens/2))
 	} else {
 		reservedTokens = min(reservedTokens, contextWindowTokens/4)
 	}
 	if reservedTokens <= 0 {
 		reservedTokens = 1
 	}
-	availableTokens := int(contextWindowTokens) - int(reservedTokens)
+	availableTokens := contextWindowTokens - reservedTokens
 	if l.MaxInputTokens > 0 {
 		availableTokens = min(availableTokens, int(l.MaxInputTokens))
 	}
 	if availableTokens < 0 {
 		availableTokens = 0
 	}
-	reservedOutputChars = int(reservedTokens) * charsPerToken
+	reservedOutputChars = reservedTokens * charsPerToken
 	budget = availableTokens * charsPerToken
 	return budget, reservedOutputChars
 }
@@ -92,14 +92,14 @@ func ApplyRejectedContextLimit(limits *ModelLimits, window int32, defaultReserve
 	if limits.MaxInputTokens == 0 || limits.MaxInputTokens > window {
 		limits.MaxInputTokens = window
 	}
-	reserved := limits.ReservedOutputTokens
+	reserved := int(limits.ReservedOutputTokens)
 	if reserved <= 0 {
-		reserved = int32(defaultReservedOutput)
+		reserved = defaultReservedOutput
 	}
 	if limits.MaxOutputTokens > 0 {
-		reserved = min(reserved, limits.MaxOutputTokens)
+		reserved = min(reserved, int(limits.MaxOutputTokens))
 	}
-	limits.ReservedOutputTokens = min(reserved, window/4)
+	limits.ReservedOutputTokens = int32(min(reserved, int(window)/4))
 	return true
 }
 
@@ -260,7 +260,7 @@ func CheckBudget(in BudgetInput) BudgetCheck {
 	totalWithTools := messageChars + in.ToolSchemaChars
 	totalForSynthesis := messageChars + synthesisOverhead
 	compactThreshold := int(float64(budget) * cfg.CompactRatio)
-	check.CompactTargetChars = max(compactThreshold-reserved, compactThreshold/2)
+	check.CompactTargetChars = compactThreshold
 
 	if totalForSynthesis > budget {
 		check.Action = BudgetExceeded
@@ -270,7 +270,7 @@ func CheckBudget(in BudgetInput) BudgetCheck {
 	}
 
 	threshold := int(float64(budget) * cfg.SynthesisRatio)
-	if in.HasTools && totalWithTools >= threshold {
+	if in.HasTools && !in.SynthesisForced && totalWithTools >= threshold {
 		check.Action = BudgetForceSynthesis
 		check.ToolsDisabled = true
 		check.EstimatedInputChars = totalForSynthesis

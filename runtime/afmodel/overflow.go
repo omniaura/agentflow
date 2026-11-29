@@ -70,7 +70,10 @@ func IsStreamContextRejectionEnvelope(raw string) bool {
 			return false
 		}
 	}
-	code := string(envelope.Code)
+	code := strings.TrimSpace(string(envelope.Code))
+	if code == "null" {
+		code = ""
+	}
 	return code == `"context_length_exceeded"` ||
 		code == `"400"` || code == "400" ||
 		code == `"413"` || code == "413" ||
@@ -106,22 +109,24 @@ func IsContextOverflow(err error) bool {
 	if errors.As(err, &me) {
 		body := me.Error()
 		var rj rawJSONProviderError
-		if errors.As(me.Err, &rj) {
+		if errors.As(err, &rj) {
 			if raw := rj.RawJSON(); raw != "" {
-				if IsStreamContextRejectionEnvelope(raw) {
-					if me.Status == 413 {
-						return true
-					}
-					if me.Status == 0 || me.Status == 200 {
-						return IsHTTPContextOverflow(400, raw+" "+body)
-					}
+				if (me.Status == 0 || me.Status == 200) && IsStreamContextRejectionEnvelope(raw) {
+					return IsHTTPContextOverflow(400, raw+" "+body)
 				}
 				body = raw + " " + body
 			}
 		}
 		return IsHTTPContextOverflow(me.Status, body)
 	}
-	raw, ok := strings.CutPrefix(err.Error(), "received error while streaming: ")
+	var rj rawJSONProviderError
+	if errors.As(err, &rj) {
+		if raw := rj.RawJSON(); raw != "" && IsStreamContextRejectionEnvelope(raw) {
+			return IsHTTPContextOverflow(400, raw+" "+err.Error())
+		}
+	}
+	text := strings.TrimPrefix(err.Error(), "afopenai: ")
+	raw, ok := strings.CutPrefix(text, "received error while streaming: ")
 	if !ok || !IsStreamContextRejectionEnvelope(raw) {
 		return false
 	}
