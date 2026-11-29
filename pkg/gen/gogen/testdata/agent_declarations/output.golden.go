@@ -119,6 +119,19 @@ type SupportAgent struct {
 	// InterruptTool ends a run on selected tool errors. Calls are sequential
 	// in this mode; the host must resolve outstanding calls before resuming.
 	InterruptTool func(error) bool
+	// DeferTool leaves matching tool calls unanswered for later resolution
+	// while processing sibling calls, returning Result.Deferred and ErrDeferred.
+	DeferTool func(error) bool
+	// CountToolCall reports whether a call counts against MaxToolCalls.
+	CountToolCall func(afagent.ToolCall) bool
+	// FormatToolError formats recoverable tool errors into tool messages.
+	FormatToolError func(error) string
+	// ValidateToolCall checks each call before dispatch and MaxToolCalls.
+	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
+	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
+	MaxConsecutiveToolCalls int
+	// PromptCacheKey sets Request.PromptCacheKey on every model turn.
+	PromptCacheKey string
 	// Allow selects the tools offered in a run. Nil allows every tool.
 	Allow func(ctx context.Context, tool string) bool
 	// AdditionalTools and DispatchAdditional supply per-run host tools.
@@ -134,6 +147,15 @@ type SupportAgent struct {
 	// BeforeTools can stop a batch after a model response and before any
 	// tool starts, using the response and accumulated usage.
 	BeforeTools func(ctx context.Context, turn int, response afagent.Response, usage afagent.Usage) error
+	// AfterTools runs after a completed tool batch before the next turn.
+	AfterTools func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)
+	// RecoverModelError inspects a failed model call and may direct a retry.
+	RecoverModelError func(ctx context.Context, turn int, req afagent.Request, resp afagent.Response, err error) (afagent.ModelRecovery, error)
+	// LastTurnMessage, ToolLimitMessage, and ToolLimitResult customize
+	// loop-generated limit prompts and over-limit tool results.
+	LastTurnMessage  string
+	ToolLimitMessage string
+	ToolLimitResult  string
 	// Output and CheckOutput supply a run-specific output contract. The host
 	// validates the answer in CheckOutput; a schema alone is only a request.
 	Output      *afagent.OutputSpec
@@ -162,16 +184,27 @@ func (a *SupportAgent) Run(ctx context.Context, system *Support, messages ...afa
 		return afagent.Result{}, errors.New("additional tools need a dispatcher")
 	}
 	loop := afagent.Loop{
-		Model:         a.Model,
-		System:        system.String(),
-		Tools:         catalog.Tools,
-		MaxTurns:      maxTurns,
-		MaxToolCalls:  maxToolCalls,
-		Concurrency:   a.Concurrency,
-		InterruptTool: a.InterruptTool,
-		OnEvent:       a.OnEvent,
-		BeforeTurn:    a.BeforeTurn,
-		BeforeTools:   a.BeforeTools,
+		Model:                   a.Model,
+		System:                  system.String(),
+		Tools:                   catalog.Tools,
+		MaxTurns:                maxTurns,
+		MaxToolCalls:            maxToolCalls,
+		Concurrency:             a.Concurrency,
+		InterruptTool:           a.InterruptTool,
+		DeferTool:               a.DeferTool,
+		CountToolCall:           a.CountToolCall,
+		FormatToolError:         a.FormatToolError,
+		ValidateToolCall:        a.ValidateToolCall,
+		MaxConsecutiveToolCalls: a.MaxConsecutiveToolCalls,
+		PromptCacheKey:          a.PromptCacheKey,
+		OnEvent:                 a.OnEvent,
+		BeforeTurn:              a.BeforeTurn,
+		BeforeTools:             a.BeforeTools,
+		AfterTools:              a.AfterTools,
+		RecoverModelError:       a.RecoverModelError,
+		LastTurnMessage:         a.LastTurnMessage,
+		ToolLimitMessage:        a.ToolLimitMessage,
+		ToolLimitResult:         a.ToolLimitResult,
 		Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
 			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
 		},
@@ -272,6 +305,19 @@ type TriagerAgent struct {
 	// InterruptTool ends a run on selected tool errors. Calls are sequential
 	// in this mode; the host must resolve outstanding calls before resuming.
 	InterruptTool func(error) bool
+	// DeferTool leaves matching tool calls unanswered for later resolution
+	// while processing sibling calls, returning Result.Deferred and ErrDeferred.
+	DeferTool func(error) bool
+	// CountToolCall reports whether a call counts against MaxToolCalls.
+	CountToolCall func(afagent.ToolCall) bool
+	// FormatToolError formats recoverable tool errors into tool messages.
+	FormatToolError func(error) string
+	// ValidateToolCall checks each call before dispatch and MaxToolCalls.
+	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
+	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
+	MaxConsecutiveToolCalls int
+	// PromptCacheKey sets Request.PromptCacheKey on every model turn.
+	PromptCacheKey string
 	// Allow selects the tools offered in a run. Nil allows every tool.
 	Allow func(ctx context.Context, tool string) bool
 	// AdditionalTools and DispatchAdditional supply per-run host tools.
@@ -287,6 +333,15 @@ type TriagerAgent struct {
 	// BeforeTools can stop a batch after a model response and before any
 	// tool starts, using the response and accumulated usage.
 	BeforeTools func(ctx context.Context, turn int, response afagent.Response, usage afagent.Usage) error
+	// AfterTools runs after a completed tool batch before the next turn.
+	AfterTools func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)
+	// RecoverModelError inspects a failed model call and may direct a retry.
+	RecoverModelError func(ctx context.Context, turn int, req afagent.Request, resp afagent.Response, err error) (afagent.ModelRecovery, error)
+	// LastTurnMessage, ToolLimitMessage, and ToolLimitResult customize
+	// loop-generated limit prompts and over-limit tool results.
+	LastTurnMessage  string
+	ToolLimitMessage string
+	ToolLimitResult  string
 	// Check, when set, vets a decoded answer beyond its schema, such as
 	// that it covers every input. Its error goes back to the model as
 	// written, and the model answers again within MaxTurns.
@@ -321,16 +376,27 @@ func (a *TriagerAgent) Run(ctx context.Context, system *Support, messages ...afa
 		return TriagerAgentResult{}, errors.New("additional tools need a dispatcher")
 	}
 	loop := afagent.Loop{
-		Model:         a.Model,
-		System:        system.String(),
-		Tools:         catalog.Tools,
-		MaxTurns:      maxTurns,
-		MaxToolCalls:  maxToolCalls,
-		Concurrency:   a.Concurrency,
-		InterruptTool: a.InterruptTool,
-		OnEvent:       a.OnEvent,
-		BeforeTurn:    a.BeforeTurn,
-		BeforeTools:   a.BeforeTools,
+		Model:                   a.Model,
+		System:                  system.String(),
+		Tools:                   catalog.Tools,
+		MaxTurns:                maxTurns,
+		MaxToolCalls:            maxToolCalls,
+		Concurrency:             a.Concurrency,
+		InterruptTool:           a.InterruptTool,
+		DeferTool:               a.DeferTool,
+		CountToolCall:           a.CountToolCall,
+		FormatToolError:         a.FormatToolError,
+		ValidateToolCall:        a.ValidateToolCall,
+		MaxConsecutiveToolCalls: a.MaxConsecutiveToolCalls,
+		PromptCacheKey:          a.PromptCacheKey,
+		OnEvent:                 a.OnEvent,
+		BeforeTurn:              a.BeforeTurn,
+		BeforeTools:             a.BeforeTools,
+		AfterTools:              a.AfterTools,
+		RecoverModelError:       a.RecoverModelError,
+		LastTurnMessage:         a.LastTurnMessage,
+		ToolLimitMessage:        a.ToolLimitMessage,
+		ToolLimitResult:         a.ToolLimitResult,
 		Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
 			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
 		},

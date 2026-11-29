@@ -109,11 +109,20 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		buf.WriteString("MaxToolCalls int\n")
 		buf.WriteString("// Concurrency is how many tool calls of a turn run at once.\nConcurrency int\n")
 		buf.WriteString("// InterruptTool ends a run on selected tool errors. Calls are sequential\n// in this mode; the host must resolve outstanding calls before resuming.\nInterruptTool func(error) bool\n")
+		buf.WriteString("// DeferTool leaves matching tool calls unanswered for later resolution\n// while processing sibling calls, returning Result.Deferred and ErrDeferred.\nDeferTool func(error) bool\n")
+		buf.WriteString("// CountToolCall reports whether a call counts against MaxToolCalls.\nCountToolCall func(afagent.ToolCall) bool\n")
+		buf.WriteString("// FormatToolError formats recoverable tool errors into tool messages.\nFormatToolError func(error) string\n")
+		buf.WriteString("// ValidateToolCall checks each call before dispatch and MaxToolCalls.\nValidateToolCall func(ctx context.Context, call afagent.ToolCall) error\n")
+		buf.WriteString("// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.\nMaxConsecutiveToolCalls int\n")
+		buf.WriteString("// PromptCacheKey sets Request.PromptCacheKey on every model turn.\nPromptCacheKey string\n")
 		buf.WriteString("// Allow selects the tools offered in a run. Nil allows every tool.\nAllow func(ctx context.Context, tool string) bool\n")
 		buf.WriteString("// AdditionalTools and DispatchAdditional supply per-run host tools.\n// Names must be unique; DispatchAdditional must enforce the host's gate.\nAdditionalTools []afagent.ToolSpec\nDispatchAdditional func(context.Context, afagent.ToolCall) (string, error)\n")
 		buf.WriteString("// OnEvent, when set, sees each model response and tool call. With\n// Concurrency above 1 it is called concurrently.\nOnEvent func(afagent.Event)\n")
 		buf.WriteString("// BeforeTurn, when set, may replace the conversation before each model\n// call: to compact a long one, or add messages that arrived meanwhile.\nBeforeTurn func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)\n")
 		buf.WriteString("// BeforeTools can stop a batch after a model response and before any\n// tool starts, using the response and accumulated usage.\nBeforeTools func(ctx context.Context, turn int, response afagent.Response, usage afagent.Usage) error\n")
+		buf.WriteString("// AfterTools runs after a completed tool batch before the next turn.\nAfterTools func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)\n")
+		buf.WriteString("// RecoverModelError inspects a failed model call and may direct a retry.\nRecoverModelError func(ctx context.Context, turn int, req afagent.Request, resp afagent.Response, err error) (afagent.ModelRecovery, error)\n")
+		buf.WriteString("// LastTurnMessage, ToolLimitMessage, and ToolLimitResult customize\n// loop-generated limit prompts and over-limit tool results.\nLastTurnMessage string\nToolLimitMessage string\nToolLimitResult string\n")
 		if returns != nil {
 			fmt.Fprintf(buf, "// Check, when set, vets a decoded answer beyond its schema, such as\n// that it covers every input. Its error goes back to the model as\n// written, and the model answers again within MaxTurns.\nCheck func(ctx context.Context, out %sOutput) error\n", camel(returns.Name))
 		} else {
@@ -166,7 +175,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		if len(tools) > 0 {
 			declaredDispatch = "a.dispatch"
 		}
-		fmt.Fprintf(buf, "loop := afagent.Loop{\nModel: a.Model,\nSystem: %s,\nTools: catalog.Tools,\nMaxTurns: maxTurns,\nMaxToolCalls: maxToolCalls,\nConcurrency: a.Concurrency,\nInterruptTool: a.InterruptTool,\nOnEvent: a.OnEvent,\nBeforeTurn: a.BeforeTurn,\nBeforeTools: a.BeforeTools,\nDispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) { return catalog.Dispatch(ctx, call, %s, a.DispatchAdditional) },\nAnswerOnLastTurn: len(catalog.Tools) > 0,\n", systemExpr, declaredDispatch)
+		fmt.Fprintf(buf, "loop := afagent.Loop{\nModel: a.Model,\nSystem: %s,\nTools: catalog.Tools,\nMaxTurns: maxTurns,\nMaxToolCalls: maxToolCalls,\nConcurrency: a.Concurrency,\nInterruptTool: a.InterruptTool,\nDeferTool: a.DeferTool,\nCountToolCall: a.CountToolCall,\nFormatToolError: a.FormatToolError,\nValidateToolCall: a.ValidateToolCall,\nMaxConsecutiveToolCalls: a.MaxConsecutiveToolCalls,\nPromptCacheKey: a.PromptCacheKey,\nOnEvent: a.OnEvent,\nBeforeTurn: a.BeforeTurn,\nBeforeTools: a.BeforeTools,\nAfterTools: a.AfterTools,\nRecoverModelError: a.RecoverModelError,\nLastTurnMessage: a.LastTurnMessage,\nToolLimitMessage: a.ToolLimitMessage,\nToolLimitResult: a.ToolLimitResult,\nDispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) { return catalog.Dispatch(ctx, call, %s, a.DispatchAdditional) },\nAnswerOnLastTurn: len(catalog.Tools) > 0,\n", systemExpr, declaredDispatch)
 		if returns == nil {
 			buf.WriteString("Output: a.Output,\nCheck: a.CheckOutput,\n}\nreturn loop.Run(ctx, messages)\n}\n\n")
 		} else {

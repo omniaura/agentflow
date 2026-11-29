@@ -128,6 +128,16 @@ type Request struct {
 	// of it, as the model writes it, for adapters that stream it. It is
 	// not the answer. The same rules as OnText apply.
 	OnReasoning func(text string)
+	// OnReasoningDone, when set, is called when a streamed reasoning block
+	// finishes, for adapters that distinguish reasoning block boundaries.
+	OnReasoningDone func()
+	// OnToolCallDelta, when set, receives streamed tool-call argument chunks
+	// as the model writes them (id and name may be empty on follow-up deltas
+	// depending on the provider). The same rules as OnText apply.
+	OnToolCallDelta func(id, name, argsDelta string)
+	// OnToolCallDone, when set, is called when a streamed tool call finishes
+	// accumulating its arguments.
+	OnToolCallDone func(id, name string)
 }
 
 // OutputSpec describes a structured final answer.
@@ -150,6 +160,9 @@ type Usage struct {
 	CachedInputTokens        int `json:"cached_input_tokens,omitempty"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
 	OutputTokens             int `json:"output_tokens"`
+	// ReasoningTokens counts internal reasoning/thinking tokens where reported
+	// by the provider (typically a subset of OutputTokens).
+	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
 }
 
 func (u *Usage) add(o Usage) {
@@ -157,6 +170,7 @@ func (u *Usage) add(o Usage) {
 	u.CachedInputTokens += o.CachedInputTokens
 	u.CacheCreationInputTokens += o.CacheCreationInputTokens
 	u.OutputTokens += o.OutputTokens
+	u.ReasoningTokens += o.ReasoningTokens
 }
 
 // Response is a model's answer: an assistant message.
@@ -240,6 +254,16 @@ const (
 	// Text, as the model writes it, when the adapter streams it. It is not
 	// part of the answer.
 	ReasoningDelta EventKind = "reasoning_delta"
+	// ReasoningDone marks the end of a streamed reasoning block.
+	ReasoningDone EventKind = "reasoning_done"
+	// ToolCallDelta carries a streamed tool-call argument delta in Text, with
+	// Call holding the call's ID and Name when available.
+	ToolCallDelta EventKind = "tool_call_delta"
+	// ToolCallDone marks the completion of a streamed tool call's arguments.
+	ToolCallDone EventKind = "tool_call_done"
+	// LoopBroken fires when MaxConsecutiveToolCalls detects a repeated
+	// single-tool loop and withholds tools for a final synthesis turn.
+	LoopBroken EventKind = "loop_broken"
 )
 
 // Event reports progress, for logs, metrics and streaming to a client.
@@ -280,6 +304,47 @@ type Result struct {
 	// and all completed results; the host must supply tool messages for every
 	// deferred call before resuming the conversation.
 	Deferred []ToolCall
+	// StopReason is set when a hook (BeforeTurn, ToolsForTurn, BeforeTools,
+	// AfterTools, or RecoverModelError) ended the run cleanly via Stop(reason).
+	StopReason string
+	// LoopBroken reports that MaxConsecutiveToolCalls broke a repeated-tool
+	// loop during the run.
+	LoopBroken bool
+}
+
+// StopError ends Loop.Run cleanly (returning a nil error) with
+// Result.StopReason set to Reason. Hooks such as AfterTools or BeforeTurn
+// return Stop("steered"), Stop("view"), or Stop("awaiting_approval") to
+// conclude a run normally after recording completed work.
+type StopError struct {
+	Reason string
+}
+
+func (e *StopError) Error() string {
+	if e.Reason == "" {
+		return "afagent: loop stopped"
+	}
+	return "afagent: loop stopped: " + e.Reason
+}
+
+// Stop returns a *StopError that ends Loop.Run cleanly with Result.StopReason
+// set to reason.
+func Stop(reason string) error {
+	return &StopError{Reason: reason}
+}
+
+// ModelRecovery directs Loop.Run after a failed Model.Complete call when
+// RecoverModelError is set.
+type ModelRecovery struct {
+	// Retry re-runs the turn when true.
+	Retry bool
+	// Messages replaces the conversation before retrying when non-nil.
+	Messages []Message
+	// ForceNoTools withholds tools on the retried turn.
+	ForceNoTools bool
+	// CountTurn keeps the failed call counted against MaxTurns instead of
+	// refunding the turn.
+	CountTurn bool
 }
 
 // ErrDeferred means one or more tool calls in the batch were deferred by
@@ -472,6 +537,36 @@ type Loop struct {
 	LastTurnMessage  string
 	ToolLimitMessage string
 	ToolLimitResult  string
+	// ToolsForTurn, when set, resolves the tools offered for each turn (after
+	// BeforeTurn), replacing Loop.Tools for that turn. Returning Stop(reason)
+	// ends the run cleanly with Result.StopReason set.
+	ToolsForTurn func(ctx context.Context, turn int, messages []Message) ([]ToolSpec, error)
+	// OmitToolsWhenNoToolCalls clears Request.Tools instead of keeping them
+	// alongside Request.NoToolCalls on synthesis turns where tools are
+	// withheld.
+	OmitToolsWhenNoToolCalls bool
+	// ValidateToolCall, when set, checks each tool call before Dispatch and
+	// before counting against MaxToolCalls. A non-nil error returns a failed
+	// Tool message formatted with FormatToolError without running Dispatch,
+	// while valid sibling calls still run.
+	ValidateToolCall func(ctx context.Context, call ToolCall) error
+	// MaxConsecutiveToolCalls, when above 0, breaks repeated single-tool call
+	// loops (identical tool name and arguments for this many consecutive
+	// turns): the repeated call is not dispatched, synthetic tool error and
+	// LoopBreakMessage prompts are appended, and the next turn withholds tools
+	// to synthesize a final answer.
+	MaxConsecutiveToolCalls int
+	// LoopBreakMessage and LoopBreakResult optionally customize the SourceLoop
+	// user prompt and tool-result error text used when MaxConsecutiveToolCalls
+	// breaks a loop.
+	LoopBreakMessage string
+	LoopBreakResult  string
+	// RecoverModelError, when set, inspects a failed Model.Complete call
+	// (when ctx is still active) and may direct the loop to retry (for
+	// example after lowering reasoning effort on ErrTruncated, compacting on a
+	// context-window rejection, or feeding back a provider tool-call validation
+	// error). Returning Stop(reason) ends the run cleanly.
+	RecoverModelError func(ctx context.Context, turn int, req Request, resp Response, err error) (ModelRecovery, error)
 	// PromptCacheKey, when set, is passed on every Request.PromptCacheKey.
 	PromptCacheKey string
 	// Concurrency is how many tool calls of one turn run at once; 0 or 1
@@ -480,6 +575,18 @@ type Loop struct {
 	// OnEvent, if set, is called from the tools' goroutines when
 	// Concurrency is above 1, so it must be safe for concurrent use.
 	OnEvent func(Event)
+}
+
+// maxConsecutiveRecoveries bounds consecutive RecoverModelError retries so a
+// faulty recovery hook cannot loop indefinitely when CountTurn is false.
+const maxConsecutiveRecoveries = 8
+
+func stopError(err error) (*StopError, bool) {
+	var se *StopError
+	if errors.As(err, &se) && se != nil {
+		return se, true
+	}
+	return nil, false
 }
 
 // Run continues the conversation in messages until the model answers
@@ -496,9 +603,9 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 			if own != nil {
 				own(e)
 			}
-			text := e.Kind == TextDelta || e.Kind == ReasoningDelta
+			streamEvt := e.Kind == TextDelta || e.Kind == ReasoningDelta || e.Kind == ReasoningDone || e.Kind == ToolCallDelta || e.Kind == ToolCallDone
 			for _, o := range obs {
-				if o.text || !text {
+				if o.text || !streamEvt {
 					o.fn(e)
 				}
 			}
@@ -513,42 +620,67 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 		maxTurns = DefaultMaxTurns
 	}
 	var (
-		forceNoTools    bool
-		extraTurnUsed   bool
-		lastTurnNudged  bool
-		toolLimitNudged bool
+		forceNoTools          bool
+		extraTurnUsed         bool
+		lastTurnNudged        bool
+		toolLimitNudged       bool
+		consecutiveRecoveries int
+		detector              = LoopDetector{MaxConsecutive: l.MaxConsecutiveToolCalls}
 	)
 	for res.Turns < maxTurns {
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
 		res.Turns++
+		hasTools := len(l.Tools) > 0 || l.ToolsForTurn != nil
 		spent := l.MaxToolCalls > 0 && res.ToolCalls >= l.MaxToolCalls
 		last := l.AnswerOnLastTurn && res.Turns == maxTurns
-		if spent && !toolLimitNudged && l.ToolLimitMessage != "" && len(l.Tools) > 0 {
+		if spent && !toolLimitNudged && l.ToolLimitMessage != "" && hasTools {
 			toolLimitNudged = true
 			res.Messages = append(res.Messages, Message{Role: User, Content: l.ToolLimitMessage, Source: SourceLoop})
-		} else if last && !spent && !forceNoTools && !lastTurnNudged && l.LastTurnMessage != "" && len(l.Tools) > 0 && res.Turns > 1 && res.ToolCalls > 0 {
+		} else if last && !spent && !forceNoTools && !lastTurnNudged && l.LastTurnMessage != "" && hasTools && res.Turns > 1 && res.ToolCalls > 0 {
 			lastTurnNudged = true
 			res.Messages = append(res.Messages, Message{Role: User, Content: l.LastTurnMessage, Source: SourceLoop})
 		}
 		if l.BeforeTurn != nil {
 			msgs, err := l.BeforeTurn(ctx, res.Turns, res.Messages)
 			if err != nil {
+				if se, ok := stopError(err); ok {
+					if msgs != nil {
+						res.Messages = msgs
+					}
+					res.StopReason = se.Reason
+					return res, nil
+				}
 				return res, err
 			}
 			res.Messages = msgs
 		}
+		turnTools := l.Tools
+		if l.ToolsForTurn != nil {
+			var err error
+			turnTools, err = l.ToolsForTurn(ctx, res.Turns, res.Messages)
+			if err != nil {
+				if se, ok := stopError(err); ok {
+					res.StopReason = se.Reason
+					return res, nil
+				}
+				return res, err
+			}
+		}
 		req := Request{
 			System:         l.System,
 			Messages:       res.Messages,
-			Tools:          l.Tools,
+			Tools:          turnTools,
 			Output:         l.Output,
 			PromptCacheKey: l.PromptCacheKey,
 		}
 		turnForcedNoTools := forceNoTools
 		forceNoTools = false
-		req.NoToolCalls = len(l.Tools) > 0 && (spent || last || turnForcedNoTools)
+		req.NoToolCalls = len(turnTools) > 0 && (spent || last || turnForcedNoTools)
+		if req.NoToolCalls && l.OmitToolsWhenNoToolCalls {
+			req.Tools = nil
+		}
 		// held is the turn's text while Check may still reject it. The
 		// mutex keeps a Model that breaks OnText's contract from racing.
 		var (
@@ -580,14 +712,65 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 					l.emit(Event{Kind: ReasoningDelta, Turn: turn, Text: text})
 				}
 			}
+			req.OnReasoningDone = func() {
+				mu.Lock()
+				defer mu.Unlock()
+				if !closed {
+					l.emit(Event{Kind: ReasoningDone, Turn: turn})
+				}
+			}
+			req.OnToolCallDelta = func(id, name, argsDelta string) {
+				mu.Lock()
+				defer mu.Unlock()
+				if !closed {
+					call := &ToolCall{ID: id, Name: name}
+					l.emit(Event{Kind: ToolCallDelta, Turn: turn, Call: call, Text: argsDelta})
+				}
+			}
+			req.OnToolCallDone = func(id, name string) {
+				mu.Lock()
+				defer mu.Unlock()
+				if !closed {
+					call := &ToolCall{ID: id, Name: name}
+					l.emit(Event{Kind: ToolCallDone, Turn: turn, Call: call})
+				}
+			}
 		}
 		resp, err := l.Model.Complete(ctx, req)
 		mu.Lock()
 		closed = true
 		mu.Unlock()
 		if err != nil {
+			res.Usage.add(resp.Usage)
+			if l.RecoverModelError != nil && ctx.Err() == nil {
+				rec, recErr := l.RecoverModelError(ctx, res.Turns, req, resp, err)
+				if recErr != nil {
+					if se, ok := stopError(recErr); ok {
+						res.StopReason = se.Reason
+						return res, nil
+					}
+					return res, fmt.Errorf("afagent: turn %d: %w", res.Turns, recErr)
+				}
+				if rec.Retry && consecutiveRecoveries < maxConsecutiveRecoveries {
+					consecutiveRecoveries++
+					if rec.Messages != nil {
+						res.Messages = rec.Messages
+					}
+					if rec.ForceNoTools {
+						forceNoTools = true
+					}
+					if !rec.CountTurn {
+						res.Turns--
+					}
+					continue
+				}
+			}
+			if errors.Is(err, context.Canceled) && resp.Message.Content != "" && len(resp.Message.ToolCalls) == 0 {
+				res.Final = resp.Message.Content
+			}
 			return res, fmt.Errorf("afagent: turn %d: %w", res.Turns, err)
 		}
+		consecutiveRecoveries = 0
 		resp.Message.Role = Assistant
 		res.Usage.add(resp.Usage)
 		res.Messages = append(res.Messages, resp.Message)
@@ -607,6 +790,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 		}
 		l.emit(Event{Kind: ModelResponded, Turn: res.Turns, Response: &resp})
 		if final {
+			detector.Reset()
 			if rejected != nil {
 				l.emit(Event{Kind: AnswerRejected, Turn: res.Turns, Err: rejected})
 				var fb *AnswerFeedback
@@ -650,17 +834,57 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 		if req.NoToolCalls {
 			return res, errors.New("afagent: the model called tools when it was told not to")
 		}
+		if l.MaxConsecutiveToolCalls > 0 {
+			if det, broken := detector.RecordTurn(res.Turns, resp.Message.ToolCalls); broken {
+				res.LoopBroken = true
+				l.emit(Event{Kind: LoopBroken, Turn: res.Turns, Call: &det.Call})
+				for _, call := range resp.Message.ToolCalls {
+					res.Messages = append(res.Messages, Message{
+						Role:       Tool,
+						ToolCallID: call.ID,
+						Content:    l.loopBreakResultText(),
+						IsError:    true,
+					})
+				}
+				res.Messages = append(res.Messages, Message{
+					Role:    User,
+					Content: l.loopBreakMessageText(),
+					Source:  SourceLoop,
+				})
+				forceNoTools = true
+				if res.Turns == maxTurns && !extraTurnUsed {
+					maxTurns++
+					extraTurnUsed = true
+				}
+				detector.Reset()
+				continue
+			}
+		}
 		if l.BeforeTools != nil {
 			if err := l.BeforeTools(ctx, res.Turns, resp, res.Usage); err != nil {
+				if se, ok := stopError(err); ok {
+					res.StopReason = se.Reason
+					return res, nil
+				}
 				return res, err
 			}
 		}
 		calls := resp.Message.ToolCalls
+		var validationErrs []error
+		if l.ValidateToolCall != nil {
+			validationErrs = make([]error, len(calls))
+			for i, call := range calls {
+				validationErrs[i] = l.ValidateToolCall(ctx, call)
+			}
+		}
 		limitRefused := make([]bool, len(calls))
 		limitHit := false
 		if l.MaxToolCalls > 0 {
 			remaining := max(0, l.MaxToolCalls-res.ToolCalls)
 			for i, call := range calls {
+				if validationErrs != nil && validationErrs[i] != nil {
+					continue
+				}
 				if l.CountToolCall != nil && !l.CountToolCall(call) {
 					continue
 				}
@@ -672,7 +896,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 				}
 			}
 		}
-		results, attempted, deferred, interrupt := l.runTools(ctx, res.Turns, calls, limitRefused)
+		results, attempted, deferred, interrupt := l.runTools(ctx, res.Turns, calls, validationErrs, limitRefused)
 		res.Messages = append(res.Messages, results...)
 		res.ToolCalls += attempted
 		if len(deferred) > 0 {
@@ -687,11 +911,18 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 		if l.AfterTools != nil {
 			msgs, err := l.AfterTools(ctx, res.Turns, res.Messages)
 			if err != nil {
+				if se, ok := stopError(err); ok {
+					if msgs != nil {
+						res.Messages = msgs
+					}
+					res.StopReason = se.Reason
+					return res, nil
+				}
 				return res, err
 			}
 			res.Messages = msgs
 		}
-		if limitHit && res.Turns < maxTurns && len(l.Tools) > 0 && l.ToolLimitMessage != "" && !toolLimitNudged {
+		if limitHit && res.Turns < maxTurns && len(turnTools) > 0 && l.ToolLimitMessage != "" && !toolLimitNudged {
 			toolLimitNudged = true
 			res.Messages = append(res.Messages, Message{Role: User, Content: l.ToolLimitMessage, Source: SourceLoop})
 		}
@@ -712,6 +943,20 @@ func (l *Loop) limitResultText() string {
 	return fmt.Sprintf("not run: the limit of %d tool calls is reached; answer with what you have", l.MaxToolCalls)
 }
 
+func (l *Loop) loopBreakResultText() string {
+	if l.LoopBreakResult != "" {
+		return l.LoopBreakResult
+	}
+	return "not run: repeated identical tool call loop detected; synthesize your answer from the results you already have"
+}
+
+func (l *Loop) loopBreakMessageText() string {
+	if l.LoopBreakMessage != "" {
+		return l.LoopBreakMessage
+	}
+	return "You have called the same tool with identical arguments multiple times in a row. Stop calling tools and write your final answer now using the information you already gathered."
+}
+
 func (l *Loop) formatToolErr(err error) string {
 	if l.FormatToolError != nil {
 		return l.FormatToolError(err)
@@ -721,13 +966,19 @@ func (l *Loop) formatToolErr(err error) string {
 
 // runTools runs the calls of one turn and returns their results in call
 // order, since providers expect them so.
-func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, limitRefused []bool) ([]Message, int, []ToolCall, error) {
+func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validationErrs []error, limitRefused []bool) ([]Message, int, []ToolCall, error) {
 	sequential := l.InterruptTool != nil || l.DeferTool != nil || l.Concurrency <= 1 || len(calls) == 1
 	if sequential {
 		results := make([]Message, 0, len(calls))
 		var deferred []ToolCall
 		counted := 0
 		for i, call := range calls {
+			if validationErrs != nil && validationErrs[i] != nil {
+				content := l.formatToolErr(validationErrs[i])
+				l.emit(Event{Kind: ToolReturned, Turn: turn, Call: &call, Result: content, Err: validationErrs[i]})
+				results = append(results, Message{Role: Tool, ToolCallID: call.ID, Content: content, IsError: true})
+				continue
+			}
 			if limitRefused[i] {
 				results = append(results, Message{Role: Tool, ToolCallID: call.ID, Content: l.limitResultText(), IsError: true})
 				continue
@@ -768,6 +1019,12 @@ func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, limitRe
 	sem := make(chan struct{}, l.Concurrency)
 	var wg sync.WaitGroup
 	for i, call := range calls {
+		if validationErrs != nil && validationErrs[i] != nil {
+			content := l.formatToolErr(validationErrs[i])
+			l.emit(Event{Kind: ToolReturned, Turn: turn, Call: &call, Result: content, Err: validationErrs[i]})
+			results[i] = Message{Role: Tool, ToolCallID: call.ID, Content: content, IsError: true}
+			continue
+		}
 		if limitRefused[i] {
 			results[i] = Message{Role: Tool, ToolCallID: call.ID, Content: l.limitResultText(), IsError: true}
 			continue
