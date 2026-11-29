@@ -146,6 +146,7 @@ func (l *linter) checkAgent(a *decl.Agent) {
 		quoted[i] = strconv.Quote(t)
 	}
 	switch {
+	case a.SystemNone:
 	case a.System != "" && !slices.Contains(l.titleTexts, a.System):
 		off := l.directiveOffset(a, ".system")
 		l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agent %s: no prompt titled %q in this file (have %s)", a.Name, a.System, strings.Join(quoted, ", ")))

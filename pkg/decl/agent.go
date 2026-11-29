@@ -2,12 +2,17 @@ package decl
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // AgentDirectives are the directives allowed inside an agent section.
-var AgentDirectives = []string{".system", ".tools", ".maxturns", ".maxcalls", ".returns", ".serve"}
+var AgentDirectives = []string{
+	".system", ".tools", ".maxturns", ".maxcalls", ".returns", ".serve",
+	".loopbreak", ".omittools", ".watchdog", ".compact", ".budget", ".proactive", ".recover",
+}
 
 // Agent is a parsed .agent section: a tool-calling loop over the file's
 // prompts and tools.
@@ -19,19 +24,52 @@ var AgentDirectives = []string{".system", ".tools", ".maxturns", ".maxcalls", ".
 //	Answers customer questions about their orders.
 //
 // Without .system, the system prompt is the file's only .title prompt, if it
-// has exactly one. Without .tools, the agent can call every tool declared
-// in the file. With .returns, its final answer is the named .output. With
-// .serve METHOD /path, it is also served over HTTP.
+// has exactly one. Use .system none to supply a runtime System string instead
+// of binding a prompt in this file. Without .tools, the agent can call every
+// tool declared in the file. With .returns, its final answer is the named
+// .output. With .serve METHOD /path, it is also served over HTTP.
 type Agent struct {
 	Name string
-	// System is the title of the system prompt, or "" when inferred.
+	// System is the title of the system prompt, or "" when inferred or SystemNone.
 	System string
+	// SystemNone, from .system none, leaves the system prompt to a runtime
+	// string field on the generated agent struct instead of a .title prompt.
+	SystemNone bool
 	// Tools are the tool names, or nil for every tool in the file.
 	Tools    []string
 	MaxTurns int
 	// MaxToolCalls, from .maxcalls, bounds the tool calls of a run; 0 means
 	// no bound.
 	MaxToolCalls int
+	// LoopBreak, from .loopbreak, bounds consecutive identical single-tool
+	// calls before forcing a synthesis turn; 0 means disabled by default.
+	LoopBreak int
+	// OmitTools, from .omittools, clears Request.Tools on no-tool synthesis turns.
+	OmitTools bool
+	// WatchdogFirstChunk and WatchdogStall, from .watchdog <first> <stall>,
+	// wrap the agent's model in an afmodel.Watchdog stream timeout guard.
+	WatchdogFirstChunk time.Duration
+	WatchdogStall      time.Duration
+	// Compact and CompactKeepRounds, from .compact [keep_rounds], enable
+	// mid-turn tool-history compaction retaining the most recent rounds.
+	Compact           bool
+	CompactKeepRounds int
+	// Budget, BudgetCompactRatio, and BudgetSynthesisRatio, from
+	// .budget <compact_ratio> <synthesis_ratio>, enable pre-turn context-window
+	// budgeting.
+	Budget               bool
+	BudgetCompactRatio   float64
+	BudgetSynthesisRatio float64
+	// Proactive, ProactiveStartRatio, ProactiveBlockingRatio, and
+	// ProactiveMinYield, from .proactive <start> <blocking> [min_yield], enable
+	// background async snapshot compaction.
+	Proactive              bool
+	ProactiveStartRatio    float64
+	ProactiveBlockingRatio float64
+	ProactiveMinYield      float64
+	// Recover, from .recover, enables one-shot emergency compaction and
+	// provider context-overflow recovery.
+	Recover bool
 	// Returns names the .output the final answer must be, or "" for text.
 	Returns string
 	// ServeMethod and ServePath are the HTTP route of .serve, if any.
@@ -57,9 +95,16 @@ func ParseAgent(src []byte, start, end int) (*Agent, error) {
 		b := []byte(l)
 		switch {
 		case hasDirective(b, ".system"):
-			a.System = strings.TrimSpace(strings.TrimPrefix(l, ".system"))
-			if a.System == "" {
-				return nil, &Error{Offset: off, Msg: ".system needs the title of a prompt in this file"}
+			sys := strings.TrimSpace(strings.TrimPrefix(l, ".system"))
+			if sys == "" {
+				return nil, &Error{Offset: off, Msg: ".system needs the title of a prompt in this file, or none"}
+			}
+			if sys == "none" {
+				a.SystemNone = true
+				a.System = ""
+			} else {
+				a.SystemNone = false
+				a.System = sys
 			}
 		case hasDirective(b, ".tools"):
 			names := strings.FieldsFunc(strings.TrimPrefix(l, ".tools"), func(r rune) bool { return r == ' ' || r == '\t' || r == ',' })
@@ -102,6 +147,87 @@ func ParseAgent(src []byte, start, end int) (*Agent, error) {
 				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".maxturns needs a positive integer, got %q", v)}
 			}
 			a.MaxTurns = n
+		case hasDirective(b, ".loopbreak"):
+			v := strings.TrimSpace(strings.TrimPrefix(l, ".loopbreak"))
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".loopbreak needs a positive integer, got %q", v)}
+			}
+			a.LoopBreak = n
+		case hasDirective(b, ".omittools"):
+			if rest := strings.TrimSpace(strings.TrimPrefix(l, ".omittools")); rest != "" {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".omittools takes no arguments, got %q", rest)}
+			}
+			a.OmitTools = true
+		case hasDirective(b, ".watchdog"):
+			fields := strings.Fields(strings.TrimPrefix(l, ".watchdog"))
+			if len(fields) != 2 {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".watchdog needs <first_chunk> <stall> durations, such as .watchdog 90s 120s; got %q", strings.TrimSpace(strings.TrimPrefix(l, ".watchdog")))}
+			}
+			first, err1 := time.ParseDuration(fields[0])
+			stall, err2 := time.ParseDuration(fields[1])
+			if err1 != nil || err2 != nil || first < 0 || stall < 0 || (first == 0 && stall == 0) {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".watchdog needs non-negative durations with at least one positive, got %q", strings.TrimSpace(strings.TrimPrefix(l, ".watchdog")))}
+			}
+			a.WatchdogFirstChunk = first
+			a.WatchdogStall = stall
+		case hasDirective(b, ".compact"):
+			fields := strings.Fields(strings.TrimPrefix(l, ".compact"))
+			if len(fields) > 1 {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".compact takes an optional positive keep_rounds integer, got %q", strings.TrimSpace(strings.TrimPrefix(l, ".compact")))}
+			}
+			keep := 2
+			if len(fields) == 1 {
+				n, err := strconv.Atoi(fields[0])
+				if err != nil || n < 1 {
+					return nil, &Error{Offset: off, Msg: fmt.Sprintf(".compact keep_rounds must be a positive integer, got %q", fields[0])}
+				}
+				keep = n
+			}
+			a.Compact = true
+			a.CompactKeepRounds = keep
+		case hasDirective(b, ".budget"):
+			fields := strings.Fields(strings.TrimPrefix(l, ".budget"))
+			if len(fields) != 2 {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".budget needs <compact_ratio> <synthesis_ratio>, such as .budget 0.70 0.85; got %q", strings.TrimSpace(strings.TrimPrefix(l, ".budget")))}
+			}
+			compactRatio, err1 := strconv.ParseFloat(fields[0], 64)
+			synthRatio, err2 := strconv.ParseFloat(fields[1], 64)
+			if err1 != nil || err2 != nil || math.IsNaN(compactRatio) || math.IsInf(compactRatio, 0) || math.IsNaN(synthRatio) || math.IsInf(synthRatio, 0) || compactRatio <= 0 || synthRatio <= compactRatio || synthRatio > 1 {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".budget needs 0 < compact_ratio < synthesis_ratio <= 1, got %q", strings.TrimSpace(strings.TrimPrefix(l, ".budget")))}
+			}
+			a.Budget = true
+			a.BudgetCompactRatio = compactRatio
+			a.BudgetSynthesisRatio = synthRatio
+		case hasDirective(b, ".proactive"):
+			fields := strings.Fields(strings.TrimPrefix(l, ".proactive"))
+			if len(fields) != 2 && len(fields) != 3 {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".proactive needs <start_ratio> <blocking_ratio> [min_yield], such as .proactive 0.75 0.90 0.10; got %q", strings.TrimSpace(strings.TrimPrefix(l, ".proactive")))}
+			}
+			startRatio, err1 := strconv.ParseFloat(fields[0], 64)
+			blockRatio, err2 := strconv.ParseFloat(fields[1], 64)
+			minYield := 0.10
+			var err3 error
+			if len(fields) == 3 {
+				minYield, err3 = strconv.ParseFloat(fields[2], 64)
+			}
+			if err1 != nil || err2 != nil || err3 != nil ||
+				math.IsNaN(startRatio) || math.IsInf(startRatio, 0) ||
+				math.IsNaN(blockRatio) || math.IsInf(blockRatio, 0) ||
+				math.IsNaN(minYield) || math.IsInf(minYield, 0) ||
+				startRatio <= 0 || blockRatio <= startRatio || blockRatio > 1 ||
+				minYield < 0 || minYield >= 1 {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".proactive needs 0 < start < blocking <= 1 and 0 <= min_yield < 1, got %q", strings.TrimSpace(strings.TrimPrefix(l, ".proactive")))}
+			}
+			a.Proactive = true
+			a.ProactiveStartRatio = startRatio
+			a.ProactiveBlockingRatio = blockRatio
+			a.ProactiveMinYield = minYield
+		case hasDirective(b, ".recover"):
+			if rest := strings.TrimSpace(strings.TrimPrefix(l, ".recover")); rest != "" {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".recover takes no arguments, got %q", rest)}
+			}
+			a.Recover = true
 		default:
 			desc = append(desc, l)
 		}
