@@ -281,3 +281,120 @@ func TestControllerSynthesisBudgetCountsRetainedToolSchemas(t *testing.T) {
 		t.Fatalf("expected ToolSchemaChars and EstimatedInputChars to include retained tools, got %+v", state.LastBudgetCheck)
 	}
 }
+
+func TestControllerPrependedMessageResetsObservedPrefix(t *testing.T) {
+	calls := 0
+	var turn2Check afcompact.BudgetCheck
+	loop := afagent.Loop{
+		Model: afagent.ModelFunc(func(_ context.Context, _ afagent.Request) (afagent.Response, error) {
+			calls++
+			if calls == 1 {
+				return afagent.Response{
+					Usage: afagent.Usage{InputTokens: 200},
+					Message: afagent.Message{
+						Role:      afagent.Assistant,
+						ToolCalls: []afagent.ToolCall{{ID: "c1", Name: "echo", Arguments: `{}`}},
+					},
+				}, nil
+			}
+			return afagent.Response{
+				Message: afagent.Message{Role: afagent.Assistant, Content: "done"},
+			}, nil
+		}),
+		Tools: []afagent.ToolSpec{{Name: "echo", Schema: []byte(`{"type":"object"}`)}},
+		Dispatch: func(_ context.Context, _ afagent.ToolCall) (string, error) {
+			return "ok", nil
+		},
+		BeforeTurn: func(_ context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error) {
+			if turn == 2 {
+				// Prepend a tiny notice: previously observed huge message shifts right and
+				// must not be double-counted as new CharsSincePrompt.
+				return append([]afagent.Message{{Role: afagent.User, Content: "notice"}}, messages...), nil
+			}
+			return messages, nil
+		},
+	}
+
+	state := &afcompact.RunState{}
+	ctrl := afcompact.NewController(afcompact.ContextConfig{
+		Limits:       afcompact.ModelLimits{MaxTotalTokens: 2000},
+		EnableBudget: true,
+		State:        state,
+		OnBudgetCheck: func(turn int, check afcompact.BudgetCheck) {
+			if turn == 2 {
+				turn2Check = check
+			}
+		},
+	})
+	defer ctrl.Close()
+	ctrl.WrapLoop(&loop)
+
+	res, err := loop.Run(context.Background(), []afagent.Message{
+		{Role: afagent.User, Content: strings.Repeat("a", 800)},
+	})
+	if err != nil || res.Final != "done" {
+		t.Fatalf("run failed: err=%v final=%q", err, res.Final)
+	}
+	if turn2Check.ObservedTokensUsed {
+		t.Fatalf("prepended message must reset observed prefix instead of reusing stale prompt tokens: %+v", turn2Check)
+	}
+}
+
+func TestControllerRecomputesRequestCharsWithPostChangeToolsForTurn(t *testing.T) {
+	seenRequestChars := 0
+	calls := 0
+	smallTool := afagent.ToolSpec{Name: "small", Description: "tiny", Schema: []byte(`{"type":"object"}`)}
+	hugeTool := afagent.ToolSpec{Name: "huge", Description: strings.Repeat("h", 900), Schema: []byte(`{"type":"object"}`)}
+
+	loop := afagent.Loop{
+		Model: afagent.ModelFunc(func(_ context.Context, _ afagent.Request) (afagent.Response, error) {
+			calls++
+			if calls == 1 {
+				return afagent.Response{}, &afagent.ModelError{Status: 400, Err: errors.New("400 Bad Request")}
+			}
+			return afagent.Response{Message: afagent.Message{Role: afagent.Assistant, Content: "recovered"}}, nil
+		}),
+		OmitToolsWhenNoToolCalls: false,
+		ToolsForTurn: func(_ context.Context, _ int, messages []afagent.Message) ([]afagent.ToolSpec, error) {
+			for _, m := range messages {
+				if m.Source == afagent.SourceLoop {
+					return []afagent.ToolSpec{hugeTool}, nil
+				}
+			}
+			return []afagent.ToolSpec{smallTool}, nil
+		},
+		RecoverModelError: func(_ context.Context, _ int, _ afagent.Request, _ afagent.Response, _ error) (afagent.ModelRecovery, error) {
+			return afagent.ModelRecovery{
+				Retry:    true,
+				Messages: []afagent.Message{{Role: afagent.User, Content: "short"}},
+			}, nil
+		},
+	}
+
+	// 600-token window -> 450 available tokens = 1800 chars; 85% synthesis = 1530 chars.
+	// Message (~1460 chars) + smallTool (~90 chars) >= 1530 forces synthesis (appends
+	// SourceLoop message), while 1460 + synthesis overhead (~220) <= 1800 fits.
+	// ToolsForTurn switches from smallTool to hugeTool (>900 chars); lastRequestChars
+	// must reflect hugeTool, not smallTool.
+	ctrl := afcompact.NewController(afcompact.ContextConfig{
+		Limits:        afcompact.ModelLimits{MaxTotalTokens: 600},
+		EnableBudget:  true,
+		EnableRecover: true,
+		IsUnstructuredOverflow: func(_ error, requestChars int) bool {
+			seenRequestChars = requestChars
+			return false
+		},
+	})
+	defer ctrl.Close()
+	ctrl.WrapLoop(&loop)
+
+	res, err := loop.Run(context.Background(), []afagent.Message{
+		{Role: afagent.User, Content: strings.Repeat("m", 1460)},
+	})
+	if err != nil || res.Final != "recovered" {
+		t.Fatalf("run failed: err=%v final=%q", err, res.Final)
+	}
+	if seenRequestChars < 2300 {
+		t.Fatalf("expected lastRequestChars to include post-synthesis hugeTool (>2300), got %d", seenRequestChars)
+	}
+}

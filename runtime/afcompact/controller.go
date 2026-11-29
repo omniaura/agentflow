@@ -2,6 +2,7 @@ package afcompact
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"time"
 
@@ -93,7 +94,7 @@ type Controller struct {
 	adapter            Adapter[afagent.Message]
 	recoveryAdapter    Adapter[afagent.Message]
 	async              AsyncCompactor[afagent.Message]
-	lastObservedMsgLen int
+	lastObservedHashes [][32]byte
 	lastRequestChars   int
 	cachedTurn         int
 	cachedTools        []afagent.ToolSpec
@@ -183,7 +184,47 @@ func (c *Controller) messageChars(messages []afagent.Message, systemChars int) i
 func (c *Controller) resetObserved() {
 	c.state.LastPromptTokens = 0
 	c.state.CharsSincePrompt = 0
-	c.lastObservedMsgLen = 0
+	c.lastObservedHashes = nil
+}
+
+func (c *Controller) hashMessage(m afagent.Message) ([32]byte, bool) {
+	if c.adapter.MarshalMessage != nil {
+		b, err := c.adapter.MarshalMessage(m)
+		if err != nil {
+			return [32]byte{}, false
+		}
+		return sha256.Sum256(b), true
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	return sha256.Sum256(b), true
+}
+
+func (c *Controller) hashMessages(messages []afagent.Message) [][32]byte {
+	hashes := make([][32]byte, len(messages))
+	for i, m := range messages {
+		h, ok := c.hashMessage(m)
+		if !ok {
+			return nil
+		}
+		hashes[i] = h
+	}
+	return hashes
+}
+
+func (c *Controller) prefixMatchesObserved(messages []afagent.Message) bool {
+	if len(messages) < len(c.lastObservedHashes) {
+		return false
+	}
+	for i, want := range c.lastObservedHashes {
+		got, ok := c.hashMessage(messages[i])
+		if !ok || got != want {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Controller) checkBudget(messages []afagent.Message, systemChars int, tools []afagent.ToolSpec, omitTools bool) BudgetCheck {
@@ -274,9 +315,9 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			c.state.BaseLen = len(messages)
 		}
 
-		if c.lastObservedMsgLen > 0 {
-			if c.lastObservedMsgLen <= len(messages) && c.adapter.Size != nil {
-				c.state.CharsSincePrompt = c.adapter.Size(messages[c.lastObservedMsgLen:])
+		if len(c.lastObservedHashes) > 0 {
+			if c.prefixMatchesObserved(messages) && c.adapter.Size != nil {
+				c.state.CharsSincePrompt = c.adapter.Size(messages[len(c.lastObservedHashes):])
 			} else {
 				c.resetObserved()
 			}
@@ -392,12 +433,21 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			}
 		}
 
-		// If messages changed during compaction or synthesis, invalidate the
-		// pre-compaction ToolsForTurn cache so the loop resolves tools from the
-		// final turn messages.
+		// If messages changed during compaction or synthesis, resolve tools
+		// again from the final messages so both lastRequestChars and the
+		// loop's cached ToolsForTurn use the post-change tool set.
 		if messagesChanged {
 			c.cachedTurn = 0
 			c.cachedTools = nil
+			if origToolsForTurn != nil {
+				var err error
+				turnTools, err = origToolsForTurn(ctx, turn, messages)
+				if err != nil {
+					return messages, err
+				}
+				c.cachedTurn = turn
+				c.cachedTools = turnTools
+			}
 		}
 
 		c.lastRequestChars = c.messageChars(messages, sysChars)
@@ -430,7 +480,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			if err == nil && resp.Usage.InputTokens > 0 {
 				c.state.LastPromptTokens = int64(resp.Usage.InputTokens)
 				c.state.CharsSincePrompt = 0
-				c.lastObservedMsgLen = len(req.Messages)
+				c.lastObservedHashes = c.hashMessages(req.Messages)
 			}
 			return resp, err
 		})
