@@ -749,9 +749,9 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 						res.StopReason = se.Reason
 						return res, nil
 					}
-					return res, fmt.Errorf("afagent: turn %d: %w", res.Turns, recErr)
+					return res, fmt.Errorf("afagent: turn %d: %w", res.Turns, errors.Join(err, recErr))
 				}
-				if rec.Retry && consecutiveRecoveries < maxConsecutiveRecoveries {
+				if rec.Retry && consecutiveRecoveries < maxConsecutiveRecoveries && (!rec.CountTurn || res.Turns < maxTurns) {
 					consecutiveRecoveries++
 					if rec.Messages != nil {
 						res.Messages = rec.Messages
@@ -864,6 +864,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 			if err := l.BeforeTools(ctx, res.Turns, resp, res.Usage); err != nil {
 				if se, ok := stopError(err); ok {
 					res.StopReason = se.Reason
+					res.Deferred = append([]ToolCall(nil), resp.Message.ToolCalls...)
 					return res, nil
 				}
 				return res, err

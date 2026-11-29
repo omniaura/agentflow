@@ -116,6 +116,9 @@ func TestLoopCleanStopFromHooks(t *testing.T) {
 		if err != nil || res.StopReason != "awaiting_approval" || dispatched != 0 || res.Usage.InputTokens != 10 {
 			t.Fatalf("res=%+v err=%v dispatched=%d", res, err, dispatched)
 		}
+		if len(res.Deferred) != 1 || res.Deferred[0].Name != "send" {
+			t.Fatalf("Deferred = %+v, want [send]", res.Deferred)
+		}
 	})
 }
 
@@ -221,6 +224,43 @@ func TestLoopRecoverModelErrorAndUsagePreservation(t *testing.T) {
 	if res.Usage != wantUsage {
 		t.Fatalf("usage = %+v, want %+v", res.Usage, wantUsage)
 	}
+}
+
+func TestLoopRecoverModelErrorCountedAtLimitAndJoinErrors(t *testing.T) {
+	t.Run("counted retry on last turn preserves original model error", func(t *testing.T) {
+		modelErr := errors.New("upstream overloaded")
+		calls := 0
+		l := Loop{
+			Model: ModelFunc(func(context.Context, Request) (Response, error) {
+				calls++
+				return Response{}, modelErr
+			}),
+			MaxTurns: 1,
+			RecoverModelError: func(context.Context, int, Request, Response, error) (ModelRecovery, error) {
+				return ModelRecovery{Retry: true, CountTurn: true}, nil
+			},
+		}
+		_, err := l.Run(t.Context(), []Message{{Role: User, Content: "go"}})
+		if !errors.Is(err, modelErr) || errors.Is(err, ErrMaxTurns) || calls != 1 {
+			t.Fatalf("err=%v calls=%d, want original modelErr without ErrMaxTurns", err, calls)
+		}
+	})
+	t.Run("recovery failure joins original model error and recovery error", func(t *testing.T) {
+		modelErr := errors.New("context too long")
+		recErr := errors.New("compactor unavailable")
+		l := Loop{
+			Model: ModelFunc(func(context.Context, Request) (Response, error) {
+				return Response{}, modelErr
+			}),
+			RecoverModelError: func(context.Context, int, Request, Response, error) (ModelRecovery, error) {
+				return ModelRecovery{}, recErr
+			},
+		}
+		_, err := l.Run(t.Context(), []Message{{Role: User, Content: "go"}})
+		if !errors.Is(err, modelErr) || !errors.Is(err, recErr) {
+			t.Fatalf("err=%v, want both modelErr and recErr joined", err)
+		}
+	})
 }
 
 func TestLoopPartialTextAndUsageOnCancel(t *testing.T) {
