@@ -621,6 +621,8 @@ type AsyncCompactor[M any] struct {
 	AppliedEnd         int
 	AppliedPrefix      int
 	appliedRetainedIdx map[int]int
+	lastFoldErr        error
+	lastReduction      ContextReduction
 	attempted          bool
 }
 
@@ -835,6 +837,7 @@ func (a *AsyncCompactor[M]) Step(ctx context.Context, messages []M, check Budget
 			case result = <-job.done:
 			default:
 				a.pending = nil
+				a.lastFoldErr = context.DeadlineExceeded
 				job.cancel()
 				if emit != nil {
 					emit(TurnEvent{Phase: PhaseFailed, Stage: StageFold, Turn: job.turn, CharsBefore: job.chars, CharsAfter: job.chars, Err: context.DeadlineExceeded})
@@ -878,6 +881,7 @@ func (a *AsyncCompactor[M]) Step(ctx context.Context, messages []M, check Budget
 				failErr = errors.New("async fold note did not shrink the request")
 			}
 		}
+		a.lastFoldErr = failErr
 		if emit != nil {
 			emit(TurnEvent{Phase: PhaseFailed, Stage: StageFold, Turn: job.turn, CharsBefore: job.chars, CharsAfter: job.chars, Err: failErr})
 		}
@@ -886,6 +890,8 @@ func (a *AsyncCompactor[M]) Step(ctx context.Context, messages []M, check Budget
 		}
 		return messages, false, nil
 	}
+	a.lastFoldErr = nil
+	a.lastReduction = ContextReduction{}
 	replacement = append(replacement, messages[job.end:]...)
 	a.AppliedEnd, a.AppliedPrefix = job.end, len(job.retained)
 	if len(job.retainedIndices) > 0 {
@@ -910,6 +916,7 @@ func (a *AsyncCompactor[M]) Reduce(_ context.Context, messages []M, check Budget
 	cfg := opts.Config.withDefaults()
 	target := int(float64(check.InputBudgetChars) * cfg.DeterministicReductionRatio)
 	next, reduction, ok := ReduceDeterministically(messages, target, opts.Adapter, cfg.OmittedNotice)
+	a.lastReduction = reduction
 	if !ok && !reduction.Reduced {
 		return messages, false, nil
 	}
@@ -965,8 +972,19 @@ func ReduceDeterministically[M any](messages []M, targetChars int, ad Adapter[M]
 	}
 	r.CharsAfter = ad.Size(current)
 	if r.CharsAfter > targetChars {
+		sizes := make([]int, len(current))
+		for i := range current {
+			sizes[i] = ad.Size(current[i : i+1])
+		}
+		suffix := make([]int, len(current)+1)
+		for i := len(current) - 1; i >= 0; i-- {
+			suffix[i] = suffix[i+1] + sizes[i]
+		}
+		additive := r.CharsAfter == suffix[0]
+
 		var pinned []M
 		var pinnedIndices []int
+		pinnedChars := 0
 		var best []M
 		bestCut := -1
 		var bestPinnedIndices []int
@@ -974,22 +992,32 @@ func ReduceDeterministically[M any](messages []M, targetChars int, ad Adapter[M]
 		for i := range current {
 			if i > len(pinned) && ad.TurnStart(current[i]) {
 				omitted := i - len(pinned)
-				cand := make([]M, 0, len(pinned)+1+len(current)-i)
-				cand = append(cand, pinned...)
-				cand = append(cand, ad.Note(noticeFn(omitted)))
-				cand = append(cand, current[i:]...)
-				candChars := ad.Size(cand)
-				best = cand
+				note := ad.Note(noticeFn(omitted))
 				bestCut = i
 				bestPinnedIndices = slices.Clone(pinnedIndices)
-				bestChars = candChars
-				if candChars <= targetChars {
-					break
+				if additive {
+					candChars := pinnedChars + ad.Size([]M{note}) + suffix[i]
+					bestChars = candChars
+					if candChars <= targetChars {
+						break
+					}
+				} else {
+					cand := make([]M, 0, len(pinned)+1+len(current)-i)
+					cand = append(cand, pinned...)
+					cand = append(cand, note)
+					cand = append(cand, current[i:]...)
+					candChars := ad.Size(cand)
+					best = cand
+					bestChars = candChars
+					if candChars <= targetChars {
+						break
+					}
 				}
 			}
 			if ad.Pinned(i, current[i]) {
 				pinned = append(pinned, current[i])
 				pinnedIndices = append(pinnedIndices, i)
+				pinnedChars += sizes[i]
 			}
 		}
 		if bestCut > 0 {
@@ -997,8 +1025,18 @@ func ReduceDeterministically[M any](messages []M, targetChars int, ad Adapter[M]
 			r.Pinned = len(bestPinnedIndices)
 			r.PinnedIndices = bestPinnedIndices
 			r.Omitted = bestCut - r.Pinned
-			current = best
-			r.CharsAfter = bestChars
+			if additive {
+				out := make([]M, 0, r.Pinned+1+len(current)-bestCut)
+				for _, idx := range bestPinnedIndices {
+					out = append(out, current[idx])
+				}
+				out = append(out, ad.Note(noticeFn(r.Omitted)))
+				current = append(out, current[bestCut:]...)
+				r.CharsAfter = ad.Size(current)
+			} else {
+				current = best
+				r.CharsAfter = bestChars
+			}
 		}
 	}
 	r.Reduced = r.CharsAfter < r.CharsBefore
@@ -1245,22 +1283,25 @@ func RecoverContextOnce[M any](ctx context.Context, attempted *bool, state *Asyn
 	}
 	*attempted = true
 	state.Close()
+	state.lastFoldErr = nil
+	state.lastReduction = ContextReduction{}
 	opts.Adapter.Boundary = func(m []M) int { return len(m) }
+	// Emergency recovery has its own deterministic fallback below, tuned for a
+	// provider rejection rather than a partial budget reduction.
 	opts.Adapter.TurnStart = nil
+	opts.Adapter.ClearOldToolResults = nil
 	candidates := EmergencyCandidates(messages, opts.Adapter, cfg)
-	var summarizeErr error
 	opts.Adapter.Summarize = func(sctx context.Context, compactor TurnSummarizer, transcript string) (string, error) {
-		summary, err := SummarizeEmergency(sctx, compactor, transcript, candidates, cfg)
-		summarizeErr = err
-		return summary, err
+		return SummarizeEmergency(sctx, compactor, transcript, candidates, cfg)
 	}
 	// Ensure the synthetic 1/1 budget always triggers a synchronous blocking
-	// fold regardless of the caller's BlockingRatio/ProactiveRatio settings so
-	// summarizeErr is written before this call inspects it.
+	// fold regardless of the caller's BlockingRatio/ProactiveRatio settings.
 	opts.Config.ProactiveRatio = 1
 	opts.Config.BlockingRatio = 1
 	next, changed, err := state.Step(ctx, messages, BudgetCheck{InputBudgetChars: 1, EstimatedInputChars: 1}, turn, opts)
-	if !changed && ctx.Err() == nil && summarizeErr != nil && !errors.Is(summarizeErr, ErrEmptyEmergencyContextSummary) && (cfg.IsDeterministicEligible == nil || cfg.IsDeterministicEligible(summarizeErr)) {
+	foldErr := state.lastFoldErr
+	recovered := changed && err == nil && (foldErr == nil || state.lastReduction.FitsTarget)
+	if !recovered && ctx.Err() == nil && foldErr != nil && !errors.Is(foldErr, ErrEmptyEmergencyContextSummary) && (cfg.IsDeterministicEligible == nil || cfg.IsDeterministicEligible(foldErr)) {
 		if fallback := DeterministicEmergencyRecovery(messages, opts.Adapter, cfg); fallback != nil {
 			if opts.Emit != nil && opts.Adapter.Size != nil {
 				opts.Emit(TurnEvent{Phase: PhaseCompleted, Stage: StageFold, Turn: turn, FoldedMessages: len(messages), CharsBefore: opts.Adapter.Size(messages), CharsAfter: opts.Adapter.Size(fallback)})
@@ -1268,5 +1309,5 @@ func RecoverContextOnce[M any](ctx context.Context, attempted *bool, state *Asyn
 			return fallback, true
 		}
 	}
-	return next, changed && err == nil
+	return next, recovered
 }

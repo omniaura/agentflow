@@ -109,7 +109,10 @@ func IsContextOverflow(err error) bool {
 	if errors.As(err, &me) {
 		body := me.Error()
 		var rj rawJSONProviderError
-		if errors.As(err, &rj) {
+		if !errors.As(me.Err, &rj) {
+			errors.As(err, &rj)
+		}
+		if rj != nil {
 			if raw := rj.RawJSON(); raw != "" {
 				if (me.Status == 0 || me.Status == 200) && IsStreamContextRejectionEnvelope(raw) {
 					return IsHTTPContextOverflow(400, raw+" "+body)
@@ -122,7 +125,15 @@ func IsContextOverflow(err error) bool {
 	var rj rawJSONProviderError
 	if errors.As(err, &rj) {
 		if raw := rj.RawJSON(); raw != "" && IsStreamContextRejectionEnvelope(raw) {
-			return IsHTTPContextOverflow(400, raw+" "+err.Error())
+			status := 0
+			var statusErr interface{ StatusCode() int }
+			if errors.As(err, &statusErr) {
+				status = statusErr.StatusCode()
+			}
+			if status == 0 || status == 200 {
+				status = 400
+			}
+			return IsHTTPContextOverflow(status, raw+" "+err.Error())
 		}
 	}
 	text := strings.TrimPrefix(err.Error(), "afopenai: ")

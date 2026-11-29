@@ -15,6 +15,25 @@ type stubRawErr struct {
 func (e stubRawErr) Error() string   { return e.msg }
 func (e stubRawErr) RawJSON() string { return e.raw }
 
+type stubStatusRawErr struct {
+	msg    string
+	raw    string
+	status int
+}
+
+func (e stubStatusRawErr) Error() string   { return e.msg }
+func (e stubStatusRawErr) RawJSON() string { return e.raw }
+func (e stubStatusRawErr) StatusCode() int { return e.status }
+
+type outerRawWrapper struct {
+	raw string
+	err error
+}
+
+func (e outerRawWrapper) Error() string   { return e.err.Error() }
+func (e outerRawWrapper) RawJSON() string { return e.raw }
+func (e outerRawWrapper) Unwrap() error   { return e.err }
+
 func TestIsContextOverflowAndParseLimit(t *testing.T) {
 	// OpenAI 400 context_length_exceeded wrapped in ModelError.
 	err := &afagent.ModelError{
@@ -110,10 +129,32 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 		t.Fatal("HTTP 413 with explicit prompt-is-too-long body must be treated as context overflow")
 	}
 
-	// Auth / rate-limit errors must NOT match.
+	// Auth / rate-limit errors must NOT match, including unwrapped RawJSON()+StatusCode() errors
+	// and outer RawJSON() wrappers around a non-overflow ModelError.
 	authErr := &afagent.ModelError{Status: 401, Err: errors.New("context_length_exceeded")}
 	if IsContextOverflow(authErr) {
 		t.Fatal("401 must not be treated as context overflow")
+	}
+	status429Raw := stubStatusRawErr{
+		msg:    "rate limited",
+		status: 429,
+		raw:    `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"maximum context length is 32768 tokens"}}`,
+	}
+	if IsContextOverflow(status429Raw) {
+		t.Fatal("429 RawJSON+StatusCode error must not be treated as context overflow")
+	}
+	outerWrap := outerRawWrapper{
+		raw: `{"error":{"type":"invalid_request_error","code":"context_length_exceeded"}}`,
+		err: &afagent.ModelError{
+			Status: 400,
+			Err: stubRawErr{
+				msg: "400 Bad Request",
+				raw: `{"error":{"type":"invalid_request_error","message":"invalid tool parameter"}}`,
+			},
+		},
+	}
+	if IsContextOverflow(outerWrap) {
+		t.Fatal("outer RawJSON wrapper must not override ModelError.Err RawJSON payload")
 	}
 
 	// Unstructured bodyless 400 check.

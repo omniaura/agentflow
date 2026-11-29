@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/omniaura/agentflow/runtime/afagent"
 )
@@ -333,5 +334,30 @@ func TestRunTurnCompactionAndAsyncAndRecovery(t *testing.T) {
 		if !ok {
 			t.Fatalf("iteration %d: fast blocking fold raced and failed", i)
 		}
+	}
+
+	// Stalled summarizer exceeding FoldTimeout must fall back to deterministic emergency recovery.
+	var timeoutState AsyncCompactor[afagent.Message]
+	timeoutAttempted := false
+	release := make(chan struct{})
+	defer close(release)
+	timeoutRecovered, timeoutOK := RecoverContextOnce(
+		t.Context(),
+		&timeoutAttempted,
+		&timeoutState,
+		longHistory,
+		1,
+		AsyncOptions[afagent.Message]{
+			Compactor: fakeTurnSummarizer{fn: func(_ context.Context, _ string) (string, error) {
+				<-release
+				return "too late", nil
+			}},
+			Adapter: recoveryAd,
+			Config:  AsyncConfig{FoldTimeout: 20 * time.Millisecond},
+		},
+		EmergencyConfig{},
+	)
+	if !timeoutOK || len(timeoutRecovered) != 2 || !strings.Contains(timeoutRecovered[1].Content, "Lossy emergency compaction") {
+		t.Fatalf("fold timeout fallback = %+v ok=%v", timeoutRecovered, timeoutOK)
 	}
 }
