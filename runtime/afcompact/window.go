@@ -259,6 +259,9 @@ func CheckBudget(in BudgetInput) BudgetCheck {
 
 	totalWithTools := messageChars + in.ToolSchemaChars
 	totalForSynthesis := messageChars + synthesisOverhead
+	if in.SynthesisForced {
+		totalForSynthesis += in.ToolSchemaChars
+	}
 	compactThreshold := int(float64(budget) * cfg.CompactRatio)
 	check.CompactTargetChars = compactThreshold
 

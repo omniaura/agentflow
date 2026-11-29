@@ -709,10 +709,17 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 		add(".sqlc", "run a query sqlc reads: .sqlc queries/notes.sql [ListNotes], or .sqlc ListNotes")
 		add(".empty", "what the model is told when the query finds no row: .empty message")
 	case ".agent":
-		add(".system", "the system prompt's title (default: the file's only prompt)")
+		add(".system", "the system prompt's title, or none for a runtime System string (default: the file's only prompt)")
 		add(".tools", "the tools it may call, from any .af file of the directory (default: every tool in this file)")
 		add(".maxturns", "bound the model calls of a run")
 		add(".maxcalls", "bound the tool calls of a run; then the model answers without tools")
+		add(".loopbreak", "break repeated identical single-tool call loops after N turns")
+		add(".omittools", "clear Request.Tools on no-tool synthesis turns")
+		add(".watchdog", "cancel stalled streams: .watchdog <first_chunk> <stall> (e.g. 90s 120s)")
+		add(".compact", "enable mid-turn tool-history compaction: .compact [keep_rounds]")
+		add(".budget", "enable pre-turn context budgeting: .budget <compact_ratio> <synthesis_ratio>")
+		add(".proactive", "enable background snapshot folding: .proactive <start> <blocking> [min_yield]")
+		add(".recover", "enable one-shot emergency compaction and provider context-overflow recovery")
 		add(".returns", "the .output its final answer must be (default: text)")
 		add(".serve", "serve it over HTTP: .serve POST /path")
 	case ".output":

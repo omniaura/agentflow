@@ -156,6 +156,19 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 	if IsContextOverflow(outerWrap) {
 		t.Fatal("outer RawJSON wrapper must not override ModelError.Err RawJSON payload")
 	}
+	emptyInnerWrap := outerRawWrapper{
+		raw: `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"maximum context length is 32768 tokens"}}`,
+		err: &afagent.ModelError{
+			Status: 400,
+			Err: stubRawErr{
+				msg: "400 Bad Request",
+				raw: "",
+			},
+		},
+	}
+	if !IsContextOverflow(emptyInnerWrap) {
+		t.Fatal("outer RawJSON wrapper should be used when inner RawJSON is empty")
+	}
 
 	// Unstructured bodyless 400 check.
 	if !IsUnstructuredContextRejection(400, "", "", "", 600_000, 512_000) {
@@ -163,5 +176,45 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 	}
 	if IsUnstructuredContextRejection(400, "", "", "", 10_000, 512_000) {
 		t.Fatal("small prompt must not match unstructured context rejection")
+	}
+
+	// Empty outer RawJSON wrapper must not mask a structured inner ModelError payload.
+	emptyOuterStructuredInner := outerRawWrapper{
+		raw: "",
+		err: &afagent.ModelError{
+			Status: 400,
+			Err: stubRawErr{
+				msg: "400 Bad Request",
+				raw: `{"error":{"type":"invalid_request_error","message":"invalid tool schema"}}`,
+			},
+		},
+	}
+	if IsUnstructuredContextRejectionError(emptyOuterStructuredInner, DefaultUnstructuredContextRecoveryMinChars) {
+		t.Fatal("structured inner RawJSON must not be classified as an unstructured bodyless 400")
+	}
+
+	// Whitespace-only inner RawJSON must fall back to outer RawJSON in IsContextOverflow.
+	whitespaceInnerWrap := outerRawWrapper{
+		raw: `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"maximum context length is 32768 tokens"}}`,
+		err: &afagent.ModelError{
+			Status: 400,
+			Err: stubRawErr{
+				msg: "400 Bad Request",
+				raw: "   \n\t ",
+			},
+		},
+	}
+	if !IsContextOverflow(whitespaceInnerWrap) {
+		t.Fatal("whitespace-only inner RawJSON must fall back to outer overflow payload")
+	}
+
+	// Diagnostic error ending in "400 Bad Request" without RawJSON must not be classified as bodyless.
+	diagnostic400 := &afagent.ModelError{Status: 400, Err: errors.New("invalid tool schema: 400 Bad Request")}
+	if IsUnstructuredContextRejectionError(diagnostic400, DefaultUnstructuredContextRecoveryMinChars) {
+		t.Fatal("diagnostic 400 message must not be treated as bodyless")
+	}
+	transport400 := &afagent.ModelError{Status: 400, Err: errors.New(`Post "https://api.openai.com/v1/chat/completions": 400 Bad Request`)}
+	if !IsUnstructuredContextRejectionError(transport400, DefaultUnstructuredContextRecoveryMinChars) {
+		t.Fatal("bodyless HTTP transport 400 must be recognized on huge requests")
 	}
 }

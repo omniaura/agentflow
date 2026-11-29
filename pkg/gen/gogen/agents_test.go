@@ -115,3 +115,68 @@ func TestGenAgentBuiltinMessaging(t *testing.T) {
 		t.Errorf("declared send_message: %v\n%s", err, code)
 	}
 }
+
+func TestGenAgentRuntimeDirectives(t *testing.T) {
+	src := strings.Join([]string{
+		".title Budget Synthesis",
+		"Stop calling tools and answer now.",
+		"",
+		".title Turn Limit",
+		"Final turn.",
+		"",
+		".agent chat_loop",
+		".system none",
+		".maxturns 20",
+		".loopbreak 4",
+		".omittools",
+		".watchdog 90s 120s",
+		".compact 2",
+		".budget 0.70 0.85",
+		".proactive 0.75 0.90 0.10",
+		".recover",
+		"Main chat loop.",
+	}, "\n") + "\n"
+
+	code, err := genAgentFile(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"time"`,
+		`"github.com/omniaura/agentflow/runtime/afcompact"`,
+		`"github.com/omniaura/agentflow/runtime/afmodel"`,
+		"System string",
+		"KeepToolsWhenNoToolCalls bool",
+		"FirstChunkTimeout time.Duration",
+		"StallTimeout time.Duration",
+		"FirstOutputBudget func(ctx context.Context) time.Duration",
+		"Context afcompact.ContextConfig",
+		"func (a *ChatLoopAgent) Run(ctx context.Context, messages ...afagent.Message) (afagent.Result, error)",
+		"maxConsecutive = 4",
+		"OmitToolsWhenNoToolCalls: !a.KeepToolsWhenNoToolCalls",
+		"firstChunk = 90 * time.Second",
+		"stall = 2 * time.Minute",
+		"afmodel.WatchdogFunc(model, a.FirstOutputBudget, stall)",
+		"afmodel.Watchdog(model, firstChunk, stall)",
+		"ctxCfg.EnableCompact = true",
+		"ctxCfg.KeepRounds = 2",
+		"ctxCfg.EnableBudget = true",
+		"ctxCfg.Budget.CompactRatio = 0.7",
+		"ctxCfg.Budget.SynthesisRatio = 0.85",
+		"ctxCfg.EnableProactive = true",
+		"ctxCfg.Proactive.ProactiveRatio = 0.75",
+		"ctxCfg.Proactive.BlockingRatio = 0.9",
+		"ctxCfg.Proactive.ProactiveMinYieldRatio = 0.1",
+		"ctxCfg.EnableRecover = true",
+		"ctxCfg.IsOverflow = afmodel.IsContextOverflow",
+		"ctxCfg.ParseContextLimit = afmodel.ParseContextLimit",
+		"ctxCfg.IsUnstructuredOverflow = afmodel.IsUnstructuredContextRejectionError",
+		"ctxCtrl := afcompact.NewController(ctxCfg)",
+		"defer ctxCtrl.Close()",
+		"ctxCtrl.WrapLoop(&loop)",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("missing %q in:\n%s", want, code)
+		}
+	}
+}

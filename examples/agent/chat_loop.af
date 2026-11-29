@@ -1,0 +1,19 @@
+.title Budget Synthesis Notice
+
+Context is near the model limit. Stop calling tools and write your final answer now.
+
+.title Loop Break Notice
+
+Repeated tool call detected. Answer now without calling more tools.
+
+.agent chat_loop
+.system none
+.maxturns 12
+.loopbreak 3
+.omittools
+.watchdog 90s 120s
+.compact 2
+.budget 0.70 0.85
+.proactive 0.75 0.90 0.10
+.recover
+General chat loop with generated watchdog, budgeting, compaction, and overflow recovery.

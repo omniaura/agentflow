@@ -109,8 +109,13 @@ func IsContextOverflow(err error) bool {
 	if errors.As(err, &me) {
 		body := me.Error()
 		var rj rawJSONProviderError
-		if !errors.As(me.Err, &rj) {
-			errors.As(err, &rj)
+		if !errors.As(me.Err, &rj) || (rj != nil && strings.TrimSpace(rj.RawJSON()) == "") {
+			var outer rawJSONProviderError
+			if errors.As(err, &outer) && strings.TrimSpace(outer.RawJSON()) != "" {
+				rj = outer
+			} else {
+				rj = nil
+			}
 		}
 		if rj != nil {
 			if raw := rj.RawJSON(); raw != "" {
@@ -144,6 +149,10 @@ func IsContextOverflow(err error) bool {
 	return IsHTTPContextOverflow(400, raw)
 }
 
+// DefaultUnstructuredContextRecoveryMinChars is the minimum outgoing request
+// size for treating a bodyless HTTP 400 as a likely context-window rejection.
+const DefaultUnstructuredContextRecoveryMinChars = 512_000
+
 // IsUnstructuredContextRejection reports whether a bodyless HTTP 400 on a very
 // large outgoing request (>= minChars) should be treated as a likely context
 // rejection.
@@ -154,4 +163,42 @@ func IsUnstructuredContextRejection(status int, rawJSON, code, message string, r
 	return strings.TrimSpace(rawJSON) == "" &&
 		strings.TrimSpace(code) == "" &&
 		strings.TrimSpace(message) == ""
+}
+
+// IsUnstructuredContextRejectionError inspects err for a bodyless HTTP 400
+// *afagent.ModelError on a very large outgoing request.
+func IsUnstructuredContextRejectionError(err error, requestChars int) bool {
+	if err == nil || requestChars < DefaultUnstructuredContextRecoveryMinChars {
+		return false
+	}
+	var me *afagent.ModelError
+	if !errors.As(err, &me) || me.Status != 400 {
+		return false
+	}
+	raw := ""
+	var rj rawJSONProviderError
+	if errors.As(me.Err, &rj) && strings.TrimSpace(rj.RawJSON()) != "" {
+		raw = rj.RawJSON()
+	} else if errors.As(err, &rj) {
+		raw = rj.RawJSON()
+	}
+	msg := ""
+	if me.Err != nil {
+		msg = strings.TrimSpace(me.Err.Error())
+		if isStatusOnly400(msg) {
+			msg = ""
+		}
+	}
+	return IsUnstructuredContextRejection(me.Status, raw, "", msg, requestChars, DefaultUnstructuredContextRecoveryMinChars)
+}
+
+func isStatusOnly400(msg string) bool {
+	lower := strings.ToLower(msg)
+	if lower == "400" || lower == "400 bad request" || lower == "http 400 bad request" {
+		return true
+	}
+	if (strings.HasPrefix(lower, "post ") || strings.HasPrefix(lower, "get ")) && strings.HasSuffix(lower, `": 400 bad request`) {
+		return true
+	}
+	return false
 }

@@ -176,8 +176,26 @@ func Watchdog(m afagent.Model, firstChunkTimeout, stallTimeout time.Duration) af
 	if firstChunkTimeout <= 0 && stallTimeout <= 0 {
 		return m
 	}
+	return WatchdogFunc(m, func(context.Context) time.Duration { return firstChunkTimeout }, stallTimeout)
+}
+
+// WatchdogFunc is Watchdog with a per-call first-chunk timeout provider. When
+// firstChunk returns a non-positive duration, the first-chunk timer is disabled
+// for that call. If both firstChunk is nil and stallTimeout <= 0, m is returned
+// unchanged.
+func WatchdogFunc(m afagent.Model, firstChunk func(ctx context.Context) time.Duration, stallTimeout time.Duration) afagent.Model {
+	if firstChunk == nil && stallTimeout <= 0 {
+		return m
+	}
 	return afagent.ModelFunc(func(ctx context.Context, req afagent.Request) (afagent.Response, error) {
 		if req.OnText == nil && req.OnReasoning == nil && req.OnReasoningDone == nil && req.OnToolCallDelta == nil && req.OnToolCallDone == nil {
+			return m.Complete(ctx, req)
+		}
+		firstChunkTimeout := time.Duration(0)
+		if firstChunk != nil {
+			firstChunkTimeout = firstChunk(ctx)
+		}
+		if firstChunkTimeout <= 0 && stallTimeout <= 0 {
 			return m.Complete(ctx, req)
 		}
 		callCtx, cancel := context.WithCancel(ctx)

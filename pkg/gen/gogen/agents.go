@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/omniaura/agentflow/pkg/ast"
 	"github.com/omniaura/agentflow/pkg/decl"
@@ -14,6 +15,14 @@ import (
 
 // AfagentImport is the runtime package generated agent code imports.
 const AfagentImport = "github.com/omniaura/agentflow/runtime/afagent"
+
+// AfcompactImport is the runtime package generated agents import when they
+// declare .compact, .budget, .proactive, or .recover.
+const AfcompactImport = "github.com/omniaura/agentflow/runtime/afcompact"
+
+// AfmodelImport is the runtime package generated agents import when they
+// declare .watchdog or .recover.
+const AfmodelImport = "github.com/omniaura/agentflow/runtime/afmodel"
 
 // promptName returns the Go type of prompt p in f, as GenFile names it.
 func promptName(f ast.File, p ast.Prompt) string {
@@ -72,6 +81,19 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 			buf.WriteString("}\n\n")
 		}
 
+		hasWatchdog := a.WatchdogFirstChunk > 0 || a.WatchdogStall > 0
+		hasContext := a.Compact || a.Budget || a.Proactive || a.Recover
+		if hasWatchdog {
+			imports["time"] = true
+			imports[AfmodelImport] = true
+		}
+		if hasContext {
+			imports[AfcompactImport] = true
+			if a.Recover {
+				imports[AfmodelImport] = true
+			}
+		}
+
 		fmt.Fprintf(buf, "// %sAgent is the %s agent.", name, a.Name)
 		if a.Description != "" {
 			buf.WriteString("\n//\n")
@@ -83,6 +105,9 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		}
 		fmt.Fprintf(buf, "type %sAgent struct {\n", name)
 		buf.WriteString("Model afagent.Model\n")
+		if a.SystemNone {
+			buf.WriteString("// System is the runtime-assembled system prompt (.system none).\nSystem string\n")
+		}
 		if len(methods) > 0 {
 			fmt.Fprintf(buf, "Tools %sTools\n", name)
 		}
@@ -113,10 +138,18 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		buf.WriteString("// CountToolCall reports whether a call counts against MaxToolCalls.\nCountToolCall func(afagent.ToolCall) bool\n")
 		buf.WriteString("// FormatToolError formats recoverable tool errors into tool messages.\nFormatToolError func(error) string\n")
 		buf.WriteString("// ValidateToolCall checks each call before dispatch and MaxToolCalls.\nValidateToolCall func(ctx context.Context, call afagent.ToolCall) error\n")
-		buf.WriteString("// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.\nMaxConsecutiveToolCalls int\n")
+		if a.LoopBreak > 0 {
+			fmt.Fprintf(buf, "// MaxConsecutiveToolCalls breaks repeated identical single-tool loops; 0 or less means %d.\nMaxConsecutiveToolCalls int\n", a.LoopBreak)
+		} else {
+			buf.WriteString("// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.\nMaxConsecutiveToolCalls int\n")
+		}
 		buf.WriteString("// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic\n// tool error emitted when MaxConsecutiveToolCalls breaks a loop.\nLoopBreakMessage string\nLoopBreakResult string\n")
 		buf.WriteString("// ToolsForTurn optionally resolves the offered tools before each model call\n// (dispatch still enforces the prepared catalog).\nToolsForTurn func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.ToolSpec, error)\n")
-		buf.WriteString("// OmitToolsWhenNoToolCalls clears Request.Tools on no-tool synthesis turns.\nOmitToolsWhenNoToolCalls bool\n")
+		if a.OmitTools {
+			buf.WriteString("// KeepToolsWhenNoToolCalls disables .omittools for a specific run.\nKeepToolsWhenNoToolCalls bool\n")
+		} else {
+			buf.WriteString("// OmitToolsWhenNoToolCalls clears Request.Tools on no-tool synthesis turns.\nOmitToolsWhenNoToolCalls bool\n")
+		}
 		buf.WriteString("// PromptCacheKey sets Request.PromptCacheKey on every model turn.\nPromptCacheKey string\n")
 		buf.WriteString("// Allow selects the tools offered in a run. Nil allows every tool.\nAllow func(ctx context.Context, tool string) bool\n")
 		buf.WriteString("// AdditionalTools and DispatchAdditional supply per-run host tools.\n// Names must be unique; DispatchAdditional must enforce the host's gate.\nAdditionalTools []afagent.ToolSpec\nDispatchAdditional func(context.Context, afagent.ToolCall) (string, error)\n")
@@ -126,6 +159,15 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		buf.WriteString("// AfterTools runs after a completed tool batch before the next turn.\nAfterTools func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)\n")
 		buf.WriteString("// RecoverModelError inspects a failed model call and may direct a retry.\nRecoverModelError func(ctx context.Context, turn int, req afagent.Request, resp afagent.Response, err error) (afagent.ModelRecovery, error)\n")
 		buf.WriteString("// LastTurnMessage, ToolLimitMessage, and ToolLimitResult customize\n// loop-generated limit prompts and over-limit tool results.\nLastTurnMessage string\nToolLimitMessage string\nToolLimitResult string\n")
+		if hasWatchdog {
+			fmt.Fprintf(buf, "// FirstChunkTimeout bounds waiting for the first streamed chunk; 0 means %s, negative disables it.\nFirstChunkTimeout time.Duration\n", a.WatchdogFirstChunk)
+			fmt.Fprintf(buf, "// StallTimeout bounds silence between streamed chunks; 0 means %s, negative disables it.\nStallTimeout time.Duration\n", a.WatchdogStall)
+			buf.WriteString("// FirstOutputBudget, when set, computes the per-call first-chunk timeout.\nFirstOutputBudget func(ctx context.Context) time.Duration\n")
+		}
+		if hasContext {
+			buf.WriteString("// Context configures context-window budgeting, compaction, proactive\n// folding, and overflow recovery declared on this agent.\nContext afcompact.ContextConfig\n")
+			buf.WriteString("// threadBefore is wired by ForThread to run after the context controller.\nthreadBefore func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)\n")
+		}
 		if returns != nil {
 			fmt.Fprintf(buf, "// Check, when set, vets a decoded answer beyond its schema, such as\n// that it covers every input. Its error goes back to the model as\n// written, and the model answers again within MaxTurns.\nCheck func(ctx context.Context, out %sOutput) error\n", camel(returns.Name))
 		} else {
@@ -143,7 +185,9 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 
 		params := "ctx context.Context, messages ...afagent.Message"
 		systemExpr := `""`
-		if system != "" {
+		if a.SystemNone {
+			systemExpr = "a.System"
+		} else if system != "" {
 			params = "ctx context.Context, system *" + system + ", messages ...afagent.Message"
 			systemExpr = "system.String()"
 		}
@@ -166,6 +210,15 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		if a.MaxToolCalls > 0 {
 			fmt.Fprintf(buf, "if maxToolCalls <= 0 {\nmaxToolCalls = %d\n}\n", a.MaxToolCalls)
 		}
+		maxConsecutiveExpr := "a.MaxConsecutiveToolCalls"
+		if a.LoopBreak > 0 {
+			fmt.Fprintf(buf, "maxConsecutive := a.MaxConsecutiveToolCalls\nif maxConsecutive <= 0 {\nmaxConsecutive = %d\n}\n", a.LoopBreak)
+			maxConsecutiveExpr = "maxConsecutive"
+		}
+		omitToolsExpr := "a.OmitToolsWhenNoToolCalls"
+		if a.OmitTools {
+			omitToolsExpr = "!a.KeepToolsWhenNoToolCalls"
+		}
 		fmt.Fprintf(buf, "catalog, err := afagent.PrepareTools(ctx, %sAgentTools, a.AdditionalTools, a.Allow)\n", name)
 		if returns == nil {
 			buf.WriteString("if err != nil { return afagent.Result{}, err }\n")
@@ -174,18 +227,34 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		}
 		imports["errors"] = true
 		fmt.Fprintf(buf, "if catalog.HasAdditional() && a.DispatchAdditional == nil { return %s{}, errors.New(\"additional tools need a dispatcher\") }\n", result)
+		modelExpr := "a.Model"
+		if hasWatchdog {
+			modelExpr = "model"
+			buf.WriteString("model := a.Model\nif model != nil {\n")
+			fmt.Fprintf(buf, "firstChunk := a.FirstChunkTimeout\nif firstChunk == 0 {\nfirstChunk = %s\n} else if firstChunk < 0 {\nfirstChunk = 0\n}\n", goDuration(a.WatchdogFirstChunk))
+			fmt.Fprintf(buf, "stall := a.StallTimeout\nif stall == 0 {\nstall = %s\n} else if stall < 0 {\nstall = 0\n}\n", goDuration(a.WatchdogStall))
+			buf.WriteString("if a.FirstChunkTimeout >= 0 && a.FirstOutputBudget != nil {\nmodel = afmodel.WatchdogFunc(model, a.FirstOutputBudget, stall)\n} else {\nmodel = afmodel.Watchdog(model, firstChunk, stall)\n}\n}\n")
+		}
 		declaredDispatch := "nil"
 		if len(tools) > 0 {
 			declaredDispatch = "a.dispatch"
 		}
-		fmt.Fprintf(buf, "loop := afagent.Loop{\nModel: a.Model,\nSystem: %s,\nTools: catalog.Tools,\nMaxTurns: maxTurns,\nMaxToolCalls: maxToolCalls,\nConcurrency: a.Concurrency,\nInterruptTool: a.InterruptTool,\nDeferTool: a.DeferTool,\nCountToolCall: a.CountToolCall,\nFormatToolError: a.FormatToolError,\nValidateToolCall: a.ValidateToolCall,\nMaxConsecutiveToolCalls: a.MaxConsecutiveToolCalls,\nLoopBreakMessage: a.LoopBreakMessage,\nLoopBreakResult: a.LoopBreakResult,\nToolsForTurn: a.ToolsForTurn,\nOmitToolsWhenNoToolCalls: a.OmitToolsWhenNoToolCalls,\nPromptCacheKey: a.PromptCacheKey,\nOnEvent: a.OnEvent,\nBeforeTurn: a.BeforeTurn,\nBeforeTools: a.BeforeTools,\nAfterTools: a.AfterTools,\nRecoverModelError: a.RecoverModelError,\nLastTurnMessage: a.LastTurnMessage,\nToolLimitMessage: a.ToolLimitMessage,\nToolLimitResult: a.ToolLimitResult,\nDispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) { return catalog.Dispatch(ctx, call, %s, a.DispatchAdditional) },\nAnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,\n", systemExpr, declaredDispatch)
+		fmt.Fprintf(buf, "loop := afagent.Loop{\nModel: %s,\nSystem: %s,\nTools: catalog.Tools,\nMaxTurns: maxTurns,\nMaxToolCalls: maxToolCalls,\nConcurrency: a.Concurrency,\nInterruptTool: a.InterruptTool,\nDeferTool: a.DeferTool,\nCountToolCall: a.CountToolCall,\nFormatToolError: a.FormatToolError,\nValidateToolCall: a.ValidateToolCall,\nMaxConsecutiveToolCalls: %s,\nLoopBreakMessage: a.LoopBreakMessage,\nLoopBreakResult: a.LoopBreakResult,\nToolsForTurn: a.ToolsForTurn,\nOmitToolsWhenNoToolCalls: %s,\nPromptCacheKey: a.PromptCacheKey,\nOnEvent: a.OnEvent,\nBeforeTurn: a.BeforeTurn,\nBeforeTools: a.BeforeTools,\nAfterTools: a.AfterTools,\nRecoverModelError: a.RecoverModelError,\nLastTurnMessage: a.LastTurnMessage,\nToolLimitMessage: a.ToolLimitMessage,\nToolLimitResult: a.ToolLimitResult,\nDispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) { return catalog.Dispatch(ctx, call, %s, a.DispatchAdditional) },\nAnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,\n", modelExpr, systemExpr, maxConsecutiveExpr, omitToolsExpr, declaredDispatch)
 		if returns == nil {
-			buf.WriteString("Output: a.Output,\nCheck: a.CheckOutput,\n}\nreturn loop.Run(ctx, messages)\n}\n\n")
+			buf.WriteString("Output: a.Output,\nCheck: a.CheckOutput,\n}\n")
+			if hasContext {
+				writeContextControllerWiring(buf, a)
+			}
+			buf.WriteString("return loop.Run(ctx, messages)\n}\n\n")
 		} else {
 			schema := camel(returns.Name) + "Schema"
 			fmt.Fprintf(buf, "Output: &afagent.OutputSpec{Name: %s.Name, Description: %s.Description, Schema: %s.Schema},\n", schema, schema, schema)
 			fmt.Fprintf(buf, "Check: func(answer string) error {\nout, err := %s.Decode(answer)\nif err == nil && a.Check != nil {\nerr = a.Check(ctx, out)\n}\nreturn err\n},\n", schema)
-			fmt.Fprintf(buf, "}\nres, err := loop.Run(ctx, messages)\nout := %s{Result: res}\nif err != nil {\nreturn out, err\n}\nif res.StopReason != \"\" {\nreturn out, nil\n}\nout.Output, err = %s.Decode(res.Final)\nreturn out, err\n}\n\n", result, schema)
+			buf.WriteString("}\n")
+			if hasContext {
+				writeContextControllerWiring(buf, a)
+			}
+			fmt.Fprintf(buf, "res, err := loop.Run(ctx, messages)\nout := %s{Result: res}\nif err != nil {\nreturn out, err\n}\nif res.StopReason != \"\" {\nreturn out, nil\n}\nout.Output, err = %s.Decode(res.Final)\nreturn out, err\n}\n\n", result, schema)
 		}
 
 		if len(tools) > 0 {
@@ -216,7 +285,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 			buf.WriteString("}\nreturn \"\", fmt.Errorf(\"there is no tool named %q\", call.Name)\n}\n\n")
 		}
 		genAgentAsTool(buf, a, name, system, returns, imports)
-		genAgentForThread(buf, name, system, returns)
+		genAgentForThread(buf, name, system, returns, hasContext)
 		if a.ServePath != "" {
 			genAgentServer(buf, a, name, system, returns, imports)
 		}
@@ -258,7 +327,7 @@ func genAgentAsTool(buf *bytes.Buffer, a *decl.Agent, name, system string, retur
 // genAgentForThread writes ForThread, which runs the agent as a thread's
 // agent for afthread. Its func type is spelled out rather than named
 // afthread.Agent, so generated code needn't import afthread.
-func genAgentForThread(buf *bytes.Buffer, name, system string, returns *decl.Tool) {
+func genAgentForThread(buf *bytes.Buffer, name, system string, returns *decl.Tool, hasContext bool) {
 	param, arg := "", ""
 	if system != "" {
 		param, arg = "system *"+system, "system, "
@@ -270,6 +339,10 @@ func genAgentForThread(buf *bytes.Buffer, name, system string, returns *decl.Too
 	const fn = "func(ctx context.Context, messages []afagent.Message, before func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)) (afagent.Result, error)"
 	buf.WriteString("// ForThread runs the agent as a thread's agent: it is an afthread.Agent,\n// for afthread.Run and afthread.Worker. The agent's BeforeTurn, such as\n// a compactor, runs before the thread's, so what is saved is what the\n// model sees.\n")
 	fmt.Fprintf(buf, "func (a *%sAgent) ForThread(%s) %s {\n", name, param, fn)
+	if hasContext {
+		fmt.Fprintf(buf, "return %s {\nagent := *a\nagent.threadBefore = before\nres, err := agent.Run(ctx, %smessages...)\nreturn %s, err\n}\n}\n\n", fn, arg, result)
+		return
+	}
 	fmt.Fprintf(buf, "return %s {\nagent := *a\nown := a.BeforeTurn\nagent.BeforeTurn = func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error) {\nif own != nil {\nvar err error\nif messages, err = own(ctx, turn, messages); err != nil {\nreturn nil, err\n}\n}\nreturn before(ctx, turn, messages)\n}\nres, err := agent.Run(ctx, %smessages...)\nreturn %s, err\n}\n}\n\n", fn, arg, result)
 }
 
@@ -278,9 +351,69 @@ func firstLine(s string) string {
 	return l
 }
 
+// goDuration formats d as a readable Go time.Duration expression.
+func goDuration(d time.Duration) string {
+	if d == 0 {
+		return "0"
+	}
+	if d%time.Hour == 0 {
+		return fmt.Sprintf("%d * time.Hour", d/time.Hour)
+	}
+	if d%time.Minute == 0 {
+		return fmt.Sprintf("%d * time.Minute", d/time.Minute)
+	}
+	if d%time.Second == 0 {
+		return fmt.Sprintf("%d * time.Second", d/time.Second)
+	}
+	if d%time.Millisecond == 0 {
+		return fmt.Sprintf("%d * time.Millisecond", d/time.Millisecond)
+	}
+	return fmt.Sprintf("time.Duration(%d)", int64(d))
+}
+
+func writeContextControllerWiring(buf *bytes.Buffer, a *decl.Agent) {
+	buf.WriteString("ctxCfg := a.Context\n")
+	if a.Compact {
+		buf.WriteString("ctxCfg.EnableCompact = true\n")
+		if a.CompactKeepRounds > 0 {
+			fmt.Fprintf(buf, "if ctxCfg.KeepRounds <= 0 {\nctxCfg.KeepRounds = %d\n}\n", a.CompactKeepRounds)
+		}
+	}
+	if a.Budget {
+		compactStr := strconv.FormatFloat(a.BudgetCompactRatio, 'g', -1, 64)
+		synthStr := strconv.FormatFloat(a.BudgetSynthesisRatio, 'g', -1, 64)
+		buf.WriteString("ctxCfg.EnableBudget = true\n")
+		fmt.Fprintf(buf, "if ctxCfg.Budget.CompactRatio <= 0 || ctxCfg.Budget.CompactRatio > 1 {\nctxCfg.Budget.CompactRatio = %s\n}\n", compactStr)
+		fmt.Fprintf(buf, "if ctxCfg.Budget.SynthesisRatio <= 0 || ctxCfg.Budget.SynthesisRatio > 1 {\nctxCfg.Budget.SynthesisRatio = %s\n}\n", synthStr)
+		fmt.Fprintf(buf, "if ctxCfg.Budget.SynthesisRatio <= ctxCfg.Budget.CompactRatio {\nctxCfg.Budget.CompactRatio = %s\nctxCfg.Budget.SynthesisRatio = %s\n}\n", compactStr, synthStr)
+	}
+	if a.Proactive {
+		startStr := strconv.FormatFloat(a.ProactiveStartRatio, 'g', -1, 64)
+		blockStr := strconv.FormatFloat(a.ProactiveBlockingRatio, 'g', -1, 64)
+		buf.WriteString("ctxCfg.EnableProactive = true\n")
+		fmt.Fprintf(buf, "if ctxCfg.Proactive.ProactiveRatio <= 0 || ctxCfg.Proactive.ProactiveRatio > 1 {\nctxCfg.Proactive.ProactiveRatio = %s\n}\n", startStr)
+		fmt.Fprintf(buf, "if ctxCfg.Proactive.BlockingRatio <= 0 || ctxCfg.Proactive.BlockingRatio > 1 {\nctxCfg.Proactive.BlockingRatio = %s\n}\n", blockStr)
+		fmt.Fprintf(buf, "if ctxCfg.Proactive.BlockingRatio <= ctxCfg.Proactive.ProactiveRatio {\nctxCfg.Proactive.ProactiveRatio = %s\nctxCfg.Proactive.BlockingRatio = %s\n}\n", startStr, blockStr)
+		if a.ProactiveMinYield > 0 {
+			fmt.Fprintf(buf, "if ctxCfg.Proactive.ProactiveMinYieldRatio <= 0 {\nctxCfg.Proactive.ProactiveMinYieldRatio = %s\n}\n", strconv.FormatFloat(a.ProactiveMinYield, 'g', -1, 64))
+		}
+	}
+	if a.Recover {
+		buf.WriteString("ctxCfg.EnableRecover = true\n")
+		buf.WriteString("if ctxCfg.IsOverflow == nil {\nctxCfg.IsOverflow = afmodel.IsContextOverflow\n}\n")
+		buf.WriteString("if ctxCfg.ParseContextLimit == nil {\nctxCfg.ParseContextLimit = afmodel.ParseContextLimit\n}\n")
+		buf.WriteString("if ctxCfg.IsUnstructuredOverflow == nil {\nctxCfg.IsUnstructuredOverflow = afmodel.IsUnstructuredContextRejectionError\n}\n")
+	}
+	buf.WriteString("ctxCtrl := afcompact.NewController(ctxCfg)\ndefer ctxCtrl.Close()\nctxCtrl.WrapLoop(&loop)\n")
+	buf.WriteString("if a.threadBefore != nil {\nctrlBefore := loop.BeforeTurn\nloop.BeforeTurn = func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error) {\nvar err error\nif ctrlBefore != nil {\nif messages, err = ctrlBefore(ctx, turn, messages); err != nil {\nreturn nil, err\n}\n}\nreturn a.threadBefore(ctx, turn, messages)\n}\n}\n")
+}
+
 // agentSystem returns the Go type of the agent's system prompt, or "" for
 // none.
 func agentSystem(f ast.File, a *decl.Agent) (string, error) {
+	if a.SystemNone {
+		return "", nil
+	}
 	if a.System != "" {
 		var titles []string
 		for _, p := range f.Prompts {
