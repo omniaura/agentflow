@@ -186,10 +186,10 @@ func (c *Controller) resetObserved() {
 	c.lastObservedMsgLen = 0
 }
 
-func (c *Controller) checkBudget(messages []afagent.Message, systemChars int, tools []afagent.ToolSpec) BudgetCheck {
+func (c *Controller) checkBudget(messages []afagent.Message, systemChars int, tools []afagent.ToolSpec, omitTools bool) BudgetCheck {
 	hasTools := len(tools) > 0 && !c.state.SynthesisForced
 	schemaChars := 0
-	if hasTools {
+	if len(tools) > 0 && (!c.state.SynthesisForced || !omitTools) {
 		schemaChars = c.toolSchemaChars(tools)
 	}
 	return CheckBudget(BudgetInput{
@@ -303,7 +303,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			return messages, nil
 		}
 
-		check := c.checkBudget(messages, sysChars, turnTools)
+		check := c.checkBudget(messages, sysChars, turnTools, omitTools)
 
 		messagesChanged := false
 		// Proactive background/blocking snapshot compaction.
@@ -325,7 +325,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 				if c.cfg.OnProactiveFold != nil {
 					c.cfg.OnProactiveFold(turn, time.Since(started))
 				}
-				check = c.checkBudget(messages, sysChars, turnTools)
+				check = c.checkBudget(messages, sysChars, turnTools, omitTools)
 			}
 		}
 
@@ -354,7 +354,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 				if c.cfg.OnCompact != nil {
 					c.cfg.OnCompact(turn, outcome, time.Since(started))
 				}
-				check = c.checkBudget(messages, sysChars, turnTools)
+				check = c.checkBudget(messages, sysChars, turnTools, omitTools)
 			}
 		}
 
@@ -363,7 +363,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			if recovered, ok := c.recoverOnce(ctx, messages, turn, nil); ok {
 				messages = recovered
 				messagesChanged = true
-				check = c.checkBudget(messages, sysChars, turnTools)
+				check = c.checkBudget(messages, sysChars, turnTools, omitTools)
 			}
 		}
 

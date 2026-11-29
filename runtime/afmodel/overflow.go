@@ -177,7 +177,9 @@ func IsUnstructuredContextRejectionError(err error, requestChars int) bool {
 	}
 	raw := ""
 	var rj rawJSONProviderError
-	if errors.As(err, &rj) {
+	if errors.As(me.Err, &rj) && strings.TrimSpace(rj.RawJSON()) != "" {
+		raw = rj.RawJSON()
+	} else if errors.As(err, &rj) {
 		raw = rj.RawJSON()
 	}
 	msg := ""

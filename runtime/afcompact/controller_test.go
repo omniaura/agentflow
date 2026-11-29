@@ -244,3 +244,40 @@ func TestControllerDelegatesToHostRecoverModelErrorAndCountsRetainedTools(t *tes
 		t.Fatalf("expected retained tool schema to be counted in requestChars, got %d", seenRequestChars)
 	}
 }
+
+func TestControllerSynthesisBudgetCountsRetainedToolSchemas(t *testing.T) {
+	modelCalled := false
+	loop := afagent.Loop{
+		Model: afagent.ModelFunc(func(_ context.Context, _ afagent.Request) (afagent.Response, error) {
+			modelCalled = true
+			return afagent.Response{Message: afagent.Message{Role: afagent.Assistant, Content: "ok"}}, nil
+		}),
+		Tools: []afagent.ToolSpec{
+			{Name: "big_tool", Description: strings.Repeat("d", 500), Schema: []byte(`{"type":"object"}`)},
+		},
+		OmitToolsWhenNoToolCalls: false,
+	}
+
+	// 100-token window -> 75 available tokens = 300 chars. Message ("hi") fits,
+	// but with retained tool schemas (>500 chars) the synthesis request exceeds budget.
+	state := &afcompact.RunState{SynthesisForced: true}
+	ctrl := afcompact.NewController(afcompact.ContextConfig{
+		Limits:       afcompact.ModelLimits{MaxTotalTokens: 100},
+		EnableBudget: true,
+		State:        state,
+	})
+	defer ctrl.Close()
+	ctrl.WrapLoop(&loop)
+
+	_, err := loop.Run(context.Background(), []afagent.Message{{Role: afagent.User, Content: "hi"}})
+	var budgetErr *afcompact.ContextBudgetError
+	if !errors.As(err, &budgetErr) {
+		t.Fatalf("expected *afcompact.ContextBudgetError when retained tool schemas exceed budget, got %v", err)
+	}
+	if modelCalled {
+		t.Fatal("model should not be called when retained tool schemas push synthesis request over budget")
+	}
+	if state.LastBudgetCheck.ToolSchemaChars < 500 || state.LastBudgetCheck.EstimatedInputChars < 500 {
+		t.Fatalf("expected ToolSchemaChars and EstimatedInputChars to include retained tools, got %+v", state.LastBudgetCheck)
+	}
+}

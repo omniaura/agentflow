@@ -177,4 +177,19 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 	if IsUnstructuredContextRejection(400, "", "", "", 10_000, 512_000) {
 		t.Fatal("small prompt must not match unstructured context rejection")
 	}
+
+	// Empty outer RawJSON wrapper must not mask a structured inner ModelError payload.
+	emptyOuterStructuredInner := outerRawWrapper{
+		raw: "",
+		err: &afagent.ModelError{
+			Status: 400,
+			Err: stubRawErr{
+				msg: "400 Bad Request",
+				raw: `{"error":{"type":"invalid_request_error","message":"invalid tool schema"}}`,
+			},
+		},
+	}
+	if IsUnstructuredContextRejectionError(emptyOuterStructuredInner, DefaultUnstructuredContextRecoveryMinChars) {
+		t.Fatal("structured inner RawJSON must not be classified as an unstructured bodyless 400")
+	}
 }
