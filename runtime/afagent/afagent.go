@@ -678,16 +678,17 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 		}
 		turnForcedNoTools := forceNoTools
 		forceNoTools = false
-		req.NoToolCalls = len(turnTools) > 0 && (spent || last || turnForcedNoTools)
+		req.NoToolCalls = turnForcedNoTools || (len(turnTools) > 0 && (spent || last))
 		if req.NoToolCalls && l.OmitToolsWhenNoToolCalls {
 			req.Tools = nil
 		}
 		// held is the turn's text while Check may still reject it. The
 		// mutex keeps a Model that breaks OnText's contract from racing.
 		var (
-			mu     sync.Mutex
-			held   []Event
-			closed bool
+			mu             sync.Mutex
+			held           []Event
+			closed         bool
+			streamedOutput bool
 		)
 		if streaming {
 			turn := res.Turns
@@ -702,6 +703,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 				case l.Check != nil:
 					held = append(held, e)
 				default:
+					streamedOutput = true
 					l.emit(e)
 				}
 			}
@@ -724,6 +726,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				if !closed {
+					streamedOutput = true
 					call := &ToolCall{ID: id, Name: name}
 					l.emit(Event{Kind: ToolCallDelta, Turn: turn, Call: call, Text: argsDelta})
 				}
@@ -732,6 +735,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				if !closed {
+					streamedOutput = true
 					call := &ToolCall{ID: id, Name: name}
 					l.emit(Event{Kind: ToolCallDone, Turn: turn, Call: call})
 				}
@@ -740,10 +744,11 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 		resp, err := l.Model.Complete(ctx, req)
 		mu.Lock()
 		closed = true
+		exposed := streamedOutput
 		mu.Unlock()
 		if err != nil {
 			res.Usage.add(resp.Usage)
-			if l.RecoverModelError != nil && ctx.Err() == nil {
+			if l.RecoverModelError != nil && ctx.Err() == nil && !exposed {
 				rec, recErr := l.RecoverModelError(ctx, res.Turns, req, resp, err)
 				if recErr != nil {
 					if se, ok := stopError(recErr); ok {
@@ -757,7 +762,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 					if rec.Messages != nil {
 						res.Messages = rec.Messages
 					}
-					if rec.ForceNoTools {
+					if turnForcedNoTools || rec.ForceNoTools {
 						forceNoTools = true
 					}
 					if !rec.CountTurn {
@@ -826,18 +831,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 			res.OutOfTurns = req.NoToolCalls && last
 			return res, nil
 		}
-		if req.NoToolCalls && spent {
-			return res, fmt.Errorf("%w: the model called tools after running %d", ErrMaxToolCalls, res.ToolCalls)
-		}
-		if req.NoToolCalls && last {
-			// The model called tools it was told it couldn't; running them
-			// would leave their results unanswered.
-			return res, fmt.Errorf("%w: the model called tools on its last turn, when it was to answer", ErrMaxTurns)
-		}
-		if req.NoToolCalls {
-			return res, errors.New("afagent: the model called tools when it was told not to")
-		}
-		if l.MaxConsecutiveToolCalls > 0 {
+		if l.MaxConsecutiveToolCalls > 0 && !turnForcedNoTools {
 			if det, broken := detector.RecordTurn(res.Turns, resp.Message.ToolCalls); broken {
 				res.LoopBroken = true
 				l.emit(Event{Kind: LoopBroken, Turn: res.Turns, Call: &det.Call})
@@ -865,6 +859,17 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 				forceNoTools = true
 				continue
 			}
+		}
+		if req.NoToolCalls && spent {
+			return res, fmt.Errorf("%w: the model called tools after running %d", ErrMaxToolCalls, res.ToolCalls)
+		}
+		if req.NoToolCalls && last {
+			// The model called tools it was told it couldn't; running them
+			// would leave their results unanswered.
+			return res, fmt.Errorf("%w: the model called tools on its last turn, when it was to answer", ErrMaxTurns)
+		}
+		if req.NoToolCalls {
+			return res, errors.New("afagent: the model called tools when it was told not to")
 		}
 		if l.BeforeTools != nil {
 			if err := l.BeforeTools(ctx, res.Turns, resp, res.Usage); err != nil {

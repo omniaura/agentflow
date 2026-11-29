@@ -53,8 +53,8 @@ func Transient(err error) bool {
 	return errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-// streamGuard wraps req.OnText and req.OnReasoning to record whether any
-// text reached them.
+// streamGuard wraps streaming callbacks on req to record whether any output
+// reached them.
 func streamGuard(req afagent.Request) (afagent.Request, *atomic.Bool) {
 	var streamed atomic.Bool
 	guard := func(on func(string)) func(string) {
@@ -68,6 +68,24 @@ func streamGuard(req afagent.Request) (afagent.Request, *atomic.Bool) {
 	}
 	req.OnText = guard(req.OnText)
 	req.OnReasoning = guard(req.OnReasoning)
+	if on := req.OnReasoningDone; on != nil {
+		req.OnReasoningDone = func() {
+			streamed.Store(true)
+			on()
+		}
+	}
+	if on := req.OnToolCallDelta; on != nil {
+		req.OnToolCallDelta = func(id, name, argsDelta string) {
+			streamed.Store(true)
+			on(id, name, argsDelta)
+		}
+	}
+	if on := req.OnToolCallDone; on != nil {
+		req.OnToolCallDone = func(id, name string) {
+			streamed.Store(true)
+			on(id, name)
+		}
+	}
 	return req, &streamed
 }
 
@@ -75,7 +93,7 @@ func streamGuard(req afagent.Request) (afagent.Request, *atomic.Bool) {
 // policy.Attempts() calls, waiting policy's backoff, or the provider's
 // Retry-After when that is longer. A Retry-After beyond
 // policy.MaxRetryAfter ends the retries, as does a call that streamed
-// text or a canceled context.
+// output or a canceled context.
 func Retry(m afagent.Model, policy errs.RetryPolicy) afagent.Model {
 	return afagent.ModelFunc(func(ctx context.Context, req afagent.Request) (afagent.Response, error) {
 		req, streamed := streamGuard(req)

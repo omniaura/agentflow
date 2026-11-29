@@ -441,6 +441,9 @@ func (a *TriagerAgent) Run(ctx context.Context, system *Support, messages ...afa
 	if err != nil {
 		return out, err
 	}
+	if res.StopReason != "" {
+		return out, nil
+	}
 	out.Output, err = TriageSchema.Decode(res.Final)
 	return out, err
 }

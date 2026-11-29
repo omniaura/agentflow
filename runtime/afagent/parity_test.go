@@ -396,3 +396,81 @@ func TestLoopStreamingLifecycleEvents(t *testing.T) {
 		}
 	}
 }
+
+func TestLoopBreakOnAnswerOnLastTurnAndRecoveryToolRestriction(t *testing.T) {
+	t.Run("loop break triggers on AnswerOnLastTurn last turn", func(t *testing.T) {
+		same := Message{ToolCalls: []ToolCall{{ID: "c1", Name: "lookup", Arguments: `{"id":1}`}}}
+		model, reqs := script(t, same, same, same, Message{Content: "final answer"})
+		l := Loop{
+			Model:                   model,
+			MaxTurns:                3,
+			AnswerOnLastTurn:        true,
+			Tools:                   []ToolSpec{{Name: "lookup"}},
+			MaxConsecutiveToolCalls: 3,
+			Dispatch:                func(context.Context, ToolCall) (string, error) { return "ok", nil },
+		}
+		res, err := l.Run(t.Context(), []Message{{Role: User, Content: "go"}})
+		if err != nil || !res.LoopBroken || res.Final != "final answer" || len(*reqs) != 4 || !(*reqs)[3].NoToolCalls {
+			t.Fatalf("res=%+v err=%v reqs=%d", res, err, len(*reqs))
+		}
+	})
+
+	t.Run("RecoverModelError preserves forceNoTools on synthesis retry and empty ToolsForTurn", func(t *testing.T) {
+		same := Message{ToolCalls: []ToolCall{{ID: "c1", Name: "lookup", Arguments: `{"id":1}`}}}
+		call := 0
+		var reqs []Request
+		model := ModelFunc(func(_ context.Context, req Request) (Response, error) {
+			reqs = append(reqs, req)
+			call++
+			switch call {
+			case 1:
+				return Response{Message: same}, nil
+			case 2:
+				return Response{}, ErrTruncated
+			default:
+				return Response{Message: Message{Content: "done"}}, nil
+			}
+		})
+		l := Loop{
+			Model:                   model,
+			MaxTurns:                3,
+			MaxConsecutiveToolCalls: 1,
+			ToolsForTurn: func(_ context.Context, turn int, _ []Message) ([]ToolSpec, error) {
+				if turn == 1 {
+					return []ToolSpec{{Name: "lookup"}}, nil
+				}
+				return nil, nil
+			},
+			RecoverModelError: func(context.Context, int, Request, Response, error) (ModelRecovery, error) {
+				return ModelRecovery{Retry: true}, nil
+			},
+		}
+		res, err := l.Run(t.Context(), []Message{{Role: User, Content: "go"}})
+		if err != nil || res.Final != "done" || len(reqs) != 3 {
+			t.Fatalf("res=%+v err=%v reqs=%d", res, err, len(reqs))
+		}
+		if !reqs[1].NoToolCalls || !reqs[2].NoToolCalls {
+			t.Fatalf("NoToolCalls lost: req1=%v req2=%v", reqs[1].NoToolCalls, reqs[2].NoToolCalls)
+		}
+	})
+
+	t.Run("RecoverModelError skipped after text already streamed", func(t *testing.T) {
+		recovered := false
+		model := ModelFunc(func(_ context.Context, req Request) (Response, error) {
+			req.OnText("partial")
+			return Response{}, ErrTruncated
+		})
+		l := Loop{
+			Model:   model,
+			OnEvent: func(Event) {},
+			RecoverModelError: func(context.Context, int, Request, Response, error) (ModelRecovery, error) {
+				recovered = true
+				return ModelRecovery{Retry: true}, nil
+			},
+		}
+		_, err := l.Run(t.Context(), []Message{{Role: User, Content: "go"}})
+		if !errors.Is(err, ErrTruncated) || recovered {
+			t.Fatalf("err=%v recovered=%v, want ErrTruncated without recovery", err, recovered)
+		}
+	})
+}
