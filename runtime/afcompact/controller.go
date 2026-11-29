@@ -460,13 +460,15 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 				blockingThreshold = int(float64(check.InputBudgetChars) * blockingRatio)
 			}
 			// Keep working with tools while a background snapshot fold is
-			// distilling, as long as the full with-tools prompt remains below
-			// the blocking watermark, budget is not already exceeded, and
-			// synthesis was not already forced.
-			if !c.state.SynthesisForced && c.async.Pending() && check.Action != BudgetExceeded && check.MessageChars+check.ToolSchemaChars < blockingThreshold {
+			// distilling, as long as the full with-tools prompt fits within
+			// both the input budget and the blocking watermark and synthesis
+			// was not already forced (even if synthesisOverhead alone would
+			// report BudgetExceeded for a hypothetical synthesis turn).
+			withTools := check.MessageChars + check.ToolSchemaChars
+			if !c.state.SynthesisForced && c.async.Pending() && withTools < blockingThreshold && withTools <= check.InputBudgetChars {
 				check.Action = BudgetContinue
 				check.ToolsDisabled = false
-				check.EstimatedInputChars = check.MessageChars + check.ToolSchemaChars
+				check.EstimatedInputChars = withTools
 			}
 		}
 

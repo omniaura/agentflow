@@ -731,3 +731,65 @@ func TestControllerProactiveFoldMarshalErrorDoesNotAbortTurn(t *testing.T) {
 		t.Fatalf("expected turn to continue despite proactive marshal error, got err=%v final=%q", err, res.Final)
 	}
 }
+
+func TestControllerPendingFoldContinuesWhenSynthesisOverheadExceedsBudget(t *testing.T) {
+	// Window 3600, MaxOutput 600 -> 3000 available tokens = 12000 chars.
+	// 75% proactive = 9000, 90% blocking = 10800.
+	// With a huge SynthesisPrompt (3500 chars), messages ~9400 + tools ~100 = 9500
+	// fits below 10800 and 12000, while totalForSynthesis = 9400 + 3500 = 12900 > 12000
+	// (BudgetExceeded). While the background fold is pending, the with-tools turn
+	// still fits and must continue instead of stopping with ContextBudgetError.
+	sum := &blockingSummarizer{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	defer close(sum.release)
+
+	calls := 0
+	loop := afagent.Loop{
+		Model: afagent.ModelFunc(func(_ context.Context, _ afagent.Request) (afagent.Response, error) {
+			calls++
+			if calls == 4 {
+				select {
+				case <-sum.started:
+				case <-time.After(2 * time.Second):
+					t.Error("proactive summarizer did not start on turn 4")
+				}
+				return afagent.Response{Message: afagent.Message{Role: afagent.Assistant, Content: "continued while fold pending"}}, nil
+			}
+			return afagent.Response{
+				Message: afagent.Message{
+					Role:      afagent.Assistant,
+					ToolCalls: []afagent.ToolCall{{ID: "c" + string(rune('0'+calls)), Name: "search", Arguments: `{"n":` + string(rune('0'+calls)) + `}`}},
+				},
+			}, nil
+		}),
+		Tools: []afagent.ToolSpec{{Name: "search", Schema: []byte(`{"type":"object"}`)}},
+		Dispatch: func(_ context.Context, _ afagent.ToolCall) (string, error) {
+			return strings.Repeat("r", 3100), nil
+		},
+	}
+
+	ctrl := afcompact.NewController(afcompact.ContextConfig{
+		Limits:          afcompact.ModelLimits{MaxInputTokens: 3600, MaxOutputTokens: 600},
+		EnableBudget:    true,
+		EnableProactive: true,
+		Budget: afcompact.BudgetConfig{
+			SynthesisPrompt: strings.Repeat("S", 3500),
+		},
+		Proactive: afcompact.AsyncConfig{
+			// Keep Step non-blocking above 1.0x budget so the background fold
+			// remains pending when synthesisOverhead alone reports BudgetExceeded.
+			BlockingRatio: 1.5,
+			FoldTimeout:   50 * time.Millisecond,
+		},
+		Summarizer: sum,
+	})
+	defer ctrl.Close()
+	ctrl.WrapLoop(&loop)
+
+	res, err := loop.Run(context.Background(), []afagent.Message{{Role: afagent.User, Content: "go"}})
+	if err != nil || res.Final != "continued while fold pending" {
+		t.Fatalf("expected turn to continue while fold pending despite synthesis overhead, got err=%v final=%q", err, res.Final)
+	}
+}
