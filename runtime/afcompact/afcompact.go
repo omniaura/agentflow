@@ -239,9 +239,14 @@ func truncateToolMessage(m afagent.Message, head int) (afagent.Message, bool) {
 // their first head characters, except the last keep results, which stay
 // whole. It changes nothing else, and never the msgs passed in.
 func Microcompact(msgs []afagent.Message, keep, head int) []afagent.Message {
+	return microcompactFrom(msgs, keep, head, 0)
+}
+
+func microcompactFrom(msgs []afagent.Message, keep, head, from int) []afagent.Message {
+	from = min(max(from, 0), len(msgs))
 	out := append([]afagent.Message(nil), msgs...)
 	seen := 0
-	for i := len(out) - 1; i >= 0; i-- {
+	for i := len(out) - 1; i >= from; i-- {
 		if out[i].Role != afagent.Tool {
 			continue
 		}
@@ -259,12 +264,17 @@ func Microcompact(msgs []afagent.Message, keep, head int) []afagent.Message {
 // assistant tool-call rounds down to their first head characters, keeping
 // complete recent parallel rounds intact. It never mutates msgs.
 func MicrocompactRounds(msgs []afagent.Message, keepRounds, head int) []afagent.Message {
+	return microcompactRoundsFrom(msgs, keepRounds, head, 0)
+}
+
+func microcompactRoundsFrom(msgs []afagent.Message, keepRounds, head, from int) []afagent.Message {
+	from = min(max(from, 0), len(msgs))
 	if keepRounds <= 0 {
-		return Microcompact(msgs, 0, head)
+		return microcompactFrom(msgs, 0, head, from)
 	}
 	rounds := 0
 	keepFrom := len(msgs)
-	for i := len(msgs) - 1; i >= 0; i-- {
+	for i := len(msgs) - 1; i >= from; i-- {
 		if msgs[i].Role == afagent.Assistant && len(msgs[i].ToolCalls) > 0 {
 			rounds++
 			if rounds == keepRounds {
@@ -278,7 +288,7 @@ func MicrocompactRounds(msgs []afagent.Message, keepRounds, head int) []afagent.
 	}
 	out := append([]afagent.Message(nil), msgs...)
 	changed := false
-	for i := range keepFrom {
+	for i := from; i < keepFrom; i++ {
 		if out[i].Role != afagent.Tool {
 			continue
 		}
@@ -298,6 +308,11 @@ func MicrocompactRounds(msgs []afagent.Message, keepRounds, head int) []afagent.
 // Tool messages (both Content and PartText Parts) with a short placeholder. It
 // never mutates msgs and reports whether any message changed.
 func StripEncoded(msgs []afagent.Message, minChars int) ([]afagent.Message, bool) {
+	return stripEncodedFrom(msgs, minChars, 0)
+}
+
+func stripEncodedFrom(msgs []afagent.Message, minChars, from int) ([]afagent.Message, bool) {
+	from = min(max(from, 0), len(msgs))
 	if minChars <= 0 {
 		minChars = DefaultStripEncodedMin
 	}
@@ -314,7 +329,8 @@ func StripEncoded(msgs []afagent.Message, minChars int) ([]afagent.Message, bool
 	}
 	out := msgs
 	copied := false
-	for i, m := range msgs {
+	for i := from; i < len(msgs); i++ {
+		m := msgs[i]
 		if m.Role != afagent.User && m.Role != afagent.Tool {
 			continue
 		}
@@ -392,19 +408,31 @@ const SourceSummary = "summary"
 // result, so it may keep more than keep messages. It returns msgs as they
 // are when there is nothing to fold.
 func Fold(ctx context.Context, msgs []afagent.Message, keep int, summarize Summarizer) ([]afagent.Message, error) {
+	return foldFrom(ctx, msgs, keep, 1, summarize)
+}
+
+func foldFrom(ctx context.Context, msgs []afagent.Message, keep, prefix int, summarize Summarizer) ([]afagent.Message, error) {
+	prefix = min(max(prefix, 1), len(msgs))
+	// Never split an assistant tool-call message in the preserved prefix from
+	// its matching tool results: advance prefix past any trailing Tool messages.
+	for prefix < len(msgs) && msgs[prefix].Role == afagent.Tool {
+		prefix++
+	}
 	start := len(msgs) - keep
 	// Move the cut back to a message that doesn't answer a tool call.
-	for start > 1 && msgs[start].Role == afagent.Tool {
+	for start > prefix && msgs[start].Role == afagent.Tool {
 		start--
 	}
-	if start <= 1 {
+	if start <= prefix {
 		return msgs, nil
 	}
-	summary, err := summarize(ctx, msgs[1:start])
+	summary, err := summarize(ctx, msgs[prefix:start])
 	if err != nil {
 		return nil, err
 	}
-	out := []afagent.Message{msgs[0], {Role: afagent.User, Content: SummaryPrefix + summary, Source: SourceSummary}}
+	out := make([]afagent.Message, 0, prefix+1+len(msgs)-start)
+	out = append(out, msgs[:prefix]...)
+	out = append(out, afagent.Message{Role: afagent.User, Content: SummaryPrefix + summary, Source: SourceSummary})
 	return append(out, msgs[start:]...), nil
 }
 
@@ -441,9 +469,14 @@ const DigestPrefix = "[Condensed from a %d-character result, in %d parts]\n"
 // so the agent keeps what the results said, unlike Microcompact. A chunk
 // that fails fails the whole digest.
 func Digest(ctx context.Context, msgs []afagent.Message, over, chunk, concurrency int, summarize ChunkSummarizer) ([]afagent.Message, error) {
+	return digestWithOptions(ctx, msgs, over, chunk, concurrency, 0, 0, nil, summarize)
+}
+
+func digestWithOptions(ctx context.Context, msgs []afagent.Message, over, chunk, concurrency, from, maxSplits int, shouldSplit func(error) bool, summarize ChunkSummarizer) ([]afagent.Message, error) {
 	if chunk <= 0 {
 		return nil, fmt.Errorf("afcompact: Digest needs a positive chunk size, got %d", chunk)
 	}
+	from = min(max(from, 0), len(msgs))
 	calls := map[string]afagent.ToolCall{}
 	type job struct {
 		msg, part int
@@ -454,6 +487,9 @@ func Digest(ctx context.Context, msgs []afagent.Message, over, chunk, concurrenc
 	for i, m := range msgs {
 		for _, c := range m.ToolCalls {
 			calls[c.ID] = c
+		}
+		if i < from {
+			continue
 		}
 		// Size alone decides: a condensed result is short, so it isn't
 		// condensed again unless it is still over.
@@ -493,7 +529,7 @@ func Digest(ctx context.Context, msgs []afagent.Message, over, chunk, concurrenc
 					fail(err)
 					continue
 				}
-				out, err := summarize(ctx, calls[msgs[j.msg].ToolCallID], j.part+1, len(parts[j.msg]), j.text)
+				out, err := summarizeChunkWithSplits(ctx, calls[msgs[j.msg].ToolCallID], j.part+1, len(parts[j.msg]), j.text, maxSplits, maxSplits > 0, shouldSplit, summarize)
 				if err != nil {
 					fail(err)
 					continue
@@ -531,6 +567,50 @@ feed:
 		out[i].Content = fmt.Sprintf(DigestPrefix, utf8.RuneCountInString(msgs[i].Content), len(ps)) + strings.Join(ps, "\n")
 	}
 	return out, nil
+}
+
+func summarizeChunkWithSplits(ctx context.Context, call afagent.ToolCall, part, parts int, text string, splits int, rejectEmpty bool, shouldSplit func(error) bool, summarize ChunkSummarizer) (string, error) {
+	out, err := summarize(ctx, call, part, parts, text)
+	if err == nil {
+		if strings.TrimSpace(out) != "" || !rejectEmpty {
+			return out, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if splits <= 0 {
+			return "", errors.New("afcompact: the chunk summary is empty")
+		}
+	} else {
+		if ctx.Err() != nil || splits <= 0 {
+			return "", err
+		}
+		if shouldSplit != nil && !shouldSplit(err) {
+			return "", err
+		}
+	}
+	if len(text) <= 1 {
+		if err != nil {
+			return "", err
+		}
+		return "", errors.New("afcompact: the chunk summary is empty")
+	}
+	mid := UTF8Prefix(text, len(text)/2)
+	if mid == 0 || mid == len(text) {
+		if err != nil {
+			return "", err
+		}
+		return "", errors.New("afcompact: the chunk summary is empty")
+	}
+	left, lerr := summarizeChunkWithSplits(ctx, call, part, parts, text[:mid], splits-1, rejectEmpty, shouldSplit, summarize)
+	if lerr != nil {
+		return "", lerr
+	}
+	right, rerr := summarizeChunkWithSplits(ctx, call, part, parts, text[mid:], splits-1, rejectEmpty, shouldSplit, summarize)
+	if rerr != nil {
+		return "", rerr
+	}
+	return left + "\n\n" + right, nil
 }
 
 // split cuts s into pieces of at most n characters, at a line break in the
@@ -598,6 +678,19 @@ type Compactor struct {
 	DigestUser      bool
 	DigestHead      int
 	MaxDigestRounds int
+	// PreservePrefix, when above 0, leaves the first PreservePrefix messages
+	// untouched by every compaction stage (Microcompact, StripEncoded, Digest,
+	// and Fold), so turn-local compaction can protect prior conversation
+	// history and the current user message.
+	PreservePrefix int
+	// MaxSplitDepth, when above 0, halves a chunk up to MaxSplitDepth times
+	// when SummarizeChunk returns empty text or a retryable error.
+	MaxSplitDepth int
+	// ShouldSplit, when set alongside MaxSplitDepth, chooses whether a non-nil
+	// SummarizeChunk error should trigger halving (for example, to avoid
+	// splitting on budget or fatal errors). When nil, any non-context error
+	// triggers halving.
+	ShouldSplit func(error) bool
 	// OnCompact, when set, is told each stage that ran, as "microcompact",
 	// "strip", "digest", or "fold", with the estimate before and after.
 	OnCompact func(stage string, before, after int)
@@ -632,6 +725,12 @@ func (c *Compactor) BeforeTurn(ctx context.Context, turn int, msgs []afagent.Mes
 		return msgs, nil
 	}
 	keepResults, keepMessages, head := or(c.KeepResults, 4), or(c.KeepMessages, 6), or(c.Head, 200)
+	prefix := min(max(c.PreservePrefix, 0), len(msgs))
+	// Never split an assistant tool-call message in the preserved prefix from
+	// its matching tool results across any compaction stage.
+	for prefix > 0 && prefix < len(msgs) && msgs[prefix].Role == afagent.Tool {
+		prefix++
+	}
 	compacted := msgs
 	try := func(stage string, next []afagent.Message) {
 		if after := c.estimate(next); after < size {
@@ -641,13 +740,13 @@ func (c *Compactor) BeforeTurn(ctx context.Context, turn int, msgs []afagent.Mes
 	}
 	if size > limit {
 		if c.KeepRounds > 0 {
-			try("microcompact", MicrocompactRounds(compacted, c.KeepRounds, head))
+			try("microcompact", microcompactRoundsFrom(compacted, c.KeepRounds, head, prefix))
 		} else {
-			try("microcompact", Microcompact(compacted, keepResults, head))
+			try("microcompact", microcompactFrom(compacted, keepResults, head, prefix))
 		}
 	}
 	if size > limit && c.StripEncodedMin > 0 {
-		if stripped, ok := StripEncoded(compacted, c.StripEncodedMin); ok {
+		if stripped, ok := stripEncodedFrom(compacted, c.StripEncodedMin, prefix); ok {
 			try("strip", stripped)
 		}
 	}
@@ -655,13 +754,13 @@ func (c *Compactor) BeforeTurn(ctx context.Context, turn int, msgs []afagent.Mes
 	// them in parallel chunks rather than clearing them.
 	if size > limit && c.SummarizeChunk != nil {
 		over, chunk, conc := or(c.DigestOver, 8000), or(c.Chunk, 6000), or(c.Concurrency, 4)
-		digested, err := Digest(ctx, compacted, over, chunk, conc, c.SummarizeChunk)
+		digested, err := digestWithOptions(ctx, compacted, over, chunk, conc, prefix, c.MaxSplitDepth, c.ShouldSplit, c.SummarizeChunk)
 		if err != nil {
 			return nil, err
 		}
 		try("digest", digested)
 		if size > limit && c.DigestUser {
-			digestedUser, err := c.digestUserMessages(ctx, compacted, over, chunk, conc, limit)
+			digestedUser, err := c.digestUserMessages(ctx, compacted, over, chunk, conc, limit, prefix)
 			if err != nil {
 				return nil, err
 			}
@@ -669,14 +768,15 @@ func (c *Compactor) BeforeTurn(ctx context.Context, turn int, msgs []afagent.Mes
 		}
 	}
 	if size > limit {
-		try("microcompact", Microcompact(compacted, 1, head))
+		try("microcompact", microcompactFrom(compacted, 1, head, prefix))
 	}
 	if c.Summarize != nil {
+		foldPrefix := max(1, prefix)
 		for _, keep := range []int{keepMessages, 1} {
 			if size <= limit {
 				break
 			}
-			folded, err := Fold(ctx, compacted, keep, c.Summarize)
+			folded, err := foldFrom(ctx, compacted, keep, foldPrefix, c.Summarize)
 			if err != nil {
 				return nil, err
 			}
@@ -691,12 +791,13 @@ func (c *Compactor) BeforeTurn(ctx context.Context, turn int, msgs []afagent.Mes
 
 // digestUserMessages condenses oversized User messages while preserving their
 // leading DigestHead runes (the task instructions) verbatim.
-func (c *Compactor) digestUserMessages(ctx context.Context, msgs []afagent.Message, over, chunk, concurrency, limit int) ([]afagent.Message, error) {
+func (c *Compactor) digestUserMessages(ctx context.Context, msgs []afagent.Message, over, chunk, concurrency, limit, from int) ([]afagent.Message, error) {
+	from = min(max(from, 0), len(msgs))
 	headChars := or(c.DigestHead, 4000)
 	rounds := or(c.MaxDigestRounds, 1)
 	out := append([]afagent.Message(nil), msgs...)
 	changed := false
-	for i := range out {
+	for i := from; i < len(out); i++ {
 		if c.estimate(out) <= limit {
 			break
 		}
@@ -716,7 +817,7 @@ func (c *Compactor) digestUserMessages(ctx context.Context, msgs []afagent.Messa
 				break
 			}
 			chunks := split(notes, chunk)
-			condensed, err := digestChunks(ctx, afagent.ToolCall{Name: "user_input"}, chunks, concurrency, c.SummarizeChunk)
+			condensed, err := digestChunks(ctx, afagent.ToolCall{Name: "user_input"}, chunks, concurrency, c.MaxSplitDepth, c.ShouldSplit, c.SummarizeChunk)
 			if err != nil {
 				return nil, err
 			}
@@ -736,7 +837,7 @@ func (c *Compactor) digestUserMessages(ctx context.Context, msgs []afagent.Messa
 }
 
 // digestChunks condenses chunks for a single message using concurrency workers.
-func digestChunks(ctx context.Context, call afagent.ToolCall, chunks []string, concurrency int, summarize ChunkSummarizer) ([]string, error) {
+func digestChunks(ctx context.Context, call afagent.ToolCall, chunks []string, concurrency, maxSplits int, shouldSplit func(error) bool, summarize ChunkSummarizer) ([]string, error) {
 	if len(chunks) == 0 {
 		return nil, nil
 	}
@@ -767,7 +868,7 @@ func digestChunks(ctx context.Context, call afagent.ToolCall, chunks []string, c
 					fail(err)
 					continue
 				}
-				out, err := summarize(ctx, call, j.part+1, len(chunks), j.text)
+				out, err := summarizeChunkWithSplits(ctx, call, j.part+1, len(chunks), j.text, maxSplits, maxSplits > 0, shouldSplit, summarize)
 				if err != nil {
 					fail(err)
 					continue

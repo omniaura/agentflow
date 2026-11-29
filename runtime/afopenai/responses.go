@@ -63,7 +63,7 @@ func (m *ResponsesModel) Complete(ctx context.Context, req afagent.Request) (afa
 		c := openai.NewClient(m.Options...)
 		client = &c
 	}
-	if req.OnText == nil && req.OnReasoning == nil {
+	if !wantsStream(req) {
 		r, err := client.Responses.New(ctx, params)
 		if err != nil {
 			return afagent.Response{}, apiError(err)
@@ -74,17 +74,89 @@ func (m *ResponsesModel) Complete(ctx context.Context, req afagent.Request) (afa
 	// event that ends the stream.
 	stream := client.Responses.NewStreaming(ctx, params)
 	defer stream.Close()
+	type funcItem struct {
+		callID, name string
+		args         strings.Builder
+	}
+	funcItems := map[string]*funcItem{}
+	var funcOrder []string
+	var partialText strings.Builder
+	buildPartial := func() afagent.Response {
+		var calls []afagent.ToolCall
+		for _, id := range funcOrder {
+			fi := funcItems[id]
+			if fi.callID != "" || fi.name != "" || fi.args.Len() > 0 {
+				calls = append(calls, afagent.ToolCall{ID: fi.callID, Name: fi.name, Arguments: fi.args.String()})
+			}
+		}
+		if partialText.Len() == 0 && len(calls) == 0 {
+			return afagent.Response{}
+		}
+		return afagent.Response{
+			Message: afagent.Message{
+				Role:      afagent.Assistant,
+				Content:   partialText.String(),
+				ToolCalls: calls,
+			},
+		}
+	}
 	var final *responses.Response
 	for stream.Next() {
 		e := stream.Current()
 		switch e.Type {
 		case "response.output_text.delta":
+			d := e.AsResponseOutputTextDelta().Delta
+			partialText.WriteString(d)
 			if req.OnText != nil {
-				req.OnText(e.AsResponseOutputTextDelta().Delta)
+				req.OnText(d)
 			}
 		case "response.reasoning_summary_text.delta":
 			if req.OnReasoning != nil {
 				req.OnReasoning(e.AsResponseReasoningSummaryTextDelta().Delta)
+			}
+		case "response.reasoning_summary_text.done":
+			if req.OnReasoningDone != nil {
+				req.OnReasoningDone()
+			}
+		case "response.output_item.added":
+			added := e.AsResponseOutputItemAdded()
+			if added.Item.Type == "function_call" {
+				fc := added.Item.AsFunctionCall()
+				fi := &funcItem{callID: fc.CallID, name: fc.Name}
+				if fc.Arguments != "" {
+					fi.args.WriteString(fc.Arguments)
+				}
+				if _, exists := funcItems[fc.ID]; !exists {
+					funcOrder = append(funcOrder, fc.ID)
+				}
+				funcItems[fc.ID] = fi
+			}
+		case "response.function_call_arguments.delta":
+			d := e.AsResponseFunctionCallArgumentsDelta()
+			fi := funcItems[d.ItemID]
+			if fi == nil {
+				fi = &funcItem{}
+				funcItems[d.ItemID] = fi
+				funcOrder = append(funcOrder, d.ItemID)
+			}
+			fi.args.WriteString(d.Delta)
+			if req.OnToolCallDelta != nil {
+				req.OnToolCallDelta(fi.callID, fi.name, d.Delta)
+			}
+		case "response.function_call_arguments.done":
+			d := e.AsResponseFunctionCallArgumentsDone()
+			fi := funcItems[d.ItemID]
+			if fi == nil {
+				fi = &funcItem{}
+				funcItems[d.ItemID] = fi
+				funcOrder = append(funcOrder, d.ItemID)
+			}
+			if d.Arguments != "" {
+				fi.args.Reset()
+				fi.args.WriteString(d.Arguments)
+			}
+			if req.OnToolCallDone != nil {
+				req.OnToolCallDone(fi.callID, fi.name)
 			}
 		case "response.completed":
 			r := e.AsResponseCompleted().Response
@@ -96,16 +168,29 @@ func (m *ResponsesModel) Complete(ctx context.Context, req afagent.Request) (afa
 			r := e.AsResponseFailed().Response
 			final = &r
 		case "error":
-			return afagent.Response{}, fmt.Errorf("afopenai: stream error: %s", e.AsError().Message)
+			ev := e.AsError()
+			return buildPartial(), responsesStreamError(ev.Code, ev.Message)
 		}
 	}
 	if err := stream.Err(); err != nil {
-		return afagent.Response{}, apiError(err)
+		return buildPartial(), apiError(err)
 	}
 	if final == nil {
-		return afagent.Response{}, errors.New("afopenai: the stream ended without a response")
+		return buildPartial(), errors.New("afopenai: the stream ended without a response")
 	}
 	return responsesResult(final)
+}
+
+func responsesStreamError(code, msg string) error {
+	err := fmt.Errorf("afopenai: stream error: %s", msg)
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "rate_limit_exceeded":
+		return &afagent.ModelError{Status: 429, Err: err}
+	case "server_error", "service_unavailable", "overloaded":
+		return &afagent.ModelError{Status: 503, Err: err}
+	default:
+		return err
+	}
 }
 
 func (m *ResponsesModel) params(req afagent.Request) (responses.ResponseNewParams, error) {
@@ -286,6 +371,7 @@ func responsesResult(r *responses.Response) (afagent.Response, error) {
 			InputTokens:       int(r.Usage.InputTokens),
 			CachedInputTokens: int(r.Usage.InputTokensDetails.CachedTokens),
 			OutputTokens:      int(r.Usage.OutputTokens),
+			ReasoningTokens:   int(r.Usage.OutputTokensDetails.ReasoningTokens),
 		},
 	}
 	switch r.Status {
