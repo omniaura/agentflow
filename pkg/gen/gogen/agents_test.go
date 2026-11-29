@@ -30,6 +30,20 @@ func TestGenAgents(t *testing.T) {
 		"Look(ctx context.Context, args LookArgs) (string, error)",
 		"func (a *HelperAgent) Run(ctx context.Context, system *B, messages ...afagent.Message) (afagent.Result, error)",
 		"case LookTool.Name:",
+		"DeferTool func(error) bool",
+		"ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error",
+		"MaxConsecutiveToolCalls int",
+		"LoopBreakMessage string",
+		"LoopBreakResult  string",
+		"LoopBreakMessage:",
+		"LoopBreakResult:",
+		"ToolsForTurn func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.ToolSpec, error)",
+		"OmitToolsWhenNoToolCalls bool",
+		"ToolsForTurn:",
+		"OmitToolsWhenNoToolCalls:",
+		"AfterTools func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)",
+		"RecoverModelError func(ctx context.Context, turn int, req afagent.Request, resp afagent.Response, err error) (afagent.ModelRecovery, error)",
+		"PromptCacheKey string",
 	} {
 		if !strings.Contains(code, want) {
 			t.Errorf("missing %q in\n%s", want, code)
