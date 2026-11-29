@@ -192,4 +192,19 @@ func TestIsContextOverflowAndParseLimit(t *testing.T) {
 	if IsUnstructuredContextRejectionError(emptyOuterStructuredInner, DefaultUnstructuredContextRecoveryMinChars) {
 		t.Fatal("structured inner RawJSON must not be classified as an unstructured bodyless 400")
 	}
+
+	// Whitespace-only inner RawJSON must fall back to outer RawJSON in IsContextOverflow.
+	whitespaceInnerWrap := outerRawWrapper{
+		raw: `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"maximum context length is 32768 tokens"}}`,
+		err: &afagent.ModelError{
+			Status: 400,
+			Err: stubRawErr{
+				msg: "400 Bad Request",
+				raw: "   \n\t ",
+			},
+		},
+	}
+	if !IsContextOverflow(whitespaceInnerWrap) {
+		t.Fatal("whitespace-only inner RawJSON must fall back to outer overflow payload")
+	}
 }

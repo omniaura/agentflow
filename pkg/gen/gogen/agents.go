@@ -166,6 +166,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		}
 		if hasContext {
 			buf.WriteString("// Context configures context-window budgeting, compaction, proactive\n// folding, and overflow recovery declared on this agent.\nContext afcompact.ContextConfig\n")
+			buf.WriteString("// threadBefore is wired by ForThread to run after the context controller.\nthreadBefore func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)\n")
 		}
 		if returns != nil {
 			fmt.Fprintf(buf, "// Check, when set, vets a decoded answer beyond its schema, such as\n// that it covers every input. Its error goes back to the model as\n// written, and the model answers again within MaxTurns.\nCheck func(ctx context.Context, out %sOutput) error\n", camel(returns.Name))
@@ -284,7 +285,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 			buf.WriteString("}\nreturn \"\", fmt.Errorf(\"there is no tool named %q\", call.Name)\n}\n\n")
 		}
 		genAgentAsTool(buf, a, name, system, returns, imports)
-		genAgentForThread(buf, name, system, returns)
+		genAgentForThread(buf, name, system, returns, hasContext)
 		if a.ServePath != "" {
 			genAgentServer(buf, a, name, system, returns, imports)
 		}
@@ -326,7 +327,7 @@ func genAgentAsTool(buf *bytes.Buffer, a *decl.Agent, name, system string, retur
 // genAgentForThread writes ForThread, which runs the agent as a thread's
 // agent for afthread. Its func type is spelled out rather than named
 // afthread.Agent, so generated code needn't import afthread.
-func genAgentForThread(buf *bytes.Buffer, name, system string, returns *decl.Tool) {
+func genAgentForThread(buf *bytes.Buffer, name, system string, returns *decl.Tool, hasContext bool) {
 	param, arg := "", ""
 	if system != "" {
 		param, arg = "system *"+system, "system, "
@@ -338,6 +339,10 @@ func genAgentForThread(buf *bytes.Buffer, name, system string, returns *decl.Too
 	const fn = "func(ctx context.Context, messages []afagent.Message, before func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)) (afagent.Result, error)"
 	buf.WriteString("// ForThread runs the agent as a thread's agent: it is an afthread.Agent,\n// for afthread.Run and afthread.Worker. The agent's BeforeTurn, such as\n// a compactor, runs before the thread's, so what is saved is what the\n// model sees.\n")
 	fmt.Fprintf(buf, "func (a *%sAgent) ForThread(%s) %s {\n", name, param, fn)
+	if hasContext {
+		fmt.Fprintf(buf, "return %s {\nagent := *a\nagent.threadBefore = before\nres, err := agent.Run(ctx, %smessages...)\nreturn %s, err\n}\n}\n\n", fn, arg, result)
+		return
+	}
 	fmt.Fprintf(buf, "return %s {\nagent := *a\nown := a.BeforeTurn\nagent.BeforeTurn = func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error) {\nif own != nil {\nvar err error\nif messages, err = own(ctx, turn, messages); err != nil {\nreturn nil, err\n}\n}\nreturn before(ctx, turn, messages)\n}\nres, err := agent.Run(ctx, %smessages...)\nreturn %s, err\n}\n}\n\n", fn, arg, result)
 }
 
@@ -378,16 +383,16 @@ func writeContextControllerWiring(buf *bytes.Buffer, a *decl.Agent) {
 		compactStr := strconv.FormatFloat(a.BudgetCompactRatio, 'g', -1, 64)
 		synthStr := strconv.FormatFloat(a.BudgetSynthesisRatio, 'g', -1, 64)
 		buf.WriteString("ctxCfg.EnableBudget = true\n")
-		fmt.Fprintf(buf, "if ctxCfg.Budget.CompactRatio <= 0 {\nctxCfg.Budget.CompactRatio = %s\n}\n", compactStr)
-		fmt.Fprintf(buf, "if ctxCfg.Budget.SynthesisRatio <= 0 {\nctxCfg.Budget.SynthesisRatio = %s\n}\n", synthStr)
+		fmt.Fprintf(buf, "if ctxCfg.Budget.CompactRatio <= 0 || ctxCfg.Budget.CompactRatio > 1 {\nctxCfg.Budget.CompactRatio = %s\n}\n", compactStr)
+		fmt.Fprintf(buf, "if ctxCfg.Budget.SynthesisRatio <= 0 || ctxCfg.Budget.SynthesisRatio > 1 {\nctxCfg.Budget.SynthesisRatio = %s\n}\n", synthStr)
 		fmt.Fprintf(buf, "if ctxCfg.Budget.SynthesisRatio <= ctxCfg.Budget.CompactRatio {\nctxCfg.Budget.CompactRatio = %s\nctxCfg.Budget.SynthesisRatio = %s\n}\n", compactStr, synthStr)
 	}
 	if a.Proactive {
 		startStr := strconv.FormatFloat(a.ProactiveStartRatio, 'g', -1, 64)
 		blockStr := strconv.FormatFloat(a.ProactiveBlockingRatio, 'g', -1, 64)
 		buf.WriteString("ctxCfg.EnableProactive = true\n")
-		fmt.Fprintf(buf, "if ctxCfg.Proactive.ProactiveRatio <= 0 {\nctxCfg.Proactive.ProactiveRatio = %s\n}\n", startStr)
-		fmt.Fprintf(buf, "if ctxCfg.Proactive.BlockingRatio <= 0 {\nctxCfg.Proactive.BlockingRatio = %s\n}\n", blockStr)
+		fmt.Fprintf(buf, "if ctxCfg.Proactive.ProactiveRatio <= 0 || ctxCfg.Proactive.ProactiveRatio > 1 {\nctxCfg.Proactive.ProactiveRatio = %s\n}\n", startStr)
+		fmt.Fprintf(buf, "if ctxCfg.Proactive.BlockingRatio <= 0 || ctxCfg.Proactive.BlockingRatio > 1 {\nctxCfg.Proactive.BlockingRatio = %s\n}\n", blockStr)
 		fmt.Fprintf(buf, "if ctxCfg.Proactive.BlockingRatio <= ctxCfg.Proactive.ProactiveRatio {\nctxCfg.Proactive.ProactiveRatio = %s\nctxCfg.Proactive.BlockingRatio = %s\n}\n", startStr, blockStr)
 		if a.ProactiveMinYield > 0 {
 			fmt.Fprintf(buf, "if ctxCfg.Proactive.ProactiveMinYieldRatio <= 0 {\nctxCfg.Proactive.ProactiveMinYieldRatio = %s\n}\n", strconv.FormatFloat(a.ProactiveMinYield, 'g', -1, 64))
@@ -400,6 +405,7 @@ func writeContextControllerWiring(buf *bytes.Buffer, a *decl.Agent) {
 		buf.WriteString("if ctxCfg.IsUnstructuredOverflow == nil {\nctxCfg.IsUnstructuredOverflow = afmodel.IsUnstructuredContextRejectionError\n}\n")
 	}
 	buf.WriteString("ctxCtrl := afcompact.NewController(ctxCfg)\ndefer ctxCtrl.Close()\nctxCtrl.WrapLoop(&loop)\n")
+	buf.WriteString("if a.threadBefore != nil {\nctrlBefore := loop.BeforeTurn\nloop.BeforeTurn = func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error) {\nvar err error\nif ctrlBefore != nil {\nif messages, err = ctrlBefore(ctx, turn, messages); err != nil {\nreturn nil, err\n}\n}\nreturn a.threadBefore(ctx, turn, messages)\n}\n}\n")
 }
 
 // agentSystem returns the Go type of the agent's system prompt, or "" for

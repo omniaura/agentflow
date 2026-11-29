@@ -86,6 +86,8 @@ type ChatLoopAgent struct {
 	// Context configures context-window budgeting, compaction, proactive
 	// folding, and overflow recovery declared on this agent.
 	Context afcompact.ContextConfig
+	// threadBefore is wired by ForThread to run after the context controller.
+	threadBefore func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)
 	// Output and CheckOutput supply a run-specific output contract. The host
 	// validates the answer in CheckOutput; a schema alone is only a request.
 	Output      *afagent.OutputSpec
@@ -173,10 +175,10 @@ func (a *ChatLoopAgent) Run(ctx context.Context, messages ...afagent.Message) (a
 		ctxCfg.KeepRounds = 2
 	}
 	ctxCfg.EnableBudget = true
-	if ctxCfg.Budget.CompactRatio <= 0 {
+	if ctxCfg.Budget.CompactRatio <= 0 || ctxCfg.Budget.CompactRatio > 1 {
 		ctxCfg.Budget.CompactRatio = 0.7
 	}
-	if ctxCfg.Budget.SynthesisRatio <= 0 {
+	if ctxCfg.Budget.SynthesisRatio <= 0 || ctxCfg.Budget.SynthesisRatio > 1 {
 		ctxCfg.Budget.SynthesisRatio = 0.85
 	}
 	if ctxCfg.Budget.SynthesisRatio <= ctxCfg.Budget.CompactRatio {
@@ -184,10 +186,10 @@ func (a *ChatLoopAgent) Run(ctx context.Context, messages ...afagent.Message) (a
 		ctxCfg.Budget.SynthesisRatio = 0.85
 	}
 	ctxCfg.EnableProactive = true
-	if ctxCfg.Proactive.ProactiveRatio <= 0 {
+	if ctxCfg.Proactive.ProactiveRatio <= 0 || ctxCfg.Proactive.ProactiveRatio > 1 {
 		ctxCfg.Proactive.ProactiveRatio = 0.75
 	}
-	if ctxCfg.Proactive.BlockingRatio <= 0 {
+	if ctxCfg.Proactive.BlockingRatio <= 0 || ctxCfg.Proactive.BlockingRatio > 1 {
 		ctxCfg.Proactive.BlockingRatio = 0.9
 	}
 	if ctxCfg.Proactive.BlockingRatio <= ctxCfg.Proactive.ProactiveRatio {
@@ -210,6 +212,18 @@ func (a *ChatLoopAgent) Run(ctx context.Context, messages ...afagent.Message) (a
 	ctxCtrl := afcompact.NewController(ctxCfg)
 	defer ctxCtrl.Close()
 	ctxCtrl.WrapLoop(&loop)
+	if a.threadBefore != nil {
+		ctrlBefore := loop.BeforeTurn
+		loop.BeforeTurn = func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error) {
+			var err error
+			if ctrlBefore != nil {
+				if messages, err = ctrlBefore(ctx, turn, messages); err != nil {
+					return nil, err
+				}
+			}
+			return a.threadBefore(ctx, turn, messages)
+		}
+	}
 	return loop.Run(ctx, messages)
 }
 
@@ -250,16 +264,7 @@ func (a *ChatLoopAgent) AsTool() func(ctx context.Context, task string) (string,
 func (a *ChatLoopAgent) ForThread() func(ctx context.Context, messages []afagent.Message, before func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)) (afagent.Result, error) {
 	return func(ctx context.Context, messages []afagent.Message, before func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)) (afagent.Result, error) {
 		agent := *a
-		own := a.BeforeTurn
-		agent.BeforeTurn = func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error) {
-			if own != nil {
-				var err error
-				if messages, err = own(ctx, turn, messages); err != nil {
-					return nil, err
-				}
-			}
-			return before(ctx, turn, messages)
-		}
+		agent.threadBefore = before
 		res, err := agent.Run(ctx, messages...)
 		return res, err
 	}

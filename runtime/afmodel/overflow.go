@@ -109,9 +109,9 @@ func IsContextOverflow(err error) bool {
 	if errors.As(err, &me) {
 		body := me.Error()
 		var rj rawJSONProviderError
-		if !errors.As(me.Err, &rj) || (rj != nil && rj.RawJSON() == "") {
+		if !errors.As(me.Err, &rj) || (rj != nil && strings.TrimSpace(rj.RawJSON()) == "") {
 			var outer rawJSONProviderError
-			if errors.As(err, &outer) && outer.RawJSON() != "" {
+			if errors.As(err, &outer) && strings.TrimSpace(outer.RawJSON()) != "" {
 				rj = outer
 			} else {
 				rj = nil

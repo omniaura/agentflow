@@ -89,16 +89,57 @@ type ContextConfig struct {
 // Controller manages context budgeting, mid-turn compaction, proactive async
 // folding, and overflow recovery for a single afagent.Loop execution.
 type Controller struct {
-	cfg                ContextConfig
-	state              *RunState
-	adapter            Adapter[afagent.Message]
-	recoveryAdapter    Adapter[afagent.Message]
-	async              AsyncCompactor[afagent.Message]
-	lastObservedHashes [][32]byte
-	lastRequestChars   int
-	cachedTurn         int
-	cachedTools        []afagent.ToolSpec
-	baseLenInit        bool
+	cfg                 ContextConfig
+	state               *RunState
+	adapter             Adapter[afagent.Message]
+	recoveryAdapter     Adapter[afagent.Message]
+	async               AsyncCompactor[afagent.Message]
+	lastObservedHashes  [][32]byte
+	lastRequestChars    int
+	lastEffectiveReq    afagent.Request
+	hasLastEffectiveReq bool
+	cachedTurn          int
+	cachedTools         []afagent.ToolSpec
+	baseLenInit         bool
+	emergencyAttempted  bool
+}
+
+func retainWithLatestUser(
+	messages []afagent.Message,
+	base []afagent.Message,
+	turnStart func(afagent.Message) bool,
+	marshalFn func(afagent.Message) (json.RawMessage, error),
+) []afagent.Message {
+	lastUser := -1
+	for i, m := range messages {
+		if turnStart(m) {
+			lastUser = i
+		}
+	}
+	if lastUser < 0 {
+		return base
+	}
+	marshalOne := marshalFn
+	if marshalOne == nil {
+		marshalOne = func(m afagent.Message) (json.RawMessage, error) {
+			b, err := json.Marshal(m)
+			return json.RawMessage(b), err
+		}
+	}
+	target, err := marshalOne(messages[lastUser])
+	if err != nil {
+		return base
+	}
+	for _, m := range base {
+		b, mErr := marshalOne(m)
+		if mErr == nil && string(b) == string(target) {
+			return base
+		}
+	}
+	out := make([]afagent.Message, len(base)+1)
+	copy(out, base)
+	out[len(base)] = messages[lastUser]
+	return out
 }
 
 // NewController constructs a Controller for cfg. Call Close when the run ends.
@@ -127,6 +168,18 @@ func NewController(cfg ContextConfig) *Controller {
 		recoveryAdapter = *cfg.Adapter
 		if recoveryAdapter.Retain == nil {
 			recoveryAdapter.Retain = MessageAdapter(MessageAdapterConfig{KeepRounds: keepRounds, RetainLatestUser: true}).Retain
+		} else {
+			baseRetain := recoveryAdapter.Retain
+			turnStart := recoveryAdapter.TurnStart
+			if turnStart == nil {
+				turnStart = func(m afagent.Message) bool {
+					return m.Role == afagent.User && m.Source != afagent.SourceLoop
+				}
+			}
+			marshalFn := recoveryAdapter.MarshalMessage
+			recoveryAdapter.Retain = func(m []afagent.Message) []afagent.Message {
+				return retainWithLatestUser(m, baseRetain(m), turnStart, marshalFn)
+			}
 		}
 	} else {
 		recoveryAdapter = MessageAdapter(MessageAdapterConfig{KeepRounds: keepRounds, RetainLatestUser: true})
@@ -259,12 +312,13 @@ func (c *Controller) recoverOnce(ctx context.Context, messages []afagent.Message
 	// cannot replay a stale marker remap from an earlier proactive fold.
 	c.async.AppliedEnd = 0
 	c.async.AppliedPrefix = -1
-	next, changed := RecoverContextOnce(ctx, &c.state.EmergencyAttempted, &c.async, messages, turn, AsyncOptions[afagent.Message]{
+	next, changed := RecoverContextOnce(ctx, &c.emergencyAttempted, &c.async, messages, turn, AsyncOptions[afagent.Message]{
 		Compactor: c.cfg.Summarizer,
 		Emit:      c.cfg.OnEvent,
 		Adapter:   c.recoveryAdapter,
 		Config:    c.cfg.Proactive,
 	}, c.cfg.Emergency)
+	c.state.EmergencyAttempted = c.emergencyAttempted
 	if changed {
 		if c.async.AppliedEnd > 0 {
 			c.state.PrefixMarker = c.async.RemapMarker(c.state.PrefixMarker)
@@ -300,6 +354,19 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 	omitTools := loop.OmitToolsWhenNoToolCalls
 	needsBudget := c.cfg.EnableBudget || c.cfg.EnableCompact || c.cfg.EnableProactive
 
+	resolveTools := func(ctx context.Context, turn int, msgs []afagent.Message) ([]afagent.ToolSpec, error) {
+		if origToolsForTurn == nil {
+			return baseTools, nil
+		}
+		resolved, err := origToolsForTurn(ctx, turn, msgs)
+		if err != nil {
+			return nil, err
+		}
+		c.cachedTurn = turn
+		c.cachedTools = resolved
+		return resolved, nil
+	}
+
 	loop.BeforeTurn = func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error) {
 		if origBeforeTurn != nil {
 			var err error
@@ -323,15 +390,9 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			}
 		}
 
-		turnTools := baseTools
-		if origToolsForTurn != nil {
-			var err error
-			turnTools, err = origToolsForTurn(ctx, turn, messages)
-			if err != nil {
-				return messages, err
-			}
-			c.cachedTurn = turn
-			c.cachedTools = turnTools
+		turnTools, err := resolveTools(ctx, turn, messages)
+		if err != nil {
+			return messages, err
 		}
 
 		sysChars := c.systemChars(loopSystem)
@@ -346,25 +407,26 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 
 		check := c.checkBudget(messages, sysChars, turnTools, omitTools)
 
-		messagesChanged := false
 		// Proactive background/blocking snapshot compaction.
 		if c.cfg.EnableProactive && c.cfg.Summarizer != nil && check.InputBudgetChars > 0 {
 			started := time.Now()
-			next, changed, err := c.async.Step(ctx, messages, check, turn, AsyncOptions[afagent.Message]{
+			next, changed, stepErr := c.async.Step(ctx, messages, check, turn, AsyncOptions[afagent.Message]{
 				Compactor: c.cfg.Summarizer,
 				Emit:      c.cfg.OnEvent,
 				Adapter:   c.adapter,
 				Config:    c.cfg.Proactive,
 			})
-			if changed && err == nil {
+			if changed && stepErr == nil {
 				messages = next
-				messagesChanged = true
 				c.state.PrefixMarker = c.async.RemapMarker(c.state.PrefixMarker)
 				c.state.BaseLen = c.async.RemapMarker(c.state.BaseLen)
 				c.state.ContextCompactions++
 				c.resetObserved()
 				if c.cfg.OnProactiveFold != nil {
 					c.cfg.OnProactiveFold(turn, time.Since(started))
+				}
+				if turnTools, err = resolveTools(ctx, turn, messages); err != nil {
+					return messages, err
 				}
 				check = c.checkBudget(messages, sysChars, turnTools, omitTools)
 			}
@@ -389,11 +451,13 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 			})
 			if outcome.Changed {
 				messages = outcome.Messages
-				messagesChanged = true
 				c.state.ContextCompactions++
 				c.resetObserved()
 				if c.cfg.OnCompact != nil {
 					c.cfg.OnCompact(turn, outcome, time.Since(started))
+				}
+				if turnTools, err = resolveTools(ctx, turn, messages); err != nil {
+					return messages, err
 				}
 				check = c.checkBudget(messages, sysChars, turnTools, omitTools)
 			}
@@ -403,8 +467,43 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 		if check.Action == BudgetExceeded && c.cfg.EnableRecover && c.cfg.Summarizer != nil {
 			if recovered, ok := c.recoverOnce(ctx, messages, turn, nil); ok {
 				messages = recovered
-				messagesChanged = true
+				if turnTools, err = resolveTools(ctx, turn, messages); err != nil {
+					return messages, err
+				}
 				check = c.checkBudget(messages, sysChars, turnTools, omitTools)
+			}
+		}
+
+		if check.Action == BudgetForceSynthesis && !c.state.SynthesisForced {
+			c.state.SynthesisForced = true
+			prompt := c.cfg.Budget.SynthesisPrompt
+			if prompt == "" {
+				prompt = DefaultBudgetSynthesisPrompt
+			}
+			messages = append(messages, afagent.Message{
+				Role:    afagent.User,
+				Content: prompt,
+				Source:  afagent.SourceLoop,
+			})
+			if turnTools, err = resolveTools(ctx, turn, messages); err != nil {
+				return messages, err
+			}
+			// When tools remain attached on forced-synthesis turns, re-check the
+			// final synthesis request with retained tool schemas included.
+			if !omitTools && len(turnTools) > 0 {
+				recheck := c.checkBudget(messages, sysChars, turnTools, omitTools)
+				if recheck.Action == BudgetExceeded && c.cfg.EnableRecover && c.cfg.Summarizer != nil {
+					if recovered, ok := c.recoverOnce(ctx, messages, turn, nil); ok {
+						messages = recovered
+						if turnTools, err = resolveTools(ctx, turn, messages); err != nil {
+							return messages, err
+						}
+						recheck = c.checkBudget(messages, sysChars, turnTools, omitTools)
+					}
+				}
+				if recheck.Action == BudgetExceeded {
+					check = recheck
+				}
 			}
 		}
 
@@ -415,39 +514,6 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 
 		if check.Action == BudgetExceeded {
 			return messages, &ContextBudgetError{Check: check, Turn: turn}
-		}
-
-		if check.Action == BudgetForceSynthesis {
-			if !c.state.SynthesisForced {
-				c.state.SynthesisForced = true
-				prompt := c.cfg.Budget.SynthesisPrompt
-				if prompt == "" {
-					prompt = DefaultBudgetSynthesisPrompt
-				}
-				messages = append(messages, afagent.Message{
-					Role:    afagent.User,
-					Content: prompt,
-					Source:  afagent.SourceLoop,
-				})
-				messagesChanged = true
-			}
-		}
-
-		// If messages changed during compaction or synthesis, resolve tools
-		// again from the final messages so both lastRequestChars and the
-		// loop's cached ToolsForTurn use the post-change tool set.
-		if messagesChanged {
-			c.cachedTurn = 0
-			c.cachedTools = nil
-			if origToolsForTurn != nil {
-				var err error
-				turnTools, err = origToolsForTurn(ctx, turn, messages)
-				if err != nil {
-					return messages, err
-				}
-				c.cachedTurn = turn
-				c.cachedTools = turnTools
-			}
 		}
 
 		c.lastRequestChars = c.messageChars(messages, sysChars)
@@ -476,6 +542,9 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 					req.Tools = nil
 				}
 			}
+			c.lastEffectiveReq = req
+			c.hasLastEffectiveReq = true
+			c.lastRequestChars = c.messageChars(req.Messages, c.systemChars(req.System)) + c.toolSchemaChars(req.Tools)
 			resp, err := origModel.Complete(ctx, req)
 			if err == nil && resp.Usage.InputTokens > 0 {
 				c.state.LastPromptTokens = int64(resp.Usage.InputTokens)
@@ -488,12 +557,16 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 
 	if c.cfg.EnableRecover {
 		loop.RecoverModelError = func(ctx context.Context, turn int, req afagent.Request, resp afagent.Response, err error) (afagent.ModelRecovery, error) {
+			effectiveReq := req
+			if c.hasLastEffectiveReq {
+				effectiveReq = c.lastEffectiveReq
+			}
 			isOverflow := c.cfg.IsOverflow != nil && c.cfg.IsOverflow(err)
 			if !isOverflow && c.cfg.IsUnstructuredOverflow != nil {
 				isOverflow = c.cfg.IsUnstructuredOverflow(err, c.lastRequestChars)
 			}
 			if isOverflow && c.cfg.Summarizer != nil {
-				if recovered, ok := c.recoverOnce(ctx, req.Messages, turn, err); ok {
+				if recovered, ok := c.recoverOnce(ctx, effectiveReq.Messages, turn, err); ok {
 					return afagent.ModelRecovery{
 						Retry:    true,
 						Messages: recovered,
@@ -501,7 +574,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 				}
 			}
 			if origRecover != nil {
-				return origRecover(ctx, turn, req, resp, err)
+				return origRecover(ctx, turn, effectiveReq, resp, err)
 			}
 			return afagent.ModelRecovery{}, nil
 		}
