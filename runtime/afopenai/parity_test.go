@@ -104,20 +104,29 @@ func TestResponsesStreamingLifecycleAndTransientStreamError(t *testing.T) {
 		}
 	})
 
-	t.Run("transient stream error wraps ModelError", func(t *testing.T) {
+	t.Run("transient stream error wraps ModelError and preserves partial tool call", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`event: response.output_text.delta` + "\n" + `data: {"type":"response.output_text.delta","delta":"partial "}`,
+			`event: response.output_item.added` + "\n" + `data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"search","arguments":""}}`,
+			`event: response.function_call_arguments.delta` + "\n" + `data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"q\":\"go\"}"}`,
+			`event: error` + "\n" + `data: {"type":"error","code":"rate_limit_exceeded","message":"slow down"}`,
+		}, "\n\n") + "\n\n"
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}\n\n")
+			io.WriteString(w, sse)
 		}))
 		t.Cleanup(srv.Close)
 		c := openai.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("test"), option.WithMaxRetries(0))
-		_, err := (&ResponsesModel{Client: &c, Model: "o3"}).Complete(context.Background(), afagent.Request{
+		resp, err := (&ResponsesModel{Client: &c, Model: "o3"}).Complete(context.Background(), afagent.Request{
 			Messages: []afagent.Message{{Role: afagent.User, Content: "hi"}},
 			OnText:   func(string) {},
 		})
 		var me *afagent.ModelError
 		if !errors.As(err, &me) || me.Status != 429 {
 			t.Fatalf("err = %#v, want ModelError status 429", err)
+		}
+		if resp.Message.Content != "partial " || len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0].Arguments != `{"q":"go"}` {
+			t.Fatalf("partial resp = %+v", resp)
 		}
 	})
 }

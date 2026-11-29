@@ -61,6 +61,20 @@ func TestSanitizeNumericBounds(t *testing.T) {
 		t.Error("anyOf maximum should have been removed")
 	}
 
+	// Typed []map[string]any subschema lists are sanitized too.
+	typedList := map[string]any{
+		"anyOf": []map[string]any{
+			{"type": "number", "maximum": float64(1e20)},
+		},
+	}
+	cleanedTyped, changedTyped := SanitizeNumericBounds(typedList)
+	if !changedTyped {
+		t.Fatal("expected typed []map[string]any anyOf to be sanitized")
+	}
+	if _, ok := cleanedTyped["anyOf"].([]map[string]any)[0]["maximum"]; ok {
+		t.Error("typed anyOf maximum still present")
+	}
+
 	// Clean schema returns changed=false.
 	if _, changed := SanitizeNumericBounds(map[string]any{"type": "integer", "maximum": 100}); changed {
 		t.Fatal("clean schema reported changed")
@@ -142,13 +156,25 @@ func TestSanitizeGoogleSchema(t *testing.T) {
 		t.Fatal("property named items lost required")
 	}
 
+	// Tuple prefixItems required is dropped too.
+	tuple := map[string]any{
+		"type": "array",
+		"prefixItems": []any{
+			map[string]any{"type": "object", "required": []any{"k"}},
+		},
+	}
+	repairedTuple, repTuple := SanitizeGoogleSchema("tuple", tuple)
+	if len(repTuple) != 1 || repairedTuple["prefixItems"].([]any)[0].(map[string]any)["required"] != nil {
+		t.Fatalf("prefixItems required was not dropped: %+v", repTuple)
+	}
+
 	// Unsupported mutable types are not aliased: SanitizeGoogleSchema returns input unchanged.
 	custom := map[string]any{
 		"type": "array",
 		"items": map[string]any{
 			"type":     "object",
 			"required": []any{"x"},
-			"x-custom": []map[string]any{{"a": 1}},
+			"x-custom": []int{1, 2, 3},
 		},
 	}
 	unchanged, rep3 := SanitizeGoogleSchema("custom", custom)

@@ -219,6 +219,28 @@ func TestCompactorMaxSplitDepthAndShouldSplit(t *testing.T) {
 		}
 	})
 
+	t.Run("empty leaf after exhausting MaxSplitDepth fails", func(t *testing.T) {
+		msgs := []afagent.Message{
+			{Role: afagent.User, Content: "go"},
+			{Role: afagent.Assistant, ToolCalls: []afagent.ToolCall{{ID: "c1", Name: "fetch"}}},
+			{Role: afagent.Tool, ToolCallID: "c1", Content: strings.Repeat("x", 400)},
+		}
+		c := Compactor{
+			Budget:        80,
+			At:            0.5,
+			KeepResults:   1,
+			DigestOver:    100,
+			Chunk:         400,
+			MaxSplitDepth: 1,
+			SummarizeChunk: func(context.Context, afagent.ToolCall, int, int, string) (string, error) {
+				return "", nil
+			},
+		}
+		if _, err := c.BeforeTurn(context.Background(), 1, msgs); err == nil {
+			t.Fatal("expected error when empty summary persists at split depth 0")
+		}
+	})
+
 	t.Run("ShouldSplit stops non-retryable error immediately", func(t *testing.T) {
 		budgetErr := errors.New("budget exhausted")
 		var calls atomic.Int32

@@ -529,7 +529,7 @@ func digestWithOptions(ctx context.Context, msgs []afagent.Message, over, chunk,
 					fail(err)
 					continue
 				}
-				out, err := summarizeChunkWithSplits(ctx, calls[msgs[j.msg].ToolCallID], j.part+1, len(parts[j.msg]), j.text, maxSplits, shouldSplit, summarize)
+				out, err := summarizeChunkWithSplits(ctx, calls[msgs[j.msg].ToolCallID], j.part+1, len(parts[j.msg]), j.text, maxSplits, maxSplits > 0, shouldSplit, summarize)
 				if err != nil {
 					fail(err)
 					continue
@@ -569,14 +569,17 @@ feed:
 	return out, nil
 }
 
-func summarizeChunkWithSplits(ctx context.Context, call afagent.ToolCall, part, parts int, text string, splits int, shouldSplit func(error) bool, summarize ChunkSummarizer) (string, error) {
+func summarizeChunkWithSplits(ctx context.Context, call afagent.ToolCall, part, parts int, text string, splits int, rejectEmpty bool, shouldSplit func(error) bool, summarize ChunkSummarizer) (string, error) {
 	out, err := summarize(ctx, call, part, parts, text)
 	if err == nil {
-		if strings.TrimSpace(out) != "" || splits <= 0 {
+		if strings.TrimSpace(out) != "" || !rejectEmpty {
 			return out, nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
+		}
+		if splits <= 0 {
+			return "", errors.New("afcompact: the chunk summary is empty")
 		}
 	} else {
 		if ctx.Err() != nil || splits <= 0 {
@@ -599,11 +602,11 @@ func summarizeChunkWithSplits(ctx context.Context, call afagent.ToolCall, part, 
 		}
 		return "", errors.New("afcompact: the chunk summary is empty")
 	}
-	left, lerr := summarizeChunkWithSplits(ctx, call, part, parts, text[:mid], splits-1, shouldSplit, summarize)
+	left, lerr := summarizeChunkWithSplits(ctx, call, part, parts, text[:mid], splits-1, rejectEmpty, shouldSplit, summarize)
 	if lerr != nil {
 		return "", lerr
 	}
-	right, rerr := summarizeChunkWithSplits(ctx, call, part, parts, text[mid:], splits-1, shouldSplit, summarize)
+	right, rerr := summarizeChunkWithSplits(ctx, call, part, parts, text[mid:], splits-1, rejectEmpty, shouldSplit, summarize)
 	if rerr != nil {
 		return "", rerr
 	}
@@ -860,7 +863,7 @@ func digestChunks(ctx context.Context, call afagent.ToolCall, chunks []string, c
 					fail(err)
 					continue
 				}
-				out, err := summarizeChunkWithSplits(ctx, call, j.part+1, len(chunks), j.text, maxSplits, shouldSplit, summarize)
+				out, err := summarizeChunkWithSplits(ctx, call, j.part+1, len(chunks), j.text, maxSplits, maxSplits > 0, shouldSplit, summarize)
 				if err != nil {
 					fail(err)
 					continue

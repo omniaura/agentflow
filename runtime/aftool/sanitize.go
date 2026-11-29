@@ -52,8 +52,13 @@ func SanitizeNumericBounds(schema map[string]any) (map[string]any, bool) {
 		}
 	}
 	for _, key := range subschemaListKeys {
-		if list, ok := schema[key].([]any); ok {
+		switch list := schema[key].(type) {
+		case []any:
 			if next, changed := sanitizeSchemaListBounds(list); changed {
+				edit()[key] = next
+			}
+		case []map[string]any:
+			if next, changed := sanitizeSchemaMapListBounds(list); changed {
 				edit()[key] = next
 			}
 		}
@@ -93,6 +98,22 @@ func sanitizeSchemaListBounds(list []any) ([]any, bool) {
 		if !ok {
 			continue
 		}
+		if next, changed := SanitizeNumericBounds(m); changed {
+			if out == nil {
+				out = slices.Clone(list)
+			}
+			out[i] = next
+		}
+	}
+	if out == nil {
+		return list, false
+	}
+	return out, true
+}
+
+func sanitizeSchemaMapListBounds(list []map[string]any) ([]map[string]any, bool) {
+	var out []map[string]any
+	for i, m := range list {
 		if next, changed := SanitizeNumericBounds(m); changed {
 			if out == nil {
 				out = slices.Clone(list)
@@ -219,11 +240,17 @@ func dropArrayItemRequired(schema map[string]any, path, toolName string, inArray
 		}
 	}
 	for _, key := range subschemaListKeys {
-		if list, ok := schema[key].([]any); ok {
+		isItems := key == "items" || key == "prefixItems"
+		switch list := schema[key].(type) {
+		case []any:
 			for idx, elem := range list {
 				if sub, ok := elem.(map[string]any); ok {
-					repairs = append(repairs, dropArrayItemRequired(sub, fmt.Sprintf("%s.%s[%d]", path, key, idx), toolName, key == "items")...)
+					repairs = append(repairs, dropArrayItemRequired(sub, fmt.Sprintf("%s.%s[%d]", path, key, idx), toolName, isItems)...)
 				}
+			}
+		case []map[string]any:
+			for idx, sub := range list {
+				repairs = append(repairs, dropArrayItemRequired(sub, fmt.Sprintf("%s.%s[%d]", path, key, idx), toolName, isItems)...)
 			}
 		}
 	}
@@ -267,6 +294,16 @@ func copyJSONValue(value any) (any, bool) {
 		out := make([]any, len(typed))
 		for i, value := range typed {
 			copied, ok := copyJSONValue(value)
+			if !ok {
+				return nil, false
+			}
+			out[i] = copied
+		}
+		return out, true
+	case []map[string]any:
+		out := make([]map[string]any, len(typed))
+		for i, value := range typed {
+			copied, ok := copyJSONMap(value)
 			if !ok {
 				return nil, false
 			}

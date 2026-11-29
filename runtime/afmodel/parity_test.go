@@ -69,6 +69,31 @@ func TestWatchdog(t *testing.T) {
 		}
 	})
 
+	t.Run("first chunk timeout is transient for Fallback", func(t *testing.T) {
+		slow := afagent.ModelFunc(func(ctx context.Context, _ afagent.Request) (afagent.Response, error) {
+			<-ctx.Done()
+			return afagent.Response{}, ctx.Err()
+		})
+		secondary := &scripted{name: "fallback-ok"}
+		m := Fallback(Watchdog(slow, 20*time.Millisecond, time.Second), secondary)
+		resp, err := m.Complete(context.Background(), afagent.Request{OnText: func(string) {}})
+		if err != nil || resp.Message.Content != "fallback-ok" || secondary.calls != 1 {
+			t.Fatalf("resp=%+v err=%v secondary.calls=%d", resp, err, secondary.calls)
+		}
+	})
+
+	t.Run("non-streaming request bypasses watchdog", func(t *testing.T) {
+		nonStreaming := afagent.ModelFunc(func(_ context.Context, _ afagent.Request) (afagent.Response, error) {
+			time.Sleep(40 * time.Millisecond)
+			return afagent.Response{Message: afagent.Message{Content: "ok"}}, nil
+		})
+		m := Watchdog(nonStreaming, 10*time.Millisecond, 10*time.Millisecond)
+		resp, err := m.Complete(context.Background(), afagent.Request{})
+		if err != nil || resp.Message.Content != "ok" {
+			t.Fatalf("non-streaming request was canceled: resp=%+v err=%v", resp, err)
+		}
+	})
+
 	t.Run("active stream completes", func(t *testing.T) {
 		okModel := afagent.ModelFunc(func(_ context.Context, req afagent.Request) (afagent.Response, error) {
 			for range 3 {

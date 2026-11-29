@@ -712,6 +712,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				if !closed {
+					streamedOutput = true
 					l.emit(Event{Kind: ReasoningDelta, Turn: turn, Text: text})
 				}
 			}
@@ -719,6 +720,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				if !closed {
+					streamedOutput = true
 					l.emit(Event{Kind: ReasoningDone, Turn: turn})
 				}
 			}

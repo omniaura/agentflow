@@ -76,9 +76,30 @@ func (m *ResponsesModel) Complete(ctx context.Context, req afagent.Request) (afa
 	defer stream.Close()
 	type funcItem struct {
 		callID, name string
+		args         strings.Builder
 	}
-	funcItems := map[string]funcItem{}
+	funcItems := map[string]*funcItem{}
+	var funcOrder []string
 	var partialText strings.Builder
+	buildPartial := func() afagent.Response {
+		var calls []afagent.ToolCall
+		for _, id := range funcOrder {
+			fi := funcItems[id]
+			if fi.callID != "" || fi.name != "" || fi.args.Len() > 0 {
+				calls = append(calls, afagent.ToolCall{ID: fi.callID, Name: fi.name, Arguments: fi.args.String()})
+			}
+		}
+		if partialText.Len() == 0 && len(calls) == 0 {
+			return afagent.Response{}
+		}
+		return afagent.Response{
+			Message: afagent.Message{
+				Role:      afagent.Assistant,
+				Content:   partialText.String(),
+				ToolCalls: calls,
+			},
+		}
+	}
 	var final *responses.Response
 	for stream.Next() {
 		e := stream.Current()
@@ -101,18 +122,40 @@ func (m *ResponsesModel) Complete(ctx context.Context, req afagent.Request) (afa
 			added := e.AsResponseOutputItemAdded()
 			if added.Item.Type == "function_call" {
 				fc := added.Item.AsFunctionCall()
-				funcItems[fc.ID] = funcItem{callID: fc.CallID, name: fc.Name}
+				fi := &funcItem{callID: fc.CallID, name: fc.Name}
+				if fc.Arguments != "" {
+					fi.args.WriteString(fc.Arguments)
+				}
+				if _, exists := funcItems[fc.ID]; !exists {
+					funcOrder = append(funcOrder, fc.ID)
+				}
+				funcItems[fc.ID] = fi
 			}
 		case "response.function_call_arguments.delta":
+			d := e.AsResponseFunctionCallArgumentsDelta()
+			fi := funcItems[d.ItemID]
+			if fi == nil {
+				fi = &funcItem{}
+				funcItems[d.ItemID] = fi
+				funcOrder = append(funcOrder, d.ItemID)
+			}
+			fi.args.WriteString(d.Delta)
 			if req.OnToolCallDelta != nil {
-				d := e.AsResponseFunctionCallArgumentsDelta()
-				fi := funcItems[d.ItemID]
 				req.OnToolCallDelta(fi.callID, fi.name, d.Delta)
 			}
 		case "response.function_call_arguments.done":
+			d := e.AsResponseFunctionCallArgumentsDone()
+			fi := funcItems[d.ItemID]
+			if fi == nil {
+				fi = &funcItem{}
+				funcItems[d.ItemID] = fi
+				funcOrder = append(funcOrder, d.ItemID)
+			}
+			if d.Arguments != "" {
+				fi.args.Reset()
+				fi.args.WriteString(d.Arguments)
+			}
 			if req.OnToolCallDone != nil {
-				d := e.AsResponseFunctionCallArgumentsDone()
-				fi := funcItems[d.ItemID]
 				req.OnToolCallDone(fi.callID, fi.name)
 			}
 		case "response.completed":
@@ -126,18 +169,14 @@ func (m *ResponsesModel) Complete(ctx context.Context, req afagent.Request) (afa
 			final = &r
 		case "error":
 			ev := e.AsError()
-			return afagent.Response{}, responsesStreamError(ev.Code, ev.Message)
+			return buildPartial(), responsesStreamError(ev.Code, ev.Message)
 		}
 	}
 	if err := stream.Err(); err != nil {
-		var partial afagent.Response
-		if partialText.Len() > 0 {
-			partial.Message = afagent.Message{Role: afagent.Assistant, Content: partialText.String()}
-		}
-		return partial, apiError(err)
+		return buildPartial(), apiError(err)
 	}
 	if final == nil {
-		return afagent.Response{}, errors.New("afopenai: the stream ended without a response")
+		return buildPartial(), errors.New("afopenai: the stream ended without a response")
 	}
 	return responsesResult(final)
 }

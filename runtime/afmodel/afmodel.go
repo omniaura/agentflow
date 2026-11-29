@@ -53,7 +53,13 @@ const statusOverloaded = 529
 // a network failure reaching the provider. A canceled or expired context is not transient: the caller
 // gave up.
 func Transient(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrFirstChunkTimeout) || errors.Is(err, ErrStreamStall) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var me *afagent.ModelError
@@ -161,14 +167,19 @@ func FallbackIf(shouldFallback func(error) bool, models ...afagent.Model) afagen
 	})
 }
 
-// Watchdog cancels m if it produces no stream callback within firstChunkTimeout
-// or goes silent for stallTimeout between callbacks. A non-positive timeout
-// disables that phase. If both are non-positive, m is returned unchanged.
+// Watchdog cancels a streaming call to m if it produces no stream callback
+// within firstChunkTimeout or goes silent for stallTimeout between callbacks.
+// Non-streaming requests (all stream callbacks nil) bypass the watchdog. A
+// non-positive timeout disables that phase. If both are non-positive, m is
+// returned unchanged.
 func Watchdog(m afagent.Model, firstChunkTimeout, stallTimeout time.Duration) afagent.Model {
 	if firstChunkTimeout <= 0 && stallTimeout <= 0 {
 		return m
 	}
 	return afagent.ModelFunc(func(ctx context.Context, req afagent.Request) (afagent.Response, error) {
+		if req.OnText == nil && req.OnReasoning == nil && req.OnReasoningDone == nil && req.OnToolCallDelta == nil && req.OnToolCallDone == nil {
+			return m.Complete(ctx, req)
+		}
 		callCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
@@ -244,6 +255,14 @@ func Watchdog(m afagent.Model, firstChunkTimeout, stallTimeout time.Duration) af
 					seen = true
 					resetTimer(stallTimeout)
 				case <-timerCh:
+					// Prioritize any activity queued concurrently with timer expiry.
+					select {
+					case <-activity:
+						seen = true
+						resetTimer(stallTimeout)
+						continue
+					default:
+					}
 					if !seen {
 						reason.Store(1)
 					} else {

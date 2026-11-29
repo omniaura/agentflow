@@ -484,6 +484,9 @@ func (a *TriagerAgent) AsTool(system *Support) func(ctx context.Context, task st
 		if err != nil {
 			return "", err
 		}
+		if res.StopReason != "" {
+			return "", fmt.Errorf("agent stopped: %s", res.StopReason)
+		}
 		b, err := json.Marshal(res.Output)
 		return string(b), err
 	}
