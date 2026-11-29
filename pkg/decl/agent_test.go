@@ -125,6 +125,7 @@ func TestParseAgentRuntimeDirectiveErrors(t *testing.T) {
 		{".agent a\n.budget 0.85 0.70\n", ".budget needs 0 < compact_ratio < synthesis_ratio <= 1"},
 		{".agent a\n.budget 0.70 1.2\n", ".budget needs 0 < compact_ratio < synthesis_ratio <= 1"},
 		{".agent a\n.proactive 0.90 0.75\n", ".proactive needs 0 < start < blocking <= 1"},
+		{".agent a\n.proactive 0.75 0.90 0\n", ".proactive needs 0 < start < blocking <= 1 and 0 < min_yield < 1"},
 		{".agent a\n.proactive 0.75 0.90 1.0\n", ".proactive needs 0 < start < blocking <= 1"},
 		{".agent a\n.recover extra\n", ".recover takes no arguments"},
 	} {

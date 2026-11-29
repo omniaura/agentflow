@@ -195,3 +195,52 @@ func TestWatchdogFuncUsesDynamicFirstChunkTimeout(t *testing.T) {
 		t.Fatalf("expected ErrFirstChunkTimeout, got %v", err)
 	}
 }
+
+func TestControllerDelegatesToHostRecoverModelErrorAndCountsRetainedTools(t *testing.T) {
+	hostCalled := false
+	seenRequestChars := 0
+	calls := 0
+
+	loop := afagent.Loop{
+		Model: afagent.ModelFunc(func(_ context.Context, _ afagent.Request) (afagent.Response, error) {
+			calls++
+			if calls == 1 {
+				return afagent.Response{}, &afagent.ModelError{Status: 400, Err: errors.New("400 Bad Request")}
+			}
+			return afagent.Response{
+				Message: afagent.Message{Role: afagent.Assistant, Content: "host recovered"},
+			}, nil
+		}),
+		Tools: []afagent.ToolSpec{
+			{Name: "big_tool", Description: strings.Repeat("d", 500), Schema: []byte(`{"type":"object"}`)},
+		},
+		OmitToolsWhenNoToolCalls: false,
+		RecoverModelError: func(_ context.Context, _ int, _ afagent.Request, _ afagent.Response, _ error) (afagent.ModelRecovery, error) {
+			hostCalled = true
+			return afagent.ModelRecovery{Retry: true}, nil
+		},
+	}
+
+	state := &afcompact.RunState{SynthesisForced: true}
+	ctrl := afcompact.NewController(afcompact.ContextConfig{
+		EnableRecover: true,
+		State:         state,
+		IsUnstructuredOverflow: func(_ error, requestChars int) bool {
+			seenRequestChars = requestChars
+			return false
+		},
+	})
+	defer ctrl.Close()
+	ctrl.WrapLoop(&loop)
+
+	res, err := loop.Run(context.Background(), []afagent.Message{{Role: afagent.User, Content: "hi"}})
+	if err != nil {
+		t.Fatalf("expected host RecoverModelError to recover, got %v", err)
+	}
+	if !hostCalled || res.Final != "host recovered" {
+		t.Fatalf("hostCalled=%v final=%q", hostCalled, res.Final)
+	}
+	if seenRequestChars < 500 {
+		t.Fatalf("expected retained tool schema to be counted in requestChars, got %d", seenRequestChars)
+	}
+}

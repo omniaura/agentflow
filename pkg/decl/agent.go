@@ -216,8 +216,8 @@ func ParseAgent(src []byte, start, end int) (*Agent, error) {
 				math.IsNaN(blockRatio) || math.IsInf(blockRatio, 0) ||
 				math.IsNaN(minYield) || math.IsInf(minYield, 0) ||
 				startRatio <= 0 || blockRatio <= startRatio || blockRatio > 1 ||
-				minYield < 0 || minYield >= 1 {
-				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".proactive needs 0 < start < blocking <= 1 and 0 <= min_yield < 1, got %q", strings.TrimSpace(strings.TrimPrefix(l, ".proactive")))}
+				minYield <= 0 || minYield >= 1 {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".proactive needs 0 < start < blocking <= 1 and 0 < min_yield < 1, got %q", strings.TrimSpace(strings.TrimPrefix(l, ".proactive")))}
 			}
 			a.Proactive = true
 			a.ProactiveStartRatio = startRatio

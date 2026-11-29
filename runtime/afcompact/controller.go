@@ -288,7 +288,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 
 		sysChars := c.systemChars(loopSystem)
 		c.lastRequestChars = c.messageChars(messages, sysChars)
-		if len(turnTools) > 0 && !c.state.SynthesisForced {
+		if len(turnTools) > 0 && (!c.state.SynthesisForced || !omitTools) {
 			c.lastRequestChars += c.toolSchemaChars(turnTools)
 		}
 
@@ -381,7 +381,7 @@ func (c *Controller) WrapLoop(loop *afagent.Loop) {
 		}
 
 		c.lastRequestChars = c.messageChars(messages, sysChars)
-		if len(turnTools) > 0 && !c.state.SynthesisForced {
+		if len(turnTools) > 0 && (!c.state.SynthesisForced || !omitTools) {
 			c.lastRequestChars += c.toolSchemaChars(turnTools)
 		}
 		return messages, nil

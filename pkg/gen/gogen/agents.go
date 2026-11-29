@@ -377,12 +377,12 @@ func writeContextControllerWiring(buf *bytes.Buffer, a *decl.Agent) {
 	if a.Budget {
 		buf.WriteString("ctxCfg.EnableBudget = true\n")
 		fmt.Fprintf(buf, "if ctxCfg.Budget.CompactRatio <= 0 {\nctxCfg.Budget.CompactRatio = %s\n}\n", strconv.FormatFloat(a.BudgetCompactRatio, 'g', -1, 64))
-		fmt.Fprintf(buf, "if ctxCfg.Budget.SynthesisRatio <= 0 {\nctxCfg.Budget.SynthesisRatio = %s\n}\n", strconv.FormatFloat(a.BudgetSynthesisRatio, 'g', -1, 64))
+		fmt.Fprintf(buf, "if ctxCfg.Budget.SynthesisRatio <= 0 {\nctxCfg.Budget.SynthesisRatio = %s\nif ctxCfg.Budget.SynthesisRatio <= ctxCfg.Budget.CompactRatio {\nctxCfg.Budget.SynthesisRatio = 1\n}\n}\n", strconv.FormatFloat(a.BudgetSynthesisRatio, 'g', -1, 64))
 	}
 	if a.Proactive {
 		buf.WriteString("ctxCfg.EnableProactive = true\n")
 		fmt.Fprintf(buf, "if ctxCfg.Proactive.ProactiveRatio <= 0 {\nctxCfg.Proactive.ProactiveRatio = %s\n}\n", strconv.FormatFloat(a.ProactiveStartRatio, 'g', -1, 64))
-		fmt.Fprintf(buf, "if ctxCfg.Proactive.BlockingRatio <= 0 {\nctxCfg.Proactive.BlockingRatio = %s\n}\n", strconv.FormatFloat(a.ProactiveBlockingRatio, 'g', -1, 64))
+		fmt.Fprintf(buf, "if ctxCfg.Proactive.BlockingRatio <= 0 {\nctxCfg.Proactive.BlockingRatio = %s\nif ctxCfg.Proactive.BlockingRatio <= ctxCfg.Proactive.ProactiveRatio {\nctxCfg.Proactive.BlockingRatio = 1\n}\n}\n", strconv.FormatFloat(a.ProactiveBlockingRatio, 'g', -1, 64))
 		if a.ProactiveMinYield > 0 {
 			fmt.Fprintf(buf, "if ctxCfg.Proactive.ProactiveMinYieldRatio <= 0 {\nctxCfg.Proactive.ProactiveMinYieldRatio = %s\n}\n", strconv.FormatFloat(a.ProactiveMinYield, 'g', -1, 64))
 		}
