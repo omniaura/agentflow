@@ -311,4 +311,27 @@ func TestRunTurnCompactionAndAsyncAndRecovery(t *testing.T) {
 	if errNoComp != nil || !changedNoComp || len(reducedNoComp) >= len(longHistory) {
 		t.Fatalf("blocking without compactor: changed=%v err=%v len=%d", changedNoComp, errNoComp, len(reducedNoComp))
 	}
+
+	// Fast synchronous blocking fold must never race with its own goroutine's deferred cancel.
+	for i := range 25 {
+		var fastState AsyncCompactor[afagent.Message]
+		fastAttempted := false
+		_, ok := RecoverContextOnce(
+			t.Context(),
+			&fastAttempted,
+			&fastState,
+			longHistory,
+			1,
+			AsyncOptions[afagent.Message]{
+				Compactor: fakeTurnSummarizer{fn: func(_ context.Context, _ string) (string, error) {
+					return "short summary", nil
+				}},
+				Adapter: recoveryAd,
+			},
+			EmergencyConfig{},
+		)
+		if !ok {
+			t.Fatalf("iteration %d: fast blocking fold raced and failed", i)
+		}
+	}
 }

@@ -597,7 +597,7 @@ type AsyncOptions[M any] struct {
 
 type asyncJob[M any] struct {
 	done            chan asyncJobResult
-	ctx             context.Context
+	deadline        time.Time
 	cancel          context.CancelFunc
 	retained        []M
 	retainedIndices []int
@@ -788,7 +788,7 @@ func (a *AsyncCompactor[M]) Step(ctx context.Context, messages []M, check Budget
 			}
 			job := &asyncJob[M]{
 				done:            make(chan asyncJobResult, 1),
-				ctx:             foldCtx,
+				deadline:        time.Now().Add(cfg.FoldTimeout),
 				cancel:          cancel,
 				retained:        retained,
 				retainedIndices: retainedIndices,
@@ -820,19 +820,27 @@ func (a *AsyncCompactor[M]) Step(ctx context.Context, messages []M, check Budget
 	}
 	var result asyncJobResult
 	if blocking {
+		wait := max(time.Duration(0), time.Until(job.deadline))
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
 		select {
 		case result = <-job.done:
 		case <-ctx.Done():
 			a.pending = nil
 			job.cancel()
 			return messages, false, ctx.Err()
-		case <-job.ctx.Done():
-			a.pending = nil
-			job.cancel()
-			if emit != nil {
-				emit(TurnEvent{Phase: PhaseFailed, Stage: StageFold, Turn: job.turn, CharsBefore: job.chars, CharsAfter: job.chars, Err: job.ctx.Err()})
+		case <-timer.C:
+			// Prioritize a result delivered concurrently with timer expiry.
+			select {
+			case result = <-job.done:
+			default:
+				a.pending = nil
+				job.cancel()
+				if emit != nil {
+					emit(TurnEvent{Phase: PhaseFailed, Stage: StageFold, Turn: job.turn, CharsBefore: job.chars, CharsAfter: job.chars, Err: context.DeadlineExceeded})
+				}
+				return a.Reduce(ctx, messages, check, turn, opts)
 			}
-			return a.Reduce(ctx, messages, check, turn, opts)
 		}
 	} else {
 		select {
