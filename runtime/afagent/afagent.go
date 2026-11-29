@@ -622,6 +622,7 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 	var (
 		forceNoTools          bool
 		extraTurnUsed         bool
+		loopBreakExtraUsed    bool
 		lastTurnNudged        bool
 		toolLimitNudged       bool
 		consecutiveRecoveries int
@@ -765,7 +766,9 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 					continue
 				}
 			}
-			if errors.Is(err, context.Canceled) && resp.Message.Content != "" && len(resp.Message.ToolCalls) == 0 {
+			if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && resp.Message.Content != "" && len(resp.Message.ToolCalls) == 0 {
+				resp.Message.Role = Assistant
+				res.Messages = append(res.Messages, resp.Message)
 				res.Final = resp.Message.Content
 			}
 			return res, fmt.Errorf("afagent: turn %d: %w", res.Turns, err)
@@ -846,17 +849,20 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 						IsError:    true,
 					})
 				}
+				detector.Reset()
+				if res.Turns == maxTurns {
+					if loopBreakExtraUsed {
+						return res, ErrMaxTurns
+					}
+					maxTurns++
+					loopBreakExtraUsed = true
+				}
 				res.Messages = append(res.Messages, Message{
 					Role:    User,
 					Content: l.loopBreakMessageText(),
 					Source:  SourceLoop,
 				})
 				forceNoTools = true
-				if res.Turns == maxTurns && !extraTurnUsed {
-					maxTurns++
-					extraTurnUsed = true
-				}
-				detector.Reset()
 				continue
 			}
 		}

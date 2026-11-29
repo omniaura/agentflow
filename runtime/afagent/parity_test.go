@@ -75,6 +75,71 @@ func TestLoopMaxConsecutiveToolCallsBreaksLoopAndSynthesizes(t *testing.T) {
 	}
 }
 
+func TestLoopBreakOnLastTurnAfterCheckExtraTurn(t *testing.T) {
+	same := Message{ToolCalls: []ToolCall{{ID: "c1", Name: "lookup", Arguments: `{"id":1}`}}}
+	// Turn 1: final answer rejected with ExtraTurn (maxTurns 1 -> 2, extraTurnUsed=true).
+	// Turn 2: repeated tool call (with MaxConsecutiveToolCalls=1 so it breaks immediately on the new last turn).
+	// Turn 3: synthesis turn granted by independent loopBreakExtraUsed.
+	model, reqs := script(t, Message{Content: "bad"}, same, Message{Content: "good"})
+	checks := 0
+	l := Loop{
+		Model:                   model,
+		MaxTurns:                1,
+		Tools:                   []ToolSpec{{Name: "lookup"}},
+		MaxConsecutiveToolCalls: 1,
+		Check: func(answer string) error {
+			checks++
+			if checks == 1 {
+				return &AnswerFeedback{Message: "try again", ExtraTurn: true}
+			}
+			return nil
+		},
+		Dispatch: func(context.Context, ToolCall) (string, error) {
+			t.Fatal("should not dispatch broken loop call")
+			return "", nil
+		},
+	}
+	res, err := l.Run(t.Context(), []Message{{Role: User, Content: "go"}})
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if res.Final != "good" || !res.LoopBroken || len(*reqs) != 3 || !(*reqs)[2].NoToolCalls {
+		t.Fatalf("res=%+v reqs=%d", res, len(*reqs))
+	}
+}
+
+func TestLoopBreakSecondTimeAtLimitDoesNotAppendUnansweredPrompt(t *testing.T) {
+	same := Message{ToolCalls: []ToolCall{{ID: "c1", Name: "lookup", Arguments: `{"id":1}`}}}
+	// Turn 1 (maxTurns=1): breaks -> loopBreakExtraUsed=true, maxTurns=2, forceNoTools=true.
+	// Turn 2: model answers "draft" which Check rejects with ExtraTurn -> extraTurnUsed=true, maxTurns=3.
+	// Turn 3 (maxTurns=3): model calls same tool -> breaks a second time on last turn -> ErrMaxTurns without dangling LoopBreakMessage.
+	model, _ := script(t, same, Message{Content: "draft"}, same)
+	checks := 0
+	l := Loop{
+		Model:                   model,
+		MaxTurns:                1,
+		Tools:                   []ToolSpec{{Name: "lookup"}},
+		MaxConsecutiveToolCalls: 1,
+		LoopBreakMessage:        "STOP_PROMPT",
+		Check: func(string) error {
+			checks++
+			return &AnswerFeedback{Message: "retry", ExtraTurn: true}
+		},
+		Dispatch: func(context.Context, ToolCall) (string, error) {
+			t.Fatal("should not dispatch broken loop call")
+			return "", nil
+		},
+	}
+	res, err := l.Run(t.Context(), []Message{{Role: User, Content: "go"}})
+	if !errors.Is(err, ErrMaxTurns) {
+		t.Fatalf("err = %v, want ErrMaxTurns", err)
+	}
+	last := res.Messages[len(res.Messages)-1]
+	if last.Role != Tool || last.Content == "STOP_PROMPT" {
+		t.Fatalf("last message should be the tool error, not an unanswered loop-break prompt: %+v", last)
+	}
+}
+
 func TestLoopCleanStopFromHooks(t *testing.T) {
 	t.Run("AfterTools", func(t *testing.T) {
 		model, reqs := script(t, calls("show_table"))
@@ -264,22 +329,33 @@ func TestLoopRecoverModelErrorCountedAtLimitAndJoinErrors(t *testing.T) {
 }
 
 func TestLoopPartialTextAndUsageOnCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	model := ModelFunc(func(_ context.Context, req Request) (Response, error) {
-		req.OnText("partial ")
-		cancel()
-		return Response{
-			Message: Message{Role: Assistant, Content: "partial "},
-			Usage:   Usage{InputTokens: 30, OutputTokens: 5},
-		}, context.Canceled
-	})
-	l := Loop{Model: model, OnEvent: func(Event) {}}
-	res, err := l.Run(ctx, []Message{{Role: User, Content: "go"}})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want context.Canceled", err)
-	}
-	if res.Final != "partial " || res.Usage.InputTokens != 30 || res.Usage.OutputTokens != 5 {
-		t.Fatalf("res = %+v", res)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"canceled", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := ModelFunc(func(_ context.Context, req Request) (Response, error) {
+				req.OnText("partial ")
+				return Response{
+					Message: Message{Content: "partial "},
+					Usage:   Usage{InputTokens: 30, OutputTokens: 5},
+				}, tc.err
+			})
+			l := Loop{Model: model, OnEvent: func(Event) {}}
+			res, err := l.Run(t.Context(), []Message{{Role: User, Content: "go"}})
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("err = %v, want %v", err, tc.err)
+			}
+			if res.Final != "partial " || res.Usage.InputTokens != 30 || res.Usage.OutputTokens != 5 {
+				t.Fatalf("res = %+v", res)
+			}
+			if len(res.Messages) != 2 || res.Messages[1].Role != Assistant || res.Messages[1].Content != "partial " {
+				t.Fatalf("messages = %+v, want preserved assistant partial message", res.Messages)
+			}
+		})
 	}
 }
 
