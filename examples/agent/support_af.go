@@ -130,6 +130,15 @@ type SupportAgent struct {
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
 	MaxConsecutiveToolCalls int
+	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
+	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
+	LoopBreakMessage string
+	LoopBreakResult  string
+	// ToolsForTurn optionally resolves the offered tools before each model call
+	// (dispatch still enforces the prepared catalog).
+	ToolsForTurn func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.ToolSpec, error)
+	// OmitToolsWhenNoToolCalls clears Request.Tools on no-tool synthesis turns.
+	OmitToolsWhenNoToolCalls bool
 	// PromptCacheKey sets Request.PromptCacheKey on every model turn.
 	PromptCacheKey string
 	// Allow selects the tools offered in a run. Nil allows every tool.
@@ -184,31 +193,35 @@ func (a *SupportAgent) Run(ctx context.Context, system *Support, messages ...afa
 		return afagent.Result{}, errors.New("additional tools need a dispatcher")
 	}
 	loop := afagent.Loop{
-		Model:                   a.Model,
-		System:                  system.String(),
-		Tools:                   catalog.Tools,
-		MaxTurns:                maxTurns,
-		MaxToolCalls:            maxToolCalls,
-		Concurrency:             a.Concurrency,
-		InterruptTool:           a.InterruptTool,
-		DeferTool:               a.DeferTool,
-		CountToolCall:           a.CountToolCall,
-		FormatToolError:         a.FormatToolError,
-		ValidateToolCall:        a.ValidateToolCall,
-		MaxConsecutiveToolCalls: a.MaxConsecutiveToolCalls,
-		PromptCacheKey:          a.PromptCacheKey,
-		OnEvent:                 a.OnEvent,
-		BeforeTurn:              a.BeforeTurn,
-		BeforeTools:             a.BeforeTools,
-		AfterTools:              a.AfterTools,
-		RecoverModelError:       a.RecoverModelError,
-		LastTurnMessage:         a.LastTurnMessage,
-		ToolLimitMessage:        a.ToolLimitMessage,
-		ToolLimitResult:         a.ToolLimitResult,
+		Model:                    a.Model,
+		System:                   system.String(),
+		Tools:                    catalog.Tools,
+		MaxTurns:                 maxTurns,
+		MaxToolCalls:             maxToolCalls,
+		Concurrency:              a.Concurrency,
+		InterruptTool:            a.InterruptTool,
+		DeferTool:                a.DeferTool,
+		CountToolCall:            a.CountToolCall,
+		FormatToolError:          a.FormatToolError,
+		ValidateToolCall:         a.ValidateToolCall,
+		MaxConsecutiveToolCalls:  a.MaxConsecutiveToolCalls,
+		LoopBreakMessage:         a.LoopBreakMessage,
+		LoopBreakResult:          a.LoopBreakResult,
+		ToolsForTurn:             a.ToolsForTurn,
+		OmitToolsWhenNoToolCalls: a.OmitToolsWhenNoToolCalls,
+		PromptCacheKey:           a.PromptCacheKey,
+		OnEvent:                  a.OnEvent,
+		BeforeTurn:               a.BeforeTurn,
+		BeforeTools:              a.BeforeTools,
+		AfterTools:               a.AfterTools,
+		RecoverModelError:        a.RecoverModelError,
+		LastTurnMessage:          a.LastTurnMessage,
+		ToolLimitMessage:         a.ToolLimitMessage,
+		ToolLimitResult:          a.ToolLimitResult,
 		Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
 			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
 		},
-		AnswerOnLastTurn: len(catalog.Tools) > 0,
+		AnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,
 		Output:           a.Output,
 		Check:            a.CheckOutput,
 	}
@@ -316,6 +329,15 @@ type TriagerAgent struct {
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
 	MaxConsecutiveToolCalls int
+	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
+	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
+	LoopBreakMessage string
+	LoopBreakResult  string
+	// ToolsForTurn optionally resolves the offered tools before each model call
+	// (dispatch still enforces the prepared catalog).
+	ToolsForTurn func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.ToolSpec, error)
+	// OmitToolsWhenNoToolCalls clears Request.Tools on no-tool synthesis turns.
+	OmitToolsWhenNoToolCalls bool
 	// PromptCacheKey sets Request.PromptCacheKey on every model turn.
 	PromptCacheKey string
 	// Allow selects the tools offered in a run. Nil allows every tool.
@@ -376,31 +398,35 @@ func (a *TriagerAgent) Run(ctx context.Context, system *Support, messages ...afa
 		return TriagerAgentResult{}, errors.New("additional tools need a dispatcher")
 	}
 	loop := afagent.Loop{
-		Model:                   a.Model,
-		System:                  system.String(),
-		Tools:                   catalog.Tools,
-		MaxTurns:                maxTurns,
-		MaxToolCalls:            maxToolCalls,
-		Concurrency:             a.Concurrency,
-		InterruptTool:           a.InterruptTool,
-		DeferTool:               a.DeferTool,
-		CountToolCall:           a.CountToolCall,
-		FormatToolError:         a.FormatToolError,
-		ValidateToolCall:        a.ValidateToolCall,
-		MaxConsecutiveToolCalls: a.MaxConsecutiveToolCalls,
-		PromptCacheKey:          a.PromptCacheKey,
-		OnEvent:                 a.OnEvent,
-		BeforeTurn:              a.BeforeTurn,
-		BeforeTools:             a.BeforeTools,
-		AfterTools:              a.AfterTools,
-		RecoverModelError:       a.RecoverModelError,
-		LastTurnMessage:         a.LastTurnMessage,
-		ToolLimitMessage:        a.ToolLimitMessage,
-		ToolLimitResult:         a.ToolLimitResult,
+		Model:                    a.Model,
+		System:                   system.String(),
+		Tools:                    catalog.Tools,
+		MaxTurns:                 maxTurns,
+		MaxToolCalls:             maxToolCalls,
+		Concurrency:              a.Concurrency,
+		InterruptTool:            a.InterruptTool,
+		DeferTool:                a.DeferTool,
+		CountToolCall:            a.CountToolCall,
+		FormatToolError:          a.FormatToolError,
+		ValidateToolCall:         a.ValidateToolCall,
+		MaxConsecutiveToolCalls:  a.MaxConsecutiveToolCalls,
+		LoopBreakMessage:         a.LoopBreakMessage,
+		LoopBreakResult:          a.LoopBreakResult,
+		ToolsForTurn:             a.ToolsForTurn,
+		OmitToolsWhenNoToolCalls: a.OmitToolsWhenNoToolCalls,
+		PromptCacheKey:           a.PromptCacheKey,
+		OnEvent:                  a.OnEvent,
+		BeforeTurn:               a.BeforeTurn,
+		BeforeTools:              a.BeforeTools,
+		AfterTools:               a.AfterTools,
+		RecoverModelError:        a.RecoverModelError,
+		LastTurnMessage:          a.LastTurnMessage,
+		ToolLimitMessage:         a.ToolLimitMessage,
+		ToolLimitResult:          a.ToolLimitResult,
 		Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
 			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
 		},
-		AnswerOnLastTurn: len(catalog.Tools) > 0,
+		AnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,
 		Output:           &afagent.OutputSpec{Name: TriageSchema.Name, Description: TriageSchema.Description, Schema: TriageSchema.Schema},
 		Check: func(answer string) error {
 			out, err := TriageSchema.Decode(answer)
@@ -622,6 +648,15 @@ type TrackerAgent struct {
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
 	MaxConsecutiveToolCalls int
+	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
+	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
+	LoopBreakMessage string
+	LoopBreakResult  string
+	// ToolsForTurn optionally resolves the offered tools before each model call
+	// (dispatch still enforces the prepared catalog).
+	ToolsForTurn func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.ToolSpec, error)
+	// OmitToolsWhenNoToolCalls clears Request.Tools on no-tool synthesis turns.
+	OmitToolsWhenNoToolCalls bool
 	// PromptCacheKey sets Request.PromptCacheKey on every model turn.
 	PromptCacheKey string
 	// Allow selects the tools offered in a run. Nil allows every tool.
@@ -679,31 +714,35 @@ func (a *TrackerAgent) Run(ctx context.Context, system *Support, messages ...afa
 		return afagent.Result{}, errors.New("additional tools need a dispatcher")
 	}
 	loop := afagent.Loop{
-		Model:                   a.Model,
-		System:                  system.String(),
-		Tools:                   catalog.Tools,
-		MaxTurns:                maxTurns,
-		MaxToolCalls:            maxToolCalls,
-		Concurrency:             a.Concurrency,
-		InterruptTool:           a.InterruptTool,
-		DeferTool:               a.DeferTool,
-		CountToolCall:           a.CountToolCall,
-		FormatToolError:         a.FormatToolError,
-		ValidateToolCall:        a.ValidateToolCall,
-		MaxConsecutiveToolCalls: a.MaxConsecutiveToolCalls,
-		PromptCacheKey:          a.PromptCacheKey,
-		OnEvent:                 a.OnEvent,
-		BeforeTurn:              a.BeforeTurn,
-		BeforeTools:             a.BeforeTools,
-		AfterTools:              a.AfterTools,
-		RecoverModelError:       a.RecoverModelError,
-		LastTurnMessage:         a.LastTurnMessage,
-		ToolLimitMessage:        a.ToolLimitMessage,
-		ToolLimitResult:         a.ToolLimitResult,
+		Model:                    a.Model,
+		System:                   system.String(),
+		Tools:                    catalog.Tools,
+		MaxTurns:                 maxTurns,
+		MaxToolCalls:             maxToolCalls,
+		Concurrency:              a.Concurrency,
+		InterruptTool:            a.InterruptTool,
+		DeferTool:                a.DeferTool,
+		CountToolCall:            a.CountToolCall,
+		FormatToolError:          a.FormatToolError,
+		ValidateToolCall:         a.ValidateToolCall,
+		MaxConsecutiveToolCalls:  a.MaxConsecutiveToolCalls,
+		LoopBreakMessage:         a.LoopBreakMessage,
+		LoopBreakResult:          a.LoopBreakResult,
+		ToolsForTurn:             a.ToolsForTurn,
+		OmitToolsWhenNoToolCalls: a.OmitToolsWhenNoToolCalls,
+		PromptCacheKey:           a.PromptCacheKey,
+		OnEvent:                  a.OnEvent,
+		BeforeTurn:               a.BeforeTurn,
+		BeforeTools:              a.BeforeTools,
+		AfterTools:               a.AfterTools,
+		RecoverModelError:        a.RecoverModelError,
+		LastTurnMessage:          a.LastTurnMessage,
+		ToolLimitMessage:         a.ToolLimitMessage,
+		ToolLimitResult:          a.ToolLimitResult,
 		Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
 			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
 		},
-		AnswerOnLastTurn: len(catalog.Tools) > 0,
+		AnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,
 		Output:           a.Output,
 		Check:            a.CheckOutput,
 	}
@@ -816,6 +855,15 @@ type ConciergeAgent struct {
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
 	MaxConsecutiveToolCalls int
+	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
+	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
+	LoopBreakMessage string
+	LoopBreakResult  string
+	// ToolsForTurn optionally resolves the offered tools before each model call
+	// (dispatch still enforces the prepared catalog).
+	ToolsForTurn func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.ToolSpec, error)
+	// OmitToolsWhenNoToolCalls clears Request.Tools on no-tool synthesis turns.
+	OmitToolsWhenNoToolCalls bool
 	// PromptCacheKey sets Request.PromptCacheKey on every model turn.
 	PromptCacheKey string
 	// Allow selects the tools offered in a run. Nil allows every tool.
@@ -870,31 +918,35 @@ func (a *ConciergeAgent) Run(ctx context.Context, system *Support, messages ...a
 		return afagent.Result{}, errors.New("additional tools need a dispatcher")
 	}
 	loop := afagent.Loop{
-		Model:                   a.Model,
-		System:                  system.String(),
-		Tools:                   catalog.Tools,
-		MaxTurns:                maxTurns,
-		MaxToolCalls:            maxToolCalls,
-		Concurrency:             a.Concurrency,
-		InterruptTool:           a.InterruptTool,
-		DeferTool:               a.DeferTool,
-		CountToolCall:           a.CountToolCall,
-		FormatToolError:         a.FormatToolError,
-		ValidateToolCall:        a.ValidateToolCall,
-		MaxConsecutiveToolCalls: a.MaxConsecutiveToolCalls,
-		PromptCacheKey:          a.PromptCacheKey,
-		OnEvent:                 a.OnEvent,
-		BeforeTurn:              a.BeforeTurn,
-		BeforeTools:             a.BeforeTools,
-		AfterTools:              a.AfterTools,
-		RecoverModelError:       a.RecoverModelError,
-		LastTurnMessage:         a.LastTurnMessage,
-		ToolLimitMessage:        a.ToolLimitMessage,
-		ToolLimitResult:         a.ToolLimitResult,
+		Model:                    a.Model,
+		System:                   system.String(),
+		Tools:                    catalog.Tools,
+		MaxTurns:                 maxTurns,
+		MaxToolCalls:             maxToolCalls,
+		Concurrency:              a.Concurrency,
+		InterruptTool:            a.InterruptTool,
+		DeferTool:                a.DeferTool,
+		CountToolCall:            a.CountToolCall,
+		FormatToolError:          a.FormatToolError,
+		ValidateToolCall:         a.ValidateToolCall,
+		MaxConsecutiveToolCalls:  a.MaxConsecutiveToolCalls,
+		LoopBreakMessage:         a.LoopBreakMessage,
+		LoopBreakResult:          a.LoopBreakResult,
+		ToolsForTurn:             a.ToolsForTurn,
+		OmitToolsWhenNoToolCalls: a.OmitToolsWhenNoToolCalls,
+		PromptCacheKey:           a.PromptCacheKey,
+		OnEvent:                  a.OnEvent,
+		BeforeTurn:               a.BeforeTurn,
+		BeforeTools:              a.BeforeTools,
+		AfterTools:               a.AfterTools,
+		RecoverModelError:        a.RecoverModelError,
+		LastTurnMessage:          a.LastTurnMessage,
+		ToolLimitMessage:         a.ToolLimitMessage,
+		ToolLimitResult:          a.ToolLimitResult,
 		Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
 			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
 		},
-		AnswerOnLastTurn: len(catalog.Tools) > 0,
+		AnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,
 		Output:           a.Output,
 		Check:            a.CheckOutput,
 	}
@@ -1002,6 +1054,15 @@ type CoordinatorAgent struct {
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
 	MaxConsecutiveToolCalls int
+	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
+	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
+	LoopBreakMessage string
+	LoopBreakResult  string
+	// ToolsForTurn optionally resolves the offered tools before each model call
+	// (dispatch still enforces the prepared catalog).
+	ToolsForTurn func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.ToolSpec, error)
+	// OmitToolsWhenNoToolCalls clears Request.Tools on no-tool synthesis turns.
+	OmitToolsWhenNoToolCalls bool
 	// PromptCacheKey sets Request.PromptCacheKey on every model turn.
 	PromptCacheKey string
 	// Allow selects the tools offered in a run. Nil allows every tool.
@@ -1056,31 +1117,35 @@ func (a *CoordinatorAgent) Run(ctx context.Context, system *Support, messages ..
 		return afagent.Result{}, errors.New("additional tools need a dispatcher")
 	}
 	loop := afagent.Loop{
-		Model:                   a.Model,
-		System:                  system.String(),
-		Tools:                   catalog.Tools,
-		MaxTurns:                maxTurns,
-		MaxToolCalls:            maxToolCalls,
-		Concurrency:             a.Concurrency,
-		InterruptTool:           a.InterruptTool,
-		DeferTool:               a.DeferTool,
-		CountToolCall:           a.CountToolCall,
-		FormatToolError:         a.FormatToolError,
-		ValidateToolCall:        a.ValidateToolCall,
-		MaxConsecutiveToolCalls: a.MaxConsecutiveToolCalls,
-		PromptCacheKey:          a.PromptCacheKey,
-		OnEvent:                 a.OnEvent,
-		BeforeTurn:              a.BeforeTurn,
-		BeforeTools:             a.BeforeTools,
-		AfterTools:              a.AfterTools,
-		RecoverModelError:       a.RecoverModelError,
-		LastTurnMessage:         a.LastTurnMessage,
-		ToolLimitMessage:        a.ToolLimitMessage,
-		ToolLimitResult:         a.ToolLimitResult,
+		Model:                    a.Model,
+		System:                   system.String(),
+		Tools:                    catalog.Tools,
+		MaxTurns:                 maxTurns,
+		MaxToolCalls:             maxToolCalls,
+		Concurrency:              a.Concurrency,
+		InterruptTool:            a.InterruptTool,
+		DeferTool:                a.DeferTool,
+		CountToolCall:            a.CountToolCall,
+		FormatToolError:          a.FormatToolError,
+		ValidateToolCall:         a.ValidateToolCall,
+		MaxConsecutiveToolCalls:  a.MaxConsecutiveToolCalls,
+		LoopBreakMessage:         a.LoopBreakMessage,
+		LoopBreakResult:          a.LoopBreakResult,
+		ToolsForTurn:             a.ToolsForTurn,
+		OmitToolsWhenNoToolCalls: a.OmitToolsWhenNoToolCalls,
+		PromptCacheKey:           a.PromptCacheKey,
+		OnEvent:                  a.OnEvent,
+		BeforeTurn:               a.BeforeTurn,
+		BeforeTools:              a.BeforeTools,
+		AfterTools:               a.AfterTools,
+		RecoverModelError:        a.RecoverModelError,
+		LastTurnMessage:          a.LastTurnMessage,
+		ToolLimitMessage:         a.ToolLimitMessage,
+		ToolLimitResult:          a.ToolLimitResult,
 		Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
 			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
 		},
-		AnswerOnLastTurn: len(catalog.Tools) > 0,
+		AnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,
 		Output:           a.Output,
 		Check:            a.CheckOutput,
 	}
