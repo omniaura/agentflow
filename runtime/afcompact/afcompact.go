@@ -413,6 +413,11 @@ func Fold(ctx context.Context, msgs []afagent.Message, keep int, summarize Summa
 
 func foldFrom(ctx context.Context, msgs []afagent.Message, keep, prefix int, summarize Summarizer) ([]afagent.Message, error) {
 	prefix = min(max(prefix, 1), len(msgs))
+	// Never split an assistant tool-call message in the preserved prefix from
+	// its matching tool results: advance prefix past any trailing Tool messages.
+	for prefix < len(msgs) && msgs[prefix].Role == afagent.Tool {
+		prefix++
+	}
 	start := len(msgs) - keep
 	// Move the cut back to a message that doesn't answer a tool call.
 	for start > prefix && msgs[start].Role == afagent.Tool {
@@ -566,17 +571,26 @@ feed:
 
 func summarizeChunkWithSplits(ctx context.Context, call afagent.ToolCall, part, parts int, text string, splits int, shouldSplit func(error) bool, summarize ChunkSummarizer) (string, error) {
 	out, err := summarize(ctx, call, part, parts, text)
-	if err == nil && strings.TrimSpace(out) != "" {
-		return out, nil
+	if err == nil {
+		if strings.TrimSpace(out) != "" || splits <= 0 {
+			return out, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+	} else {
+		if ctx.Err() != nil || splits <= 0 {
+			return "", err
+		}
+		if shouldSplit != nil && !shouldSplit(err) {
+			return "", err
+		}
 	}
-	if ctx.Err() != nil || splits <= 0 || len(text) <= 1 {
+	if len(text) <= 1 {
 		if err != nil {
 			return "", err
 		}
 		return "", errors.New("afcompact: the chunk summary is empty")
-	}
-	if err != nil && shouldSplit != nil && !shouldSplit(err) {
-		return "", err
 	}
 	mid := UTF8Prefix(text, len(text)/2)
 	if mid == 0 || mid == len(text) {

@@ -179,7 +179,7 @@ func SanitizeGoogleSchema(toolName string, schema map[string]any) (map[string]an
 	if !ok {
 		return schema, nil
 	}
-	repairs := dropArrayItemRequired(copied, "$", toolName)
+	repairs := dropArrayItemRequired(copied, "$", toolName, false)
 	if len(repairs) == 0 {
 		return schema, nil
 	}
@@ -201,26 +201,41 @@ func GoogleRepairActions(repairs []SchemaRepair) []string {
 	return actions
 }
 
-func dropArrayItemRequired(value any, path, toolName string) []SchemaRepair {
+func dropArrayItemRequired(schema map[string]any, path, toolName string, inArrayItems bool) []SchemaRepair {
 	var repairs []SchemaRepair
-	switch schema := value.(type) {
-	case map[string]any:
-		if strings.HasSuffix(path, ".items") {
-			if _, ok := schema["required"]; ok {
-				delete(schema, "required")
-				repairs = append(repairs, SchemaRepair{
-					ToolName: toolName,
-					Path:     path + ".required",
-					Action:   "drop_array_item_required_for_google_compat",
-				})
+	if inArrayItems {
+		if _, ok := schema["required"]; ok {
+			delete(schema, "required")
+			repairs = append(repairs, SchemaRepair{
+				ToolName: toolName,
+				Path:     path + ".required",
+				Action:   "drop_array_item_required_for_google_compat",
+			})
+		}
+	}
+	for _, key := range subschemaKeys {
+		if sub, ok := schema[key].(map[string]any); ok {
+			repairs = append(repairs, dropArrayItemRequired(sub, path+"."+key, toolName, key == "items")...)
+		}
+	}
+	for _, key := range subschemaListKeys {
+		if list, ok := schema[key].([]any); ok {
+			for idx, elem := range list {
+				if sub, ok := elem.(map[string]any); ok {
+					repairs = append(repairs, dropArrayItemRequired(sub, fmt.Sprintf("%s.%s[%d]", path, key, idx), toolName, key == "items")...)
+				}
 			}
 		}
-		for _, key := range slices.Sorted(maps.Keys(schema)) {
-			repairs = append(repairs, dropArrayItemRequired(schema[key], path+"."+key, toolName)...)
+	}
+	for _, key := range subschemaMapKeys {
+		named, ok := schema[key].(map[string]any)
+		if !ok {
+			continue
 		}
-	case []any:
-		for idx, child := range schema {
-			repairs = append(repairs, dropArrayItemRequired(child, fmt.Sprintf("%s[%d]", path, idx), toolName)...)
+		for _, name := range slices.Sorted(maps.Keys(named)) {
+			if sub, ok := named[name].(map[string]any); ok {
+				repairs = append(repairs, dropArrayItemRequired(sub, path+"."+key+"."+name, toolName, false)...)
+			}
 		}
 	}
 	return repairs
@@ -240,12 +255,14 @@ func copyJSONMap(in map[string]any) (map[string]any, bool) {
 
 func copyJSONValue(value any) (any, bool) {
 	switch typed := value.(type) {
-	case nil, string, bool, float64, int, int64, uint64, json.Number:
+	case nil, string, bool, float64, float32, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, json.Number:
 		return typed, true
 	case []string:
 		out := make([]string, len(typed))
 		copy(out, typed)
 		return out, true
+	case map[string]string:
+		return maps.Clone(typed), true
 	case []any:
 		out := make([]any, len(typed))
 		for i, value := range typed {
@@ -259,6 +276,6 @@ func copyJSONValue(value any) (any, bool) {
 	case map[string]any:
 		return copyJSONMap(typed)
 	default:
-		return typed, true
+		return nil, false
 	}
 }

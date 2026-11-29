@@ -51,8 +51,8 @@ func TestWatchdog(t *testing.T) {
 		})
 		m := Watchdog(slow, 25*time.Millisecond, time.Second)
 		_, err := m.Complete(context.Background(), afagent.Request{OnText: func(string) {}})
-		if !errors.Is(err, ErrFirstChunkTimeout) {
-			t.Fatalf("err = %v, want ErrFirstChunkTimeout", err)
+		if !errors.Is(err, ErrFirstChunkTimeout) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want ErrFirstChunkTimeout + context.Canceled", err)
 		}
 	})
 
@@ -64,8 +64,8 @@ func TestWatchdog(t *testing.T) {
 		})
 		m := Watchdog(staller, time.Second, 25*time.Millisecond)
 		resp, err := m.Complete(context.Background(), afagent.Request{OnText: func(string) {}})
-		if !errors.Is(err, ErrStreamStall) || resp.Message.Content != "hi" {
-			t.Fatalf("resp=%+v err=%v, want ErrStreamStall", resp, err)
+		if !errors.Is(err, ErrStreamStall) || !errors.Is(err, context.Canceled) || resp.Message.Content != "hi" {
+			t.Fatalf("resp=%+v err=%v, want ErrStreamStall + context.Canceled", resp, err)
 		}
 	})
 

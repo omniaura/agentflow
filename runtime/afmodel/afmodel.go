@@ -263,9 +263,9 @@ func Watchdog(m afagent.Model, firstChunkTimeout, stallTimeout time.Duration) af
 		}
 		switch reason.Load() {
 		case 1:
-			return resp, fmt.Errorf("afmodel: %w", ErrFirstChunkTimeout)
+			return resp, fmt.Errorf("afmodel: %w: %w", ErrFirstChunkTimeout, err)
 		case 2:
-			return resp, fmt.Errorf("afmodel: %w", ErrStreamStall)
+			return resp, fmt.Errorf("afmodel: %w: %w", ErrStreamStall, err)
 		default:
 			return resp, err
 		}

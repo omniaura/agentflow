@@ -128,13 +128,21 @@ func partialResponse(msg anthropic.Message) afagent.Response {
 		},
 	}
 	var text []string
+	var calls []afagent.ToolCall
 	for _, block := range msg.Content {
-		if b, ok := block.AsAny().(anthropic.TextBlock); ok {
+		switch b := block.AsAny().(type) {
+		case anthropic.TextBlock:
 			text = append(text, b.Text)
+		case anthropic.ToolUseBlock:
+			calls = append(calls, afagent.ToolCall{ID: b.ID, Name: b.Name, Arguments: string(b.Input)})
 		}
 	}
-	if len(text) > 0 {
-		resp.Message = afagent.Message{Role: afagent.Assistant, Content: strings.Join(text, "")}
+	if len(text) > 0 || len(calls) > 0 {
+		resp.Message = afagent.Message{
+			Role:      afagent.Assistant,
+			Content:   strings.Join(text, ""),
+			ToolCalls: calls,
+		}
 	}
 	return resp
 }

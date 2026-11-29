@@ -97,6 +97,58 @@ func TestPruneTools(t *testing.T) {
 	if !changed || prunedAll[5].Content != "pruned:browser_observe" || prunedAll[6].Content != "pruned:browser_click" {
 		t.Fatalf("prunedAll = %+v", prunedAll)
 	}
+	// PartText tool payloads are also pruned and cleared.
+	partMsgs := []afagent.Message{
+		{Role: afagent.Assistant, ToolCalls: []afagent.ToolCall{{ID: "p1", Name: "browser_open"}}},
+		{Role: afagent.Tool, ToolCallID: "p1", Parts: []afagent.Part{
+			{Kind: afagent.PartText, Text: "huge part payload"},
+			{Kind: afagent.PartImage, URL: "https://example.com/a.png"},
+		}},
+		{Role: afagent.Assistant, ToolCalls: []afagent.ToolCall{{ID: "p2", Name: "browser_open"}}},
+		{Role: afagent.Tool, ToolCallID: "p2", Content: "latest"},
+	}
+	prunedParts, changed := PruneTools(partMsgs, func(n string) bool { return n == "browser_open" }, true, func(n, raw string) string {
+		return "pruned(" + raw + ")"
+	})
+	if !changed || prunedParts[1].Content != "pruned(huge part payload)" || len(prunedParts[1].Parts) != 1 || prunedParts[1].Parts[0].Kind != afagent.PartImage {
+		t.Fatalf("prunedParts[1] = %+v", prunedParts[1])
+	}
+}
+
+func TestFoldPreservePrefixDoesNotSplitToolCallFromResult(t *testing.T) {
+	msgs := []afagent.Message{
+		{Role: afagent.User, Content: "start"},
+		{Role: afagent.Assistant, ToolCalls: []afagent.ToolCall{{ID: "c1", Name: "read"}}},
+		{Role: afagent.Tool, ToolCallID: "c1", Content: "result-1"},
+		{Role: afagent.Assistant, Content: "middle"},
+		{Role: afagent.User, Content: "latest"},
+	}
+	// PreservePrefix=2 ends at index 1 (the assistant tool call); foldFrom must advance over index 2 (Tool).
+	out, err := foldFrom(context.Background(), msgs, 1, 2, func(_ context.Context, folded []afagent.Message) (string, error) {
+		if len(folded) != 1 || folded[0].Content != "middle" {
+			t.Fatalf("folded = %+v, want only [middle]", folded)
+		}
+		return "sum", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 5 || out[1].Role != afagent.Assistant || out[2].Role != afagent.Tool || out[2].ToolCallID != "c1" {
+		t.Fatalf("out = %+v", out)
+	}
+}
+
+func TestDigestAllowsEmptySummaryWhenSplitsDisabled(t *testing.T) {
+	msgs := []afagent.Message{
+		{Role: afagent.Assistant, ToolCalls: []afagent.ToolCall{{ID: "c1", Name: "read"}}},
+		{Role: afagent.Tool, ToolCallID: "c1", Content: strings.Repeat("a", 50)},
+	}
+	out, err := Digest(context.Background(), msgs, 10, 25, 2, func(context.Context, afagent.ToolCall, int, int, string) (string, error) {
+		return "", nil
+	})
+	if err != nil || len(out) != 2 {
+		t.Fatalf("Digest err=%v out=%+v", err, out)
+	}
 }
 
 func TestCompactorPreservePrefix(t *testing.T) {

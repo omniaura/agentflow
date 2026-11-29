@@ -170,8 +170,14 @@ func partialChatResponse(cc *openai.ChatCompletion) afagent.Response {
 	if len(cc.Choices) > 0 {
 		c := cc.Choices[0]
 		resp.FinishReason = c.FinishReason
-		if c.Message.Content != "" {
-			resp.Message = afagent.Message{Role: afagent.Assistant, Content: c.Message.Content}
+		var calls []afagent.ToolCall
+		for _, tc := range c.Message.ToolCalls {
+			if tc.Type == "function" || tc.Type == "" {
+				calls = append(calls, afagent.ToolCall{ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments})
+			}
+		}
+		if c.Message.Content != "" || len(calls) > 0 {
+			resp.Message = afagent.Message{Role: afagent.Assistant, Content: c.Message.Content, ToolCalls: calls}
 		}
 	}
 	return resp

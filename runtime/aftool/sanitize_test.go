@@ -120,4 +120,39 @@ func TestSanitizeGoogleSchema(t *testing.T) {
 	if _, ok := repaired["properties"].(map[string]any)["files"].(map[string]any)["items"].(map[string]any)["required"]; ok {
 		t.Fatal("items.required still present")
 	}
+
+	// A property literally named "items" is NOT an array's items schema: its required stays intact.
+	propItems := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"items": map[string]any{
+				"type":     "object",
+				"required": []any{"sku"},
+				"properties": map[string]any{
+					"sku": map[string]any{"type": "string"},
+				},
+			},
+		},
+	}
+	kept, rep2 := SanitizeGoogleSchema("order", propItems)
+	if len(rep2) != 0 {
+		t.Fatalf("property named items was falsely repaired: %+v", rep2)
+	}
+	if _, ok := kept["properties"].(map[string]any)["items"].(map[string]any)["required"]; !ok {
+		t.Fatal("property named items lost required")
+	}
+
+	// Unsupported mutable types are not aliased: SanitizeGoogleSchema returns input unchanged.
+	custom := map[string]any{
+		"type": "array",
+		"items": map[string]any{
+			"type":     "object",
+			"required": []any{"x"},
+			"x-custom": []map[string]any{{"a": 1}},
+		},
+	}
+	unchanged, rep3 := SanitizeGoogleSchema("custom", custom)
+	if len(rep3) != 0 || unchanged["items"].(map[string]any)["required"] == nil {
+		t.Fatalf("expected unsupported mutable type to skip repair safely: rep3=%+v", rep3)
+	}
 }
