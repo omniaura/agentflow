@@ -1,0 +1,699 @@
+package afagent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/omniaura/agentflow/runtime/afvfs"
+)
+
+// taskCall is a call of the orchestrator's "work" subagent tool.
+func taskCall(id, task string) ToolCall {
+	b, _ := json.Marshal(map[string]string{"task": task})
+	return ToolCall{ID: id, Name: "work", Arguments: string(b)}
+}
+
+// turns is a model that answers each call with the next message, safe for
+// the concurrent subagent runs that share it when keyed by task.
+func turns(responses ...Message) Model {
+	var mu sync.Mutex
+	i := 0
+	return ModelFunc(func(ctx context.Context, req Request) (Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if i >= len(responses) {
+			return Response{}, fmt.Errorf("unexpected model call %d", i+1)
+		}
+		i++
+		return Response{Message: responses[i-1]}, nil
+	})
+}
+
+// worker is a subagent for tests: per task, script returns the model's
+// turns, and tools runs its tool calls.
+type worker struct {
+	script    func(task string) []Message
+	tools     func(ctx context.Context, call ToolCall) (string, error)
+	interrupt func(error) bool
+	loopBreak int
+	runs      atomic.Int32
+	systems   sync.Map // task -> system prompt
+	offered   sync.Map // task -> offered tool names
+}
+
+func (w *worker) subtask(task string) Subtask {
+	return Subtask{
+		Agent: "work",
+		Task:  task,
+		Run: func(ctx context.Context, system string, tools []ToolSpec, messages []Message) (Result, string, error) {
+			w.runs.Add(1)
+			w.systems.Store(messages[0].Content, system)
+			var names []string
+			for _, t := range tools {
+				names = append(names, t.Name)
+			}
+			w.offered.Store(messages[0].Content, names)
+			l := Loop{
+				Model:                   turns(w.script(messages[0].Content)...),
+				System:                  system,
+				Tools:                   append([]ToolSpec{{Name: "run_code"}}, tools...),
+				Dispatch:                w.tools,
+				InterruptTool:           w.interrupt,
+				MaxConsecutiveToolCalls: w.loopBreak,
+				StopOnLoopBreak:         w.loopBreak > 0,
+			}
+			res, err := l.Run(ctx, messages)
+			return res, res.Final, err
+		},
+	}
+}
+
+func (w *worker) asTool(configure func(*Subtask)) func(ctx context.Context, task string) (string, error) {
+	return func(ctx context.Context, task string) (string, error) {
+		s := w.subtask(task)
+		if configure != nil {
+			configure(&s)
+		}
+		return RunSubtask(ctx, s)
+	}
+}
+
+// orchestrator is a Loop whose "work" tool runs fn as a task.
+func orchestrator(model Model, fn func(ctx context.Context, task string) (string, error), interrupt func(error) bool) *Loop {
+	return &Loop{
+		Model:           model,
+		Tools:           []ToolSpec{{Name: "work"}},
+		InterruptTool:   interrupt,
+		ConcurrentCall:  func(c ToolCall) bool { return c.Name == "work" },
+		ConcurrentLimit: 4,
+		Dispatch: func(ctx context.Context, call ToolCall) (string, error) {
+			var args struct {
+				Task   string   `json:"task"`
+				Inputs []string `json:"inputs"`
+			}
+			if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
+				return "", err
+			}
+			return DispatchTask(ctx, call, "work", TaskRequest{Task: args.Task, Inputs: args.Inputs}, fn)
+		},
+	}
+}
+
+func envelope(t *testing.T, m Message) TaskEnvelope {
+	t.Helper()
+	var env TaskEnvelope
+	if err := json.Unmarshal([]byte(m.Content), &env); err != nil {
+		t.Fatalf("tool message %q is not an envelope: %v", m.Content, err)
+	}
+	return env
+}
+
+func read(t *testing.T, ws afvfs.FS, name string) string {
+	t.Helper()
+	b, err := ws.ReadFile(context.Background(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestLoopRunsConcurrentCallsTogetherUnderInterruptTool(t *testing.T) {
+	parked := errors.New("approval required")
+	model, _ := script(t, Message{ToolCalls: []ToolCall{
+		{ID: "a", Name: "task"}, {ID: "b", Name: "task"}, {ID: "c", Name: "task"}, {ID: "d", Name: "other"},
+	}})
+	var started sync.WaitGroup
+	started.Add(3)
+	var ran sync.Map
+	l := Loop{
+		Model:           model,
+		Tools:           []ToolSpec{{Name: "task"}, {Name: "other"}},
+		InterruptTool:   func(err error) bool { return errors.Is(err, parked) },
+		ConcurrentCall:  func(c ToolCall) bool { return c.Name == "task" },
+		ConcurrentLimit: 3,
+		Dispatch: func(ctx context.Context, call ToolCall) (string, error) {
+			ran.Store(call.ID, true)
+			if call.Name == "task" {
+				started.Done()
+				// Every task of the group runs at once: each waits for the others.
+				done := make(chan struct{})
+				go func() { started.Wait(); close(done) }()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					return "", errors.New("tasks did not run together")
+				}
+			}
+			if call.ID == "b" {
+				return "", parked
+			}
+			return "ok " + call.ID, nil
+		},
+	}
+	res, err := l.Run(context.Background(), []Message{{Role: User, Content: "go"}})
+	if !errors.Is(err, parked) {
+		t.Fatalf("err = %v", err)
+	}
+	if got := fmt.Sprint(res.Interrupted); got != fmt.Sprint([]ToolCall{{ID: "b", Name: "task"}}) {
+		t.Errorf("Interrupted = %s", got)
+	}
+	// a and c finished; b is interrupted and d, after the group, never started.
+	var ids []string
+	for _, m := range res.Messages[2:] {
+		ids = append(ids, m.ToolCallID+"="+m.Content)
+	}
+	if got := strings.Join(ids, " "); got != "a=ok a c=ok c" {
+		t.Errorf("results = %s", got)
+	}
+	if _, ok := ran.Load("d"); ok {
+		t.Error("a call after the interrupted group ran")
+	}
+	if res.ToolCalls != 3 {
+		t.Errorf("ToolCalls = %d, want 3", res.ToolCalls)
+	}
+	if got := fmt.Sprint(Unanswered(res.Messages)); got != fmt.Sprint([]ToolCall{{ID: "b", Name: "task"}, {ID: "d", Name: "other"}}) {
+		t.Errorf("Unanswered = %s", got)
+	}
+}
+
+func TestLoopConcurrentLimitCapsCalls(t *testing.T) {
+	for _, tt := range []struct {
+		name               string
+		concurrency, limit int
+		want               int32
+	}{
+		{"group under the limit", 0, 2, 2},
+		{"concurrency capped by the limit", 8, 3, 3},
+		{"no limit runs in order", 0, 0, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			model, _ := script(t, calls("t", "t", "t", "t", "t", "t"), Message{Content: "done"})
+			var now, peak atomic.Int32
+			l := Loop{
+				Model: model, Tools: []ToolSpec{{Name: "t"}},
+				Concurrency:     tt.concurrency,
+				ConcurrentCall:  func(ToolCall) bool { return true },
+				ConcurrentLimit: tt.limit,
+				Dispatch: func(ctx context.Context, call ToolCall) (string, error) {
+					n := now.Add(1)
+					for {
+						p := peak.Load()
+						if n <= p || peak.CompareAndSwap(p, n) {
+							break
+						}
+					}
+					time.Sleep(20 * time.Millisecond)
+					now.Add(-1)
+					return call.ID, nil
+				},
+			}
+			res, err := l.Run(context.Background(), []Message{{Role: User, Content: "go"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if peak.Load() != tt.want {
+				t.Errorf("peak = %d, want %d", peak.Load(), tt.want)
+			}
+			for i, m := range res.Messages[2:8] {
+				if m.ToolCallID != fmt.Sprint("c", i) {
+					t.Errorf("result %d is for %s", i, m.ToolCallID)
+				}
+			}
+		})
+	}
+}
+
+func TestLoopTaskInterruptAlwaysInterrupts(t *testing.T) {
+	model, _ := script(t, calls("a", "b"))
+	l := Loop{
+		Model: model, Tools: []ToolSpec{{Name: "a"}, {Name: "b"}}, Concurrency: 4,
+		Dispatch: func(ctx context.Context, call ToolCall) (string, error) {
+			if call.Name == "b" {
+				return "", &TaskInterrupt{Agent: "b", Call: call, Reason: "approval"}
+			}
+			return "A", nil
+		},
+	}
+	res, err := l.Run(context.Background(), []Message{{Role: User, Content: "go"}})
+	tis := TaskInterrupts(err)
+	if len(tis) != 1 || tis[0].Call.ID != "c1" {
+		t.Fatalf("err = %v", err)
+	}
+	if len(res.Messages) != 3 || res.Messages[2].Content != "A" {
+		t.Fatalf("messages = %+v", res.Messages)
+	}
+}
+
+func TestLoopStopOnLoopBreak(t *testing.T) {
+	same := Message{ToolCalls: []ToolCall{{ID: "x", Name: "run_code", Arguments: `{"code":"1"}`}}}
+	model, _ := script(t, same, same, same)
+	l := Loop{
+		Model: model, Tools: []ToolSpec{{Name: "run_code"}}, MaxConsecutiveToolCalls: 3, StopOnLoopBreak: true,
+		Dispatch: func(ctx context.Context, call ToolCall) (string, error) { return "1", nil },
+	}
+	res, err := l.Run(context.Background(), []Message{{Role: User, Content: "go"}})
+	if !errors.Is(err, ErrLoopBroken) || !res.LoopBroken || !strings.Contains(err.Error(), "run_code with the same arguments 3 turns in a row") {
+		t.Fatalf("err = %v, res = %+v", err, res)
+	}
+	if len(Unanswered(res.Messages)) != 0 {
+		t.Fatal("the repeated call was left unanswered")
+	}
+}
+
+func TestCallInfoLeavesRefusedCallsOut(t *testing.T) {
+	model, _ := script(t, calls("bad", "a", "b"), Message{Content: "done"})
+	var mu sync.Mutex
+	got := map[string]string{}
+	l := Loop{
+		Model: model, Tools: []ToolSpec{{Name: "a"}, {Name: "b"}, {Name: "bad"}},
+		ValidateToolCall: func(ctx context.Context, c ToolCall) error {
+			if c.Name == "bad" {
+				return errors.New("bad")
+			}
+			return nil
+		},
+		Dispatch: func(ctx context.Context, call ToolCall) (string, error) {
+			info, ok := CallFromContext(ctx)
+			mu.Lock()
+			got[call.Name] = fmt.Sprint(ok, info.Turn, info.Index, len(info.Batch))
+			mu.Unlock()
+			return "", nil
+		},
+	}
+	if _, err := l.Run(context.Background(), []Message{{Role: User, Content: "go"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got["a"] != "true 1 0 2" || got["b"] != "true 1 1 2" {
+		t.Fatalf("call info = %v", got)
+	}
+}
+
+func TestTasksGetNumberedFoldersAndEnvelopes(t *testing.T) {
+	ctx := context.Background()
+	w := &worker{
+		script: func(task string) []Message {
+			return []Message{
+				{ToolCalls: []ToolCall{{ID: "r", Name: "run_code", Arguments: task}}},
+				{Content: "answer to " + task},
+			}
+		},
+		tools: func(ctx context.Context, call ToolCall) (string, error) {
+			// Scramble the order the tasks finish in.
+			if call.Arguments == "first" {
+				time.Sleep(30 * time.Millisecond)
+			}
+			if err := afvfs.FromContext(ctx).WriteFile(ctx, "out.txt", []byte(call.Arguments)); err != nil {
+				return "", err
+			}
+			if call.Arguments == "second" {
+				return "", errors.New("boom")
+			}
+			return "ran", nil
+		},
+	}
+	model, reqs := script(t,
+		Message{ToolCalls: []ToolCall{taskCall("t1", "first"), taskCall("t2", "second"), taskCall("t3", "third")}},
+		Message{Content: "all done"},
+	)
+	ws := afvfs.NewMemory(afvfs.Limits{})
+	ctx, err := WithWorkspace(ctx, ws, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := orchestrator(model, w.asTool(nil), nil).Run(ctx, []Message{{Role: User, Content: "go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Final != "all done" || len((*reqs)[1].Messages) != 5 {
+		t.Fatalf("res = %+v", res)
+	}
+	for i, task := range []string{"first", "second", "third"} {
+		n := i + 1
+		if got := read(t, ws, fmt.Sprintf("/tasks/%d/task.md", n)); got != task {
+			t.Errorf("task %d's task.md = %q, want %q", n, got, task)
+		}
+		if got := read(t, ws, fmt.Sprintf("/tasks/%d/result.md", n)); got != "answer to "+task {
+			t.Errorf("task %d's result.md = %q", n, got)
+		}
+		env := envelope(t, res.Messages[2+i])
+		want := TaskEnvelope{
+			Task: n, Agent: "work", Status: TaskDone, Answer: "answer to " + task,
+			Result: fmt.Sprintf("/tasks/%d/result.md", n), Files: []string{fmt.Sprintf("/tasks/%d/out.txt", n)},
+			ToolsUsed: []TaskToolUse{{Name: "run_code", OK: true}},
+		}
+		if task == "second" {
+			want.ToolsUsed = []TaskToolUse{{Name: "run_code", Error: "boom"}}
+		}
+		if env.JSON() != want.JSON() {
+			t.Errorf("task %d's envelope =\n%s\nwant\n%s", n, env.JSON(), want.JSON())
+		}
+	}
+}
+
+func TestTaskFailureIsItsOwnEnvelope(t *testing.T) {
+	w := &worker{script: func(task string) []Message { return nil }} // the model fails at once
+	model, _ := script(t,
+		Message{ToolCalls: []ToolCall{taskCall("t1", "doomed"), {ID: "x", Name: "work", Arguments: `{"task":"read","inputs":["/nope"]}`}}},
+		Message{Content: "sorry"},
+	)
+	ctx, _ := WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), "work")
+	res, err := orchestrator(model, w.asTool(nil), nil).Run(ctx, []Message{{Role: User, Content: "go"}})
+	if err != nil || res.Final != "sorry" {
+		t.Fatalf("a failed task failed the batch: %v", err)
+	}
+	for i, wantErr := range []string{"unexpected model call 1", "input /nope"} {
+		m := res.Messages[2+i]
+		env := envelope(t, m)
+		if !m.IsError || env.Status != TaskFailed || !strings.Contains(env.Error, wantErr) {
+			t.Errorf("message %d = %+v", i, m)
+		}
+	}
+}
+
+func TestTaskThatRepeatsItselfFails(t *testing.T) {
+	same := Message{ToolCalls: []ToolCall{{ID: "r", Name: "run_code", Arguments: "x"}}}
+	w := &worker{
+		script:    func(string) []Message { return []Message{same, same, same} },
+		tools:     func(context.Context, ToolCall) (string, error) { return "x", nil },
+		loopBreak: DefaultTaskLoopBreak,
+	}
+	model, _ := script(t, Message{ToolCalls: []ToolCall{taskCall("t1", "loop")}}, Message{Content: "gave up"})
+	ctx, _ := WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), "work")
+	res, err := orchestrator(model, w.asTool(nil), nil).Run(ctx, []Message{{Role: User, Content: "go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := envelope(t, res.Messages[2])
+	if env.Status != TaskFailed || !strings.Contains(env.Error, "repeated the same tool call") || len(env.ToolsUsed) != 3 {
+		t.Fatalf("envelope = %s", env.JSON())
+	}
+}
+
+func TestTaskSelectsToolsAndBuildsItsPrompt(t *testing.T) {
+	available := []ToolSpec{{Name: "mail_search"}, {Name: "calendar_list"}, {Name: "drive_find"}, {Name: "secret"}}
+	for _, tt := range []struct {
+		name        string
+		hide        bool
+		pick        []string
+		wantErr     string
+		wantOffered string
+		wantSystem  string
+	}{
+		{"selected tools are offered", false, []string{"drive_find", "mail_search"}, "", "[drive_find mail_search]", "Tools you can call:\ndrive_find()\nmail_search()"},
+		{"hidden selected tools reach only the prompt", true, []string{"calendar_list"}, "", "[]", "Tools you can call:\ncalendar_list()"},
+		{"a tool Allow hides can't be picked", false, []string{"secret"}, `SelectTools picked "secret", which is not an available tool`, "", ""},
+		{"a tool picked twice", false, []string{"drive_find", "drive_find"}, "picked \"drive_find\" twice", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var dispatched []string
+			w := &worker{
+				script: func(task string) []Message {
+					return []Message{{ToolCalls: []ToolCall{{ID: "r", Name: "run_code"}}}, {Content: "ok"}}
+				},
+				tools: func(ctx context.Context, call ToolCall) (string, error) {
+					// A code tool calls the task's tools through TaskInfo.
+					info := TaskFromContext(ctx)
+					for _, name := range []string{"calendar_list", "mail_search"} {
+						if _, err := info.Dispatch(ctx, ToolCall{Name: name}); err != nil {
+							dispatched = append(dispatched, err.Error())
+						}
+					}
+					return "ran", nil
+				},
+			}
+			fn := w.asTool(func(s *Subtask) {
+				s.Available = available
+				s.Allow = func(ctx context.Context, tool string) bool { return tool != "secret" }
+				s.HideSelected = tt.hide
+				s.Select = func(ctx context.Context, task string, avail []ToolSpec) ([]ToolSpec, error) {
+					if len(avail) != 3 {
+						t.Errorf("Select saw %d tools, want the 3 allowed", len(avail))
+					}
+					var out []ToolSpec
+					for _, p := range tt.pick {
+						out = append(out, ToolSpec{Name: p})
+					}
+					return out, nil
+				}
+				s.Dispatch = func(ctx context.Context, call ToolCall) (string, error) { return "ok", nil }
+				s.System = func(ctx context.Context, task string, tools []ToolSpec) (string, error) {
+					lines := []string{"Tools you can call:"}
+					for _, t := range tools {
+						lines = append(lines, t.Name+"()")
+					}
+					return strings.Join(lines, "\n"), nil
+				}
+			})
+			_, err := fn(context.Background(), "find it")
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			offered, _ := w.offered.Load("find it")
+			system, _ := w.systems.Load("find it")
+			if fmt.Sprint(offered) != tt.wantOffered || system != tt.wantSystem {
+				t.Errorf("offered %v with system %q", offered, system)
+			}
+			// The one of the two that wasn't selected is refused.
+			if len(dispatched) != 1 || !strings.Contains(dispatched[0], "is not available in this task") {
+				t.Errorf("dispatch errors = %v", dispatched)
+			}
+		})
+	}
+}
+
+func TestTaskInputsAndSiblingFolders(t *testing.T) {
+	ctx := context.Background()
+	ws := afvfs.NewMemory(afvfs.Limits{})
+	_ = ws.WriteFile(ctx, "/tasks/1/result.md", []byte("earlier result"))
+	_ = ws.WriteFile(ctx, "/tasks/1/task.md", []byte("earlier task"))
+	var reads []string
+	w := &worker{
+		script: func(task string) []Message {
+			return []Message{{ToolCalls: []ToolCall{{ID: "r", Name: "run_code"}}}, {Content: "ok"}}
+		},
+		tools: func(ctx context.Context, call ToolCall) (string, error) {
+			fsys := afvfs.FromContext(ctx)
+			for _, p := range []string{"/tasks/1/result.md", "/tasks/1/task.md"} {
+				if b, err := fsys.ReadFile(ctx, p); err != nil {
+					reads = append(reads, p+": "+fmt.Sprint(errors.Is(err, fs.ErrPermission)))
+				} else {
+					reads = append(reads, p+": "+string(b))
+				}
+			}
+			return "", fsys.WriteFile(ctx, "/tasks/1/result.md", []byte("overwrite"))
+		},
+	}
+	model, _ := script(t,
+		Message{ToolCalls: []ToolCall{{ID: "t", Name: "work", Arguments: `{"task":"use it","inputs":["tasks/1/result.md"]}`}}},
+		Message{Content: "done"},
+	)
+	ctx, _ = WithWorkspace(ctx, ws, "work")
+	res, err := orchestrator(model, w.asTool(nil), nil).Run(ctx, []Message{{Role: User, Content: "go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Numbering continues after the folders already there.
+	if got := read(t, ws, "/tasks/2/task.md"); got != "use it\n\nInputs:\n- /tasks/1/result.md\n" {
+		t.Errorf("task.md = %q", got)
+	}
+	if got := strings.Join(reads, "; "); got != "/tasks/1/result.md: earlier result; /tasks/1/task.md: true" {
+		t.Errorf("reads = %s", got)
+	}
+	if got := read(t, ws, "/tasks/1/result.md"); got != "earlier result" {
+		t.Errorf("an input was overwritten: %q", got)
+	}
+	if env := envelope(t, res.Messages[2]); env.Task != 2 || env.ToolsUsed[0].OK || !strings.Contains(env.ToolsUsed[0].Error, "permission denied") {
+		t.Errorf("envelope = %s", env.JSON())
+	}
+}
+
+func TestTaskInterruptResumesWithoutRerunningSiblings(t *testing.T) {
+	approval := errors.New("approval required: send_email")
+	var approved atomic.Bool
+	w := &worker{
+		script: func(task string) []Message {
+			return []Message{
+				{ToolCalls: []ToolCall{{ID: "r1", Name: "run_code", Arguments: task}}},
+				{Content: "finished " + task},
+			}
+		},
+		tools: func(ctx context.Context, call ToolCall) (string, error) {
+			if call.Arguments == "send" && !approved.Load() {
+				return "", approval
+			}
+			_ = afvfs.FromContext(ctx).WriteFile(ctx, call.Arguments+".txt", []byte("x"))
+			return "ran " + call.Arguments, nil
+		},
+		interrupt: func(err error) bool { return errors.Is(err, approval) },
+	}
+	model, reqs := script(t,
+		Message{ToolCalls: []ToolCall{taskCall("t1", "read"), taskCall("t2", "send"), taskCall("t3", "sum")}},
+		Message{Content: "all done"},
+	)
+	ws := afvfs.NewMemory(afvfs.Limits{})
+	ctx, _ := WithWorkspace(context.Background(), ws, "work")
+	orch := orchestrator(model, w.asTool(nil), nil)
+	res, err := orch.Run(ctx, []Message{{Role: User, Content: "go"}})
+
+	tis := TaskInterrupts(err)
+	if len(tis) != 1 || !errors.Is(err, approval) {
+		t.Fatalf("err = %v", err)
+	}
+	ti := tis[0]
+	if ti.Task != 2 || ti.Folder != "/tasks/2" || ti.Call.ID != "t2" || ti.Text != "send" || len(ti.Pending) != 1 || ti.Pending[0].ID != "r1" || ti.Workspace != ws {
+		t.Fatalf("interrupt = %+v", ti)
+	}
+	if _, err := json.Marshal(ti); err != nil {
+		t.Fatalf("the interrupt doesn't marshal: %v", err)
+	}
+	// The siblings finished; only t2 is unanswered.
+	if got := fmt.Sprint(Unanswered(res.Messages)); got != fmt.Sprint([]ToolCall{taskCall("t2", "send")}) {
+		t.Fatalf("unanswered = %s", got)
+	}
+	if w.runs.Load() != 3 {
+		t.Fatalf("runs = %d", w.runs.Load())
+	}
+
+	// Resuming before the pending call is answered is refused.
+	if _, err := ResumeSubtask(context.Background(), w.subtask(""), ti, ti.Messages); err == nil {
+		t.Fatal("resumed with an unanswered call")
+	}
+	// The user approves: the host runs the call and resumes the task.
+	approved.Store(true)
+	out, err := w.tools(afvfs.WithFS(context.Background(), &afvfs.View{FS: ws, Dir: ti.Folder}), ti.Pending[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskMsgs, err := Answer(ti.Messages, Message{ToolCallID: "r1", Content: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The resumed run's model answers at once: the call ran on approval.
+	w.script = func(string) []Message { return []Message{{Content: "finished send"}} }
+	msg, err := ResumeSubtask(context.Background(), w.subtask(""), ti, taskMsgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := envelope(t, msg)
+	if msg.ToolCallID != "t2" || env.Status != TaskDone || env.Task != 2 || env.Answer != "finished send" || fmt.Sprint(env.Files) != "[/tasks/2/send.txt]" {
+		t.Fatalf("resumed = %+v", msg)
+	}
+	if got := read(t, ws, "/tasks/2/result.md"); got != "finished send" {
+		t.Errorf("result.md = %q", got)
+	}
+
+	orchMsgs, err := Answer(res.Messages, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The batch's results are in call order again.
+	for i, id := range []string{"t1", "t2", "t3"} {
+		if orchMsgs[2+i].ToolCallID != id {
+			t.Fatalf("result %d is for %s", i, orchMsgs[2+i].ToolCallID)
+		}
+	}
+	ctx, _ = WithWorkspace(context.Background(), ti.Workspace, "work")
+	final, err := orch.Run(ctx, orchMsgs)
+	if err != nil || final.Final != "all done" {
+		t.Fatalf("resumed orchestrator: %v %+v", err, final)
+	}
+	if w.runs.Load() != 4 || len(*reqs) != 2 {
+		t.Errorf("runs = %d, model calls = %d: a finished task ran again", w.runs.Load(), len(*reqs))
+	}
+}
+
+func TestTaskInterruptAnswerWithoutResuming(t *testing.T) {
+	ti := &TaskInterrupt{Task: 3, Agent: "work", Call: ToolCall{ID: "t3"}, Messages: []Message{
+		{Role: User, Content: "x"}, {Role: Assistant, ToolCalls: []ToolCall{{ID: "r", Name: "send_email"}}},
+	}}
+	m := ti.Answer(TaskNeedsApproval, "the user declined")
+	if m.ToolCallID != "t3" || !m.IsError || m.Content != `{"task":3,"agent":"work","status":"needs_approval","tools_used":[{"name":"send_email","ok":false,"error":"no result"}],"error":"the user declined"}` {
+		t.Fatalf("message = %+v", m)
+	}
+}
+
+func TestTasksCancelTogether(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var started sync.WaitGroup
+	started.Add(2)
+	w := &worker{
+		script: func(task string) []Message {
+			return []Message{{ToolCalls: []ToolCall{{ID: "r", Name: "run_code"}}}, {Content: "x"}}
+		},
+		tools: func(ctx context.Context, call ToolCall) (string, error) {
+			started.Done()
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+	}
+	model, _ := script(t, Message{ToolCalls: []ToolCall{taskCall("t1", "a"), taskCall("t2", "b")}})
+	go func() { started.Wait(); cancel() }()
+	ctx, _ = WithWorkspace(ctx, afvfs.NewMemory(afvfs.Limits{}), "work")
+	res, err := orchestrator(model, w.asTool(nil), nil).Run(ctx, []Message{{Role: User, Content: "go"}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	for i := range 2 {
+		if env := envelope(t, res.Messages[2+i]); env.Status != TaskFailed && env.Status != TaskInterrupted {
+			t.Errorf("task %d = %s", i+1, env.JSON())
+		}
+	}
+}
+
+func TestTasksWithoutAWorkspaceKeepPlainAnswers(t *testing.T) {
+	w := &worker{script: func(task string) []Message { return []Message{{Content: "plain " + task}} }}
+	model, _ := script(t, Message{ToolCalls: []ToolCall{taskCall("t1", "a")}}, Message{Content: "done"})
+	res, err := orchestrator(model, w.asTool(nil), nil).Run(context.Background(), []Message{{Role: User, Content: "go"}})
+	if err != nil || res.Messages[2].Content != "plain a" {
+		t.Fatalf("%v: %+v", err, res.Messages)
+	}
+}
+
+func TestAnswer(t *testing.T) {
+	batch := Message{Role: Assistant, ToolCalls: []ToolCall{{ID: "a"}, {ID: "b"}, {ID: "c"}}}
+	msgs := []Message{{Role: User, Content: "go"}, batch, {Role: Tool, ToolCallID: "c", Content: "C"}}
+	for _, tt := range []struct {
+		name    string
+		results []Message
+		want    string
+		err     bool
+	}{
+		{"puts results in call order", []Message{{ToolCallID: "b", Content: "B"}, {ToolCallID: "a", Content: "A"}}, "a=A b=B c=C", false},
+		{"a call already answered", []Message{{ToolCallID: "c", Content: "again"}}, "", true},
+		{"an unknown call", []Message{{ToolCallID: "z"}}, "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := Answer(msgs, tt.results...)
+			if tt.err {
+				if err == nil {
+					t.Fatal("no error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, m := range out[2:] {
+				got = append(got, m.ToolCallID+"="+m.Content)
+			}
+			if strings.Join(got, " ") != tt.want || len(Unanswered(out)) != 0 {
+				t.Fatalf("got %v", got)
+			}
+		})
+	}
+}

@@ -172,3 +172,35 @@ func TestClosedEmptyObject(t *testing.T) {
 		t.Fatalf("open object: %v", err)
 	}
 }
+
+func TestBuiltinWorkspaceTools(t *testing.T) {
+	for _, tt := range []struct {
+		name, args string
+		ok         bool
+	}{
+		{"path only", `{"path":"/tasks/1/result.md"}`, true},
+		{"offset and limit", `{"path":"a","offset":10,"limit":20}`, true},
+		{"no path", `{}`, false},
+		{"unknown property", `{"path":"a","mode":"w"}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := aftool.ReadFile.Decode(tt.args)
+			if (err == nil) != tt.ok {
+				t.Fatalf("Decode(%s) = %v", tt.args, err)
+			}
+		})
+	}
+	if args, err := aftool.ListFiles.Decode(""); err != nil || args.Path != "" {
+		t.Fatalf("aftool.ListFiles.Decode = %+v, %v", args, err)
+	}
+	for _, schema := range []string{string(aftool.ReadFile.Schema), string(aftool.ListFiles.Schema), aftool.TaskSchema} {
+		if !json.Valid([]byte(schema)) {
+			t.Errorf("invalid schema %s", schema)
+		}
+	}
+	task := &aftool.Def[aftool.Task]{Name: "worker", Schema: []byte(aftool.TaskSchema), Shape: aftool.TaskShape}
+	args, err := task.Decode(`{"task":"sum it","inputs":["/tasks/1/result.md"],"label":"sum"}`)
+	if err != nil || args.Inputs[0] != "/tasks/1/result.md" || args.Label != "sum" {
+		t.Fatalf("Decode = %+v, %v", args, err)
+	}
+}
