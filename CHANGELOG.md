@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.15.0](https://github.com/omniaura/agentflow/compare/v0.14.0...v0.15.0) (2026-11-30)
+
+
+### Features
+
+* **agent:** add loop detection, clean stops, per-turn tools, streaming events, and recovery hooks ([#189](https://github.com/omniaura/agentflow/issues/189)) ([17b61f2](https://github.com/omniaura/agentflow/commit/17b61f2dc1490df250bb3c77ae4841a305bea363))
+* **agent:** multimodal parts, batch deferral, hooks, and OSS-8 compaction workspace [OSS-8] ([#186](https://github.com/omniaura/agentflow/issues/186)) ([7edf0fc](https://github.com/omniaura/agentflow/commit/7edf0fcd98c6d624ac60fa4594a109e0ac8da57c))
+* **codegen:** add .agent directives for watchdog, budgeting, compaction, proactive folding, and recovery ([#192](https://github.com/omniaura/agentflow/issues/192)) ([4bb196a](https://github.com/omniaura/agentflow/commit/4bb196a54588db5eaca15fb25e5cd53b56fad9d0))
+* **runtime:** add compaction bounds/pruning/splits, tool schema sanitizers, watchdog, and streaming callbacks ([#190](https://github.com/omniaura/agentflow/issues/190)) ([6c257a3](https://github.com/omniaura/agentflow/commit/6c257a338dfd52d80e961e3475603f5d4d195648))
+* **runtime:** add context-window budgeting, mid-turn/async/emergency compaction, and overflow detection ([#191](https://github.com/omniaura/agentflow/issues/191)) ([33ab324](https://github.com/omniaura/agentflow/commit/33ab324cc335e464f8ceb350889c04786b406719))
+* **runtime:** add SN118 tool idempotency ledger, JSON/NaN validation, IDF catalog pruner, and resilient HTTP transport ([#194](https://github.com/omniaura/agentflow/issues/194)) ([b3dfe12](https://github.com/omniaura/agentflow/commit/b3dfe1281d4e418e5b189a7b0454c54d0c9ffa7b))
+
+
+### Bug Fixes
+
+* **afcompact:** defer mid-turn compaction while proactive folding is active ([#193](https://github.com/omniaura/agentflow/issues/193)) ([05e6608](https://github.com/omniaura/agentflow/commit/05e6608203cd17b9fa6a1331f1d0eabe5891d68d))
+
 ## [0.14.0](https://github.com/omniaura/agentflow/compare/v0.13.0...v0.14.0) (2026-10-29)
 
 
