@@ -2,8 +2,10 @@ package aftool
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -17,6 +19,7 @@ const (
 	ReasonTrailingData = "trailing_data"
 
 	defaultIncompleteToolArgsMessage = "The tool arguments were cut off before they were complete JSON, so the tool was not run. Call it again with shorter or complete arguments."
+	defaultMalformedToolArgsMessage  = "invalid tool arguments: malformed JSON, so the tool was not run. Call it again with a single valid JSON object matching the tool schema."
 )
 
 // InvalidArgumentsError reports a pre-dispatch tool-argument validation
@@ -35,28 +38,41 @@ func (e *InvalidArgumentsError) Error() string {
 }
 
 // ValidateJSONObjectArgs verifies that arguments (after normalizing empty or
-// whitespace arguments to "{}") is a single strict RFC 8259 JSON object without
-// malformed syntax, trailing data, or bare NaN/Infinity tokens outside string
-// literals. Any error returned is an *InvalidArgumentsError.
+// RFC 8259 whitespace-only arguments to "{}") is valid UTF-8 and a single
+// strict RFC 8259 JSON object without malformed syntax, trailing data, or bare
+// NaN/Infinity tokens outside string literals. Any error returned is an
+// *InvalidArgumentsError.
 func ValidateJSONObjectArgs(arguments string) error {
-	normalized := strings.TrimSpace(arguments)
-	if normalized == "" {
-		normalized = "{}"
+	if !utf8.ValidString(arguments) {
+		return &InvalidArgumentsError{
+			Reason:  ReasonMalformedJSON,
+			Message: defaultMalformedToolArgsMessage,
+		}
 	}
-	dec := json.NewDecoder(strings.NewReader(normalized))
+	raw := arguments
+	if isJSONWhitespaceOnly(raw) {
+		raw = "{}"
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
 
 	var value any
 	if err := dec.Decode(&value); err != nil {
-		if ContainsBareNonFiniteToken(normalized) {
+		if ContainsBareNonFiniteToken(raw) {
 			return &InvalidArgumentsError{
 				Reason:  ReasonNonFiniteNumber,
 				Message: "invalid tool arguments: non-standard JSON token (NaN or Infinity) is not allowed, so the tool was not run. Call it again with valid finite JSON numbers or null.",
 			}
 		}
+		if isTruncatedJSONError(err) {
+			return &InvalidArgumentsError{
+				Reason:  ReasonMalformedJSON,
+				Message: defaultIncompleteToolArgsMessage,
+			}
+		}
 		return &InvalidArgumentsError{
 			Reason:  ReasonMalformedJSON,
-			Message: defaultIncompleteToolArgsMessage,
+			Message: defaultMalformedToolArgsMessage,
 		}
 	}
 
@@ -75,6 +91,26 @@ func ValidateJSONObjectArgs(arguments string) error {
 		}
 	}
 	return nil
+}
+
+func isJSONWhitespaceOnly(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\n', '\r':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isTruncatedJSONError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		strings.Contains(err.Error(), "unexpected end of JSON input")
 }
 
 func jsonValueKind(value any) string {
@@ -147,7 +183,7 @@ func isJSONTokenBoundaryAfter(s string, idx int) bool {
 
 func isJSONDelimiterByte(b byte) bool {
 	switch b {
-	case ' ', '\t', '\n', '\r', ':', ',', '[', ']', '{', '}':
+	case ' ', '\t', '\n', '\r', ':', ',', '[', ']', '{', '}', '"':
 		return true
 	default:
 		return false

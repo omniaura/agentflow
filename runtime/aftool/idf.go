@@ -210,7 +210,7 @@ func (idx *IDFIndex) Search(query string, k int) []IDFScore {
 		index int
 		exact bool
 	}
-	candidates := make([]candidate, 0, min(k*2, len(idx.docs)))
+	candidates := make([]candidate, 0, min(k, len(idx.docs)))
 	for i, doc := range idx.docs {
 		exact := idx.docNamesLower[i] == cleanQuery
 		if !exact && scores[i] <= 0 {
@@ -282,11 +282,27 @@ func (c *IDFIndexCache) Len() int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.ll == nil {
+		return 0
+	}
 	return c.ll.Len()
 }
 
+func (c *IDFIndexCache) initLocked() {
+	if c.maxSize <= 0 {
+		c.maxSize = DefaultIDFIndexCacheSize
+	}
+	if c.ll == nil {
+		c.ll = list.New()
+	}
+	if c.entries == nil {
+		c.entries = make(map[[32]byte]*list.Element, c.maxSize)
+	}
+}
+
 // GetOrBuild returns the cached IDFIndex for docs if present, or compiles,
-// caches, and returns a new one.
+// caches, and returns a new one. Zero-value caches initialize lazily with
+// DefaultIDFIndexCacheSize.
 func (c *IDFIndexCache) GetOrBuild(docs []IDFDoc) *IDFIndex {
 	hash := HashIDFDocs(docs)
 	if c == nil {
@@ -294,11 +310,13 @@ func (c *IDFIndexCache) GetOrBuild(docs []IDFDoc) *IDFIndex {
 	}
 
 	c.mu.Lock()
-	if elem, ok := c.entries[hash]; ok {
-		c.ll.MoveToFront(elem)
-		idx := elem.Value.(*idfCacheEntry).idx
-		c.mu.Unlock()
-		return idx
+	if c.ll != nil {
+		if elem, ok := c.entries[hash]; ok {
+			c.ll.MoveToFront(elem)
+			idx := elem.Value.(*idfCacheEntry).idx
+			c.mu.Unlock()
+			return idx
+		}
 	}
 	c.mu.Unlock()
 
@@ -306,6 +324,7 @@ func (c *IDFIndexCache) GetOrBuild(docs []IDFDoc) *IDFIndex {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.initLocked()
 	if elem, ok := c.entries[hash]; ok {
 		c.ll.MoveToFront(elem)
 		return elem.Value.(*idfCacheEntry).idx
@@ -406,7 +425,14 @@ func PruneCatalog(docs []IDFDoc, cfg PruneConfig) PruneResult {
 		}
 	}
 	query := strings.TrimSpace(cfg.Query)
-	if query == "" && len(cfg.MentionedSlugs) == 0 {
+	explicitSlugs := make(map[string]struct{}, len(cfg.MentionedSlugs)*2)
+	for _, slug := range cfg.MentionedSlugs {
+		if norm := NormalizeMentionText(slug); norm != "" {
+			explicitSlugs[norm] = struct{}{}
+			explicitSlugs[strings.ReplaceAll(norm, " ", "")] = struct{}{}
+		}
+	}
+	if query == "" && len(explicitSlugs) == 0 {
 		return PruneResult{
 			KeepIndices: allIndices(),
 			BeforeCount: before,
@@ -441,7 +467,10 @@ func PruneCatalog(docs []IDFDoc, cfg PruneConfig) PruneResult {
 		if app, ok := infer(i, doc); ok && app.External && app.Key != "" {
 			inferred[i] = app
 			if appAliases[app.Key] == nil {
-				appAliases[app.Key] = make(map[string]struct{}, len(app.Aliases))
+				appAliases[app.Key] = make(map[string]struct{}, len(app.Aliases)+2)
+			}
+			for _, alias := range BuildAppAliases(app.Key) {
+				appAliases[app.Key][alias] = struct{}{}
 			}
 			for _, alias := range app.Aliases {
 				if alias != "" {
@@ -462,13 +491,6 @@ func PruneCatalog(docs []IDFDoc, cfg PruneConfig) PruneResult {
 	idfScores := idx.ScoreAll(query)
 
 	normQuery := " " + NormalizeMentionText(query) + " "
-	explicitSlugs := make(map[string]struct{}, len(cfg.MentionedSlugs)*2)
-	for _, slug := range cfg.MentionedSlugs {
-		if norm := NormalizeMentionText(slug); norm != "" {
-			explicitSlugs[norm] = struct{}{}
-			explicitSlugs[strings.ReplaceAll(norm, " ", "")] = struct{}{}
-		}
-	}
 
 	mentionedAppSet := make(map[string]bool)
 	var mentionedApps []string
@@ -595,11 +617,9 @@ func InferExternalApp(name, desc string) (ExternalApp, bool) {
 		key := normalizeAppSlug(prefix)
 		aliases := BuildAppAliases(prefix)
 		if tag := extractBracketTag(desc); tag != "" {
-			key = normalizeAppSlug(tag)
-			aliases = appendUniqueAliases(BuildAppAliases(tag), aliases...)
+			aliases = appendUniqueAliases(aliases, BuildAppAliases(tag)...)
 		} else if frame := extractColonAppFrame(desc); frame != "" {
-			key = normalizeAppSlug(frame)
-			aliases = appendUniqueAliases(BuildAppAliases(frame), aliases...)
+			aliases = appendUniqueAliases(aliases, BuildAppAliases(frame)...)
 		}
 		return ExternalApp{Key: key, Aliases: aliases, External: true}, true
 	}
@@ -656,7 +676,10 @@ func BuildAppAliases(raw string) []string {
 
 // AppIsMentioned reports whether any alias matches explicitSlugs or appears on
 // word boundaries inside normQuery (which must have leading and trailing
-// spaces).
+// spaces). Free-text query matching requires normalized aliases of at least 2
+// characters to avoid false positives on single-letter English words (for
+// example "a" or "i"); single-character app slugs (for example "x") still
+// match when supplied explicitly in explicitSlugs.
 func AppIsMentioned(normQuery string, explicitSlugs map[string]struct{}, aliases map[string]struct{}) bool {
 	for alias := range aliases {
 		norm := NormalizeMentionText(alias)
@@ -850,29 +873,36 @@ func stemIDFToken(tok string) string {
 	if n <= 3 {
 		return tok
 	}
+	var stem string
 	switch {
 	case n > 5 && strings.HasSuffix(tok, "ing"):
-		return trimDoubledConsonant(tok[:n-3])
+		stem = trimDoubledConsonant(tok[:n-3])
 	case n > 4 && strings.HasSuffix(tok, "ied"):
-		return tok[:n-3] + "y"
+		stem = tok[:n-3] + "y"
 	case n > 4 && strings.HasSuffix(tok, "ed"):
-		return trimDoubledConsonant(tok[:n-2])
+		stem = trimDoubledConsonant(tok[:n-2])
 	case n > 4 && strings.HasSuffix(tok, "ies"):
-		return tok[:n-3] + "y"
+		stem = tok[:n-3] + "y"
 	case n > 4 && (strings.HasSuffix(tok, "shes") ||
 		strings.HasSuffix(tok, "ches") ||
 		strings.HasSuffix(tok, "sses") ||
 		strings.HasSuffix(tok, "xes") ||
 		strings.HasSuffix(tok, "zes")):
-		return tok[:n-2]
+		stem = tok[:n-2]
 	case strings.HasSuffix(tok, "s") &&
 		!strings.HasSuffix(tok, "ss") &&
 		!strings.HasSuffix(tok, "us") &&
 		!strings.HasSuffix(tok, "is"):
-		return tok[:n-1]
+		stem = tok[:n-1]
 	default:
-		return tok
+		stem = tok
 	}
+	// Strip one trailing "e" so -ing and plural/-s forms share a stem
+	// (e.g. "creating"/"creates" -> "creat", "issuing"/"issues" -> "issu").
+	if len(stem) > 3 && strings.HasSuffix(stem, "e") {
+		return stem[:len(stem)-1]
+	}
+	return stem
 }
 
 func trimDoubledConsonant(s string) string {
@@ -881,7 +911,7 @@ func trimDoubledConsonant(s string) string {
 		return s
 	}
 	last := s[n-1]
-	if last != s[n-2] {
+	if last < 'a' || last > 'z' || last != s[n-2] {
 		return s
 	}
 	switch last {

@@ -44,7 +44,6 @@ const (
 )
 
 const (
-	maxDrainBytes         = 4096
 	minReasoningBudgetCap = int64(1024)
 )
 
@@ -448,12 +447,21 @@ func (t *ResilientTransport) Execute(req *http.Request, send func(*http.Request)
 		}
 	}
 
+	origBodyOwned := req.Body != nil
+	closeOrigBody := func() {
+		if origBodyOwned && req.Body != nil {
+			origBodyOwned = false
+			_ = req.Body.Close()
+		}
+	}
+
 	var originalMaxTokens int64
 	fullRetries := 0
 	quickRetries := 0
 
 	for attempt := 0; ; attempt++ {
 		if parentCtx.Err() != nil {
+			closeOrigBody()
 			return nil, parentCtx.Err()
 		}
 
@@ -473,16 +481,17 @@ func (t *ResilientTransport) Execute(req *http.Request, send func(*http.Request)
 		}
 
 		attemptReq := req.Clone(attemptCtx)
-		if replayable && len(bodyBytes) > 0 {
+		if replayable && bodyBytes != nil {
 			snap := bodyBytes
 			attemptReq.Body = io.NopCloser(bytes.NewReader(snap))
 			attemptReq.ContentLength = int64(len(snap))
 			attemptReq.GetBody = func() (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(snap)), nil
 			}
-			if attempt == 0 && req.Body != nil {
-				_ = req.Body.Close()
-			}
+			closeOrigBody()
+		} else {
+			// Ownership of req.Body transfers to send per http.RoundTripper contract.
+			origBodyOwned = false
 		}
 
 		started := t.cfg.Now()
@@ -498,8 +507,14 @@ func (t *ResilientTransport) Execute(req *http.Request, send func(*http.Request)
 			}
 		}
 		if err == nil && attemptTimedOut {
+			if attemptCancel != nil {
+				attemptCancel()
+				attemptCancel = nil
+			}
 			if resp != nil {
-				drainAndCloseBody(resp.Body)
+				if resp.Body != nil {
+					_ = resp.Body.Close()
+				}
 				resp = nil
 			}
 			err = context.DeadlineExceeded
@@ -577,9 +592,11 @@ func (t *ResilientTransport) Execute(req *http.Request, send func(*http.Request)
 		}
 
 		statusCode := resp.StatusCode
-		drainAndCloseBody(resp.Body)
 		if attemptCancel != nil {
 			attemptCancel()
+		}
+		if resp.Body != nil {
+			_ = resp.Body.Close()
 		}
 
 		if isTimeout && !t.cfg.DisableTimeoutMaxTokensShrink && len(bodyBytes) > 0 {
@@ -692,14 +709,6 @@ func closeIdleTransport(rt http.RoundTripper) {
 		}
 		return
 	}
-}
-
-func drainAndCloseBody(body io.ReadCloser) {
-	if body == nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes))
-	_ = body.Close()
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

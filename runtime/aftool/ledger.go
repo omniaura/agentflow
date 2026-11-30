@@ -60,6 +60,7 @@ type Ledger struct {
 	round      int
 	changes    int
 	sent       map[string]DeliveryState
+	writeSent  map[string]DeliveryState
 	readAfter  map[string]int
 	notedRound map[string]int
 	inFlight   map[string]int
@@ -71,6 +72,7 @@ func NewLedger() *Ledger {
 	return &Ledger{
 		round:      1,
 		sent:       make(map[string]DeliveryState),
+		writeSent:  make(map[string]DeliveryState),
 		readAfter:  make(map[string]int),
 		notedRound: make(map[string]int),
 		inFlight:   make(map[string]int),
@@ -81,6 +83,10 @@ func NewLedger() *Ledger {
 // tool batch begins. One-shot repeat-write overrides armed in an earlier round
 // become usable only after NextRound so concurrent duplicates inside one batch
 // cannot consume each other's override before the model sees the guidance note.
+//
+// Precondition: callers must invoke NextRound only at batch boundaries after
+// every Begin call for the preceding batch has started (for example in
+// afagent.Loop.BeforeTools).
 func (l *Ledger) NextRound() {
 	if l == nil {
 		return
@@ -153,7 +159,7 @@ func (l *Ledger) Begin(toolName, arguments string, isRead bool) Reservation {
 				Note:    "Blocked duplicate " + toolName + " call: an identical call with the same arguments is already executing in this turn. Wait for its result instead of firing it twice.",
 			}
 		}
-		if prev, ok := l.sent[key]; ok && (prev == StateCompleted || prev == StateDeliveryUnknown) {
+		if prev, ok := l.writeSent[key]; ok && (prev == StateCompleted || prev == StateDeliveryUnknown) {
 			if armedRound, armed := l.notedRound[key]; armed && armedRound < l.round {
 				delete(l.notedRound, key)
 				l.inFlight[key]++
@@ -183,14 +189,12 @@ func (l *Ledger) Begin(toolName, arguments string, isRead bool) Reservation {
 		}
 	}
 
-	if prev, ok := l.sent[key]; ok && prev == StateCompleted {
-		if lastChanges, hasRead := l.readAfter[key]; hasRead && lastChanges == l.changes && len(l.inFlight) == 0 {
-			return Reservation{
-				Key:     key,
-				IsRead:  true,
-				Blocked: true,
-				Note:    "Skipped duplicate read of " + toolName + ": this exact read call already completed earlier in this turn with no intervening state changes. Reuse the earlier tool result instead of repeating the same read.",
-			}
+	if lastChanges, hasRead := l.readAfter[key]; hasRead && lastChanges == l.changes && len(l.inFlight) == 0 {
+		return Reservation{
+			Key:     key,
+			IsRead:  true,
+			Blocked: true,
+			Note:    "Skipped duplicate read of " + toolName + ": this exact read call already completed earlier in this turn with no intervening state changes. Reuse the earlier tool result instead of repeating the same read.",
 		}
 	}
 
@@ -221,20 +225,31 @@ func (l *Ledger) Finish(res Reservation, state DeliveryState, cacheableRead bool
 
 	switch state {
 	case StateCompleted, StateDeliveryUnknown:
-		l.sent[res.Key] = state
-		delete(l.notedRound, res.Key)
 		if !res.IsRead {
+			l.writeSent[res.Key] = state
+			l.sent[res.Key] = state
+			delete(l.notedRound, res.Key)
 			l.changes++
-		} else if state == StateCompleted {
-			if cacheableRead {
-				l.readAfter[res.Key] = res.startChanges
-			} else {
-				delete(l.readAfter, res.Key)
+		} else {
+			if prev, ok := l.writeSent[res.Key]; !ok || (prev != StateCompleted && prev != StateDeliveryUnknown) {
+				l.sent[res.Key] = state
+			}
+			if state == StateCompleted && res.startChanges == l.changes {
+				if cacheableRead {
+					l.readAfter[res.Key] = res.startChanges
+				} else {
+					delete(l.readAfter, res.Key)
+				}
 			}
 		}
 	case StateDeliveredFailed, StateNotDelivered, StateBlocked:
 		// Never downgrade an earlier completed or delivery_unknown record if a
 		// later intentional override attempt failed before completing.
+		if !res.IsRead {
+			if prev, ok := l.writeSent[res.Key]; !ok || (prev != StateCompleted && prev != StateDeliveryUnknown) {
+				l.writeSent[res.Key] = state
+			}
+		}
 		if prev, ok := l.sent[res.Key]; !ok || (prev != StateCompleted && prev != StateDeliveryUnknown) {
 			l.sent[res.Key] = state
 		}
@@ -319,7 +334,7 @@ func ClassifyError(err error) DeliveryState {
 	}
 	var argsErr *ArgsError
 	if errors.As(err, &argsErr) {
-		if argsErr.What == "output" {
+		if argsErr != nil && argsErr.What == "output" {
 			return StateDeliveredFailed
 		}
 		return StateNotDelivered
@@ -427,14 +442,38 @@ func ClassifyErrorText(msg string) DeliveryState {
 		strings.Contains(lower, "bad gateway") ||
 		strings.Contains(lower, "service unavailable") ||
 		strings.Contains(lower, "gateway timeout") ||
-		strings.Contains(lower, "status 500") ||
-		strings.Contains(lower, "status 502") ||
-		strings.Contains(lower, "status 503") ||
-		strings.Contains(lower, "status 504") ||
+		hasInlineDeliveryUnknownHTTPStatus(lower) ||
 		strings.Contains(lower, "unexpected eof") {
 		return StateDeliveryUnknown
 	}
 	return StateDeliveredFailed
+}
+
+// hasInlineDeliveryUnknownHTTPStatus reports whether lower contains "status N"
+// where N is a complete HTTP 5xx code other than 501 Not Implemented (matching
+// ClassifyError's StatusCode rule without matching longer numeric codes such as
+// "status 5001").
+func hasInlineDeliveryUnknownHTTPStatus(lower string) bool {
+	const prefix = "status "
+	for start := 0; start < len(lower); {
+		idx := strings.Index(lower[start:], prefix)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx + len(prefix)
+		numStart := pos
+		for pos < len(lower) && lower[pos] >= '0' && lower[pos] <= '9' {
+			pos++
+		}
+		if pos-numStart == 3 {
+			code := int(lower[numStart]-'0')*100 + int(lower[numStart+1]-'0')*10 + int(lower[numStart+2]-'0')
+			if code >= http.StatusInternalServerError && code < 600 && code != http.StatusNotImplemented {
+				return true
+			}
+		}
+		start = max(pos, numStart+1)
+	}
+	return false
 }
 
 // ResultErrorMessage extracts an inline error message from a JSON tool result
@@ -446,11 +485,15 @@ func ResultErrorMessage(output string) (string, bool) {
 		return "", false
 	}
 	var env struct {
-		Message string          `json:"message"`
+		Message json.RawMessage `json:"message"`
 		Error   json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(out), &env); err != nil || len(env.Error) == 0 {
 		return "", false
+	}
+	var topMsg string
+	if len(env.Message) > 0 {
+		_ = json.Unmarshal(env.Message, &topMsg)
 	}
 	var errStr string
 	if json.Unmarshal(env.Error, &errStr) == nil && errStr != "" {
@@ -458,23 +501,28 @@ func ResultErrorMessage(output string) (string, bool) {
 	}
 	var errBool bool
 	if json.Unmarshal(env.Error, &errBool) == nil && errBool {
-		return env.Message, true
+		return topMsg, true
 	}
 	errorJSON := strings.TrimSpace(string(env.Error))
-	if strings.HasPrefix(errorJSON, "{") && errorJSON != "{}" {
-		msg := env.Message
+	var errObj map[string]json.RawMessage
+	if json.Unmarshal(env.Error, &errObj) == nil && len(errObj) > 0 {
+		msg := topMsg
 		if msg == "" {
-			var nested struct {
-				Message string `json:"message"`
+			if rawNested, ok := errObj["message"]; ok {
+				_ = json.Unmarshal(rawNested, &msg)
 			}
-			if json.Unmarshal(env.Error, &nested) == nil && nested.Message != "" {
-				msg = nested.Message
-			}
+		}
+		if msg == "" {
+			msg = "tool reported an error: " + errorJSON
 		}
 		return msg, true
 	}
-	if strings.HasPrefix(errorJSON, "[") && errorJSON != "[]" {
-		return env.Message, true
+	var errArr []json.RawMessage
+	if json.Unmarshal(env.Error, &errArr) == nil && len(errArr) > 0 {
+		if topMsg == "" {
+			return "tool reported an error: " + errorJSON, true
+		}
+		return topMsg, true
 	}
 	return "", false
 }

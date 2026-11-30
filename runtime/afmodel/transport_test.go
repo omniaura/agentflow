@@ -246,3 +246,95 @@ func TestIsUpstreamTimeoutModelError(t *testing.T) {
 		}
 	}
 }
+
+type trackingReadCloser struct {
+	io.Reader
+	closed atomic.Int32
+}
+
+func (c *trackingReadCloser) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+type stallingBody struct {
+	closed chan struct{}
+}
+
+func (b *stallingBody) Read([]byte) (int, error) {
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *stallingBody) Close() error {
+	select {
+	case <-b.closed:
+	default:
+		close(b.closed)
+	}
+	return nil
+}
+
+func TestResilientTransportPreDispatchCancelClosesBodyAndStalled503DoesNotBlock(t *testing.T) {
+	// Pre-canceled context must close req.Body without dispatching.
+	var dispatched atomic.Int32
+	rt := &stubRoundTripper{
+		fn: func(*http.Request) (*http.Response, error) {
+			dispatched.Add(1)
+			return nil, errors.New("should not be called")
+		},
+	}
+	transport := NewResilientTransport(rt, ResilientTransportConfig{})
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	body := &trackingReadCloser{Reader: strings.NewReader(`{"x":1}`)}
+	req, err := http.NewRequestWithContext(canceledCtx, http.MethodPost, "https://example.invalid/v1/chat", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transport.RoundTrip(req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RoundTrip(canceled) err = %v, want context.Canceled", err)
+	}
+	if dispatched.Load() != 0 {
+		t.Fatalf("dispatched = %d, want 0", dispatched.Load())
+	}
+	if body.closed.Load() != 1 {
+		t.Fatalf("req.Body closed count = %d, want 1", body.closed.Load())
+	}
+
+	// Retryable 503 with a stalling body must close and proceed to retry without hanging.
+	var calls atomic.Int32
+	stall := &stallingBody{closed: make(chan struct{})}
+	stallRT := &stubRoundTripper{
+		fn: func(*http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     make(http.Header),
+					Body:       stall,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+			}, nil
+		},
+	}
+	retryTransport := NewResilientTransport(stallRT, ResilientTransportConfig{
+		MaxRetries: 1,
+		Sleep:      func(context.Context, time.Duration) error { return nil },
+	})
+	req2, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://example.invalid/v1/chat", bytes.NewReader([]byte(`{"ok":1}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := retryTransport.RoundTrip(req2)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("RoundTrip(stalled 503 retry) = (%v, %v), want 200", resp, err)
+	}
+	_ = resp.Body.Close()
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+}

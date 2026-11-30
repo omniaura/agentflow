@@ -2,9 +2,11 @@ package aftool
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestHashIDFDocsFraming(t *testing.T) {
@@ -170,5 +172,69 @@ func TestInferExternalApp(t *testing.T) {
 	}
 	if _, ok := InferExternalApp("search_memories", "Note: searches user notes"); ok {
 		t.Fatalf("generic Note: prefix must not classify as external app")
+	}
+	// Both naming conventions must produce the same canonical family key.
+	mcpApp, ok1 := InferExternalApp("gcal__list_events", "[Google Calendar] List events")
+	upperApp, ok2 := InferExternalApp("GCAL_CREATE_EVENT", "[Google Calendar] Create event")
+	if !ok1 || !ok2 || mcpApp.Key != upperApp.Key {
+		t.Fatalf("family key mismatch across conventions: mcp=%+v upper=%+v", mcpApp, upperApp)
+	}
+}
+
+func TestIDFEdgeCasesAndStemming(t *testing.T) {
+	// Zero-value cache must be usable without panicking.
+	var zeroCache IDFIndexCache
+	if zeroCache.Len() != 0 {
+		t.Fatalf("zeroCache.Len() = %d, want 0", zeroCache.Len())
+	}
+	docs := []IDFDoc{{Name: "creating_issue", Description: "creating an issue"}}
+	idx := zeroCache.GetOrBuild(docs)
+	if zeroCache.Len() != 1 {
+		t.Fatalf("zeroCache.Len() after insert = %d, want 1", zeroCache.Len())
+	}
+	// k=math.MaxInt must not overflow capacity calculation.
+	if res := idx.Search("creates issues", math.MaxInt); len(res) != 1 {
+		t.Fatalf("Search(creates issues, MaxInt) = %+v, want 1 match (trailing-e stemming)", res)
+	}
+
+	// Non-ASCII stem must remain valid UTF-8 and match base token.
+	uniDocs := []IDFDoc{{Name: "toolက", Description: "unicode toolက"}}
+	uniIdx := BuildIDFIndex(uniDocs)
+	stemmed := stemIDFToken("toolကing")
+	if !utf8.ValidString(stemmed) {
+		t.Fatalf("stemIDFToken produced invalid UTF-8: %q", stemmed)
+	}
+	if res := uniIdx.Search("toolကing", 2); len(res) != 1 {
+		t.Fatalf("unicode stem Search = %+v, want 1 match", res)
+	}
+
+	// Blank MentionedSlugs with empty Query must not engage pruning.
+	var extDocs []IDFDoc
+	for i := range 60 {
+		extDocs = append(extDocs, IDFDoc{Name: fmt.Sprintf("github__t%02d", i), Description: "GitHub tool"})
+	}
+	blankRes := PruneCatalog(extDocs, PruneConfig{MentionedSlugs: []string{"   "}})
+	if blankRes.Pruned || blankRes.AfterCount != len(extDocs) {
+		t.Fatalf("blank MentionedSlugs unexpectedly pruned catalog: %+v", blankRes)
+	}
+
+	// Custom InferApp returning only Key (empty Aliases) must match MentionedSlugs.
+	customRes := PruneCatalog(extDocs, PruneConfig{
+		MentionedSlugs: []string{"GitHub"},
+		InferApp: func(_ int, _ IDFDoc) (ExternalApp, bool) {
+			return ExternalApp{Key: "github", External: true}, true
+		},
+	})
+	if !slices.Contains(customRes.MentionedApps, "github") || customRes.AfterCount == 0 {
+		t.Fatalf("custom InferApp key alias failed to match MentionedSlugs: %+v", customRes)
+	}
+
+	// Single-char app aliases require explicit MentionedSlugs (not free-text query) to avoid false positives.
+	xAliases := map[string]struct{}{"x": {}}
+	if AppIsMentioned(" use x ", nil, xAliases) {
+		t.Fatalf("single-char alias should not match free-text query")
+	}
+	if !AppIsMentioned(" ", map[string]struct{}{"x": {}}, xAliases) {
+		t.Fatalf("single-char alias should match explicitSlugs")
 	}
 }

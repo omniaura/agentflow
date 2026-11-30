@@ -163,6 +163,47 @@ func TestLedgerReadDedupInvalidatedByMutation(t *testing.T) {
 	if r4.Blocked {
 		t.Fatalf("non-cacheable read unexpectedly blocked")
 	}
+
+	// Late read started before a mutation must not overwrite or delete a newer cache entry.
+	l2 := NewLedger()
+	staleRead := l2.Begin("get_doc", `{"id":"1"}`, true)
+	w2 := l2.Begin("update_doc", `{"id":"1"}`, false)
+	l2.Finish(w2, StateCompleted, false)
+	freshRead := l2.Begin("get_doc", `{"id":"1"}`, true)
+	l2.Finish(freshRead, StateCompleted, true)
+	// Stale read finishes last (even as non-cacheable); fresh cache entry must remain valid.
+	l2.Finish(staleRead, StateCompleted, false)
+	dedupRead := l2.Begin("get_doc", `{"id":"1"}`, true)
+	if !dedupRead.Blocked {
+		t.Fatalf("fresh read cache entry was invalidated by stale read completion")
+	}
+}
+
+func TestLedgerCompletedReadDoesNotBlockFirstWrite(t *testing.T) {
+	l := NewLedger()
+
+	r := l.Begin("sync", `{}`, true)
+	if r.Blocked {
+		t.Fatalf("first read unexpectedly blocked")
+	}
+	l.Finish(r, StateCompleted, true)
+
+	// First write with identical name/args must not be blocked by the earlier read.
+	w := l.Begin("sync", `{}`, false)
+	if w.Blocked {
+		t.Fatalf("first write was blocked by earlier completed read: %s", w.Note)
+	}
+	l.Finish(w, StateCompleted, false)
+	if l.Changes() != 1 {
+		t.Fatalf("Changes = %d, want 1", l.Changes())
+	}
+
+	// Subsequent identical write in a new round is now blocked.
+	l.NextRound()
+	w2 := l.Begin("sync", `{}`, false)
+	if !w2.Blocked {
+		t.Fatalf("second write should be blocked after first write completed")
+	}
 }
 
 func TestLedgerConcurrentInFlightWriteBlocking(t *testing.T) {
@@ -210,6 +251,7 @@ func TestClassifyErrorAndHelpers(t *testing.T) {
 		{"outcome_unknown", stubOutcomeUnknownErr{"ambiguous"}, StateDeliveryUnknown},
 		{"invalid_args", &InvalidArgumentsError{Reason: ReasonMalformedJSON, Message: "bad"}, StateNotDelivered},
 		{"args_err", &ArgsError{Tool: "t", Msg: "bad"}, StateNotDelivered},
+		{"typed_nil_args_err", (*ArgsError)(nil), StateNotDelivered},
 		{"output_decode_err", &ArgsError{Tool: "t", What: "output", Msg: "bad output"}, StateDeliveredFailed},
 		{"tool_reported", stubToolReportedErr{"400"}, StateDeliveredFailed},
 		{"http_502", stubStatusErr{http.StatusBadGateway, "502"}, StateDeliveryUnknown},
@@ -242,6 +284,15 @@ func TestClassifyErrorAndHelpers(t *testing.T) {
 	if got := ClassifyErrorText("HTTP status 504 gateway timeout"); got != StateDeliveryUnknown {
 		t.Fatalf("ClassifyErrorText 504 = %q, want delivery_unknown", got)
 	}
+	if got := ClassifyErrorText("HTTP status 507"); got != StateDeliveryUnknown {
+		t.Fatalf("ClassifyErrorText 507 = %q, want delivery_unknown", got)
+	}
+	if got := ClassifyErrorText("HTTP status 501"); got != StateDeliveredFailed {
+		t.Fatalf("ClassifyErrorText 501 = %q, want delivered_failed", got)
+	}
+	if got := ClassifyErrorText("HTTP status 5001"); got != StateDeliveredFailed {
+		t.Fatalf("ClassifyErrorText 5001 = %q, want delivered_failed", got)
+	}
 	if got := ClassifyErrorText("permission denied"); got != StateDeliveredFailed {
 		t.Fatalf("ClassifyErrorText 403 = %q, want delivered_failed", got)
 	}
@@ -249,8 +300,23 @@ func TestClassifyErrorAndHelpers(t *testing.T) {
 	if msg, ok := ResultErrorMessage(`{"error":"bad input"}`); !ok || msg != "bad input" {
 		t.Fatalf("ResultErrorMessage string = (%q, %v)", msg, ok)
 	}
+	if msg, ok := ResultErrorMessage(`{"message":{"locale":"en"},"error":"write failed"}`); !ok || msg != "write failed" {
+		t.Fatalf("ResultErrorMessage non-string message = (%q, %v)", msg, ok)
+	}
 	if msg, ok := ResultErrorMessage(`{"error":{"message":"nested fail"}}`); !ok || msg != "nested fail" {
 		t.Fatalf("ResultErrorMessage object = (%q, %v)", msg, ok)
+	}
+	if msg, ok := ResultErrorMessage(`{"error":{"code":"E_CONFLICT"}}`); !ok || !strings.Contains(msg, "E_CONFLICT") {
+		t.Fatalf("ResultErrorMessage object without message = (%q, %v)", msg, ok)
+	}
+	if msg, ok := ResultErrorMessage(`{"error":["rate_limited"]}`); !ok || !strings.Contains(msg, "rate_limited") {
+		t.Fatalf("ResultErrorMessage array without message = (%q, %v)", msg, ok)
+	}
+	if _, ok := ResultErrorMessage(`{"error":{ }}`); ok {
+		t.Fatalf("ResultErrorMessage empty whitespace object should be false")
+	}
+	if _, ok := ResultErrorMessage(`{"error":[ ]}`); ok {
+		t.Fatalf("ResultErrorMessage empty whitespace array should be false")
 	}
 	if _, ok := ResultErrorMessage(`{"ok":true}`); ok {
 		t.Fatalf("ResultErrorMessage ok should be false")
