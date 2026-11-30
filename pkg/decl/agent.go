@@ -12,6 +12,7 @@ import (
 var AgentDirectives = []string{
 	".system", ".tools", ".maxturns", ".maxcalls", ".returns", ".serve",
 	".loopbreak", ".omittools", ".watchdog", ".compact", ".budget", ".proactive", ".recover",
+	".workspace", ".maxtasks",
 }
 
 // Agent is a parsed .agent section: a tool-calling loop over the file's
@@ -70,6 +71,16 @@ type Agent struct {
 	// Recover, from .recover, enables one-shot emergency compaction and
 	// provider context-overflow recovery.
 	Recover bool
+	// Workspace, from .workspace [max_bytes [max_files]], gives each run a
+	// workspace: an in-memory one bounded by WorkspaceBytes and
+	// WorkspaceFiles (0 for afvfs's defaults) unless the host supplies its
+	// own. Its subagents run as tasks with folders in it.
+	Workspace      bool
+	WorkspaceBytes int64
+	WorkspaceFiles int
+	// MaxTasks, from .maxtasks, is how many subagent tasks of one turn run
+	// at once.
+	MaxTasks int
 	// Returns names the .output the final answer must be, or "" for text.
 	Returns string
 	// ServeMethod and ServePath are the HTTP route of .serve, if any.
@@ -223,6 +234,33 @@ func ParseAgent(src []byte, start, end int) (*Agent, error) {
 			a.ProactiveStartRatio = startRatio
 			a.ProactiveBlockingRatio = blockRatio
 			a.ProactiveMinYield = minYield
+		case hasDirective(b, ".workspace"):
+			fields := strings.Fields(strings.TrimPrefix(l, ".workspace"))
+			if len(fields) > 2 {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".workspace takes an optional size and file count, such as .workspace 4MiB 256; got %q", strings.TrimSpace(strings.TrimPrefix(l, ".workspace")))}
+			}
+			a.Workspace = true
+			if len(fields) > 0 {
+				n, err := parseSize(fields[0])
+				if err != nil {
+					return nil, &Error{Offset: off, Msg: fmt.Sprintf(".workspace size must be a positive number of bytes, such as 4MiB or 512KiB; got %q", fields[0])}
+				}
+				a.WorkspaceBytes = n
+			}
+			if len(fields) > 1 {
+				n, err := strconv.Atoi(fields[1])
+				if err != nil || n < 1 {
+					return nil, &Error{Offset: off, Msg: fmt.Sprintf(".workspace file count must be a positive integer, got %q", fields[1])}
+				}
+				a.WorkspaceFiles = n
+			}
+		case hasDirective(b, ".maxtasks"):
+			v := strings.TrimSpace(strings.TrimPrefix(l, ".maxtasks"))
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".maxtasks needs a positive integer, got %q", v)}
+			}
+			a.MaxTasks = n
 		case hasDirective(b, ".recover"):
 			if rest := strings.TrimSpace(strings.TrimPrefix(l, ".recover")); rest != "" {
 				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".recover takes no arguments, got %q", rest)}
@@ -234,4 +272,25 @@ func ParseAgent(src []byte, start, end int) (*Agent, error) {
 	}
 	a.Description = strings.TrimRight(trimLeadingBlankLines(strings.Join(desc, "\n")), " \t\n")
 	return a, nil
+}
+
+// parseSize reads a byte size: a positive integer with an optional KiB or
+// MiB suffix (K, KB, M and MB mean the same).
+func parseSize(v string) (int64, error) {
+	mult := int64(1)
+	upper := strings.ToUpper(v)
+	for _, u := range []struct {
+		suffix string
+		mult   int64
+	}{{"KIB", 1 << 10}, {"MIB", 1 << 20}, {"KB", 1 << 10}, {"MB", 1 << 20}, {"K", 1 << 10}, {"M", 1 << 20}, {"B", 1}} {
+		if strings.HasSuffix(upper, u.suffix) {
+			upper, mult = strings.TrimSuffix(upper, u.suffix), u.mult
+			break
+		}
+	}
+	n, err := strconv.ParseInt(upper, 10, 64)
+	if err != nil || n < 1 || n > math.MaxInt64/mult {
+		return 0, fmt.Errorf("invalid size %q", v)
+	}
+	return n * mult, nil
 }

@@ -180,3 +180,48 @@ func TestGenAgentRuntimeDirectives(t *testing.T) {
 		}
 	}
 }
+
+func TestGenSubagentTasks(t *testing.T) {
+	src := ".title Boss\nHand work out.\n\n.title Executor\nTools you can call:\n<!tools>\n\n.tool run_code\n.param code The program.\n\nRuns code.\n\n.agent worker\n.system Executor\n.tools run_code\n\nDoes one task.\n\n.agent boss\n.system Boss\n.tools worker, read_file, list_files\n.workspace 4MiB 256\n.maxtasks 3\n\nRuns tasks.\n"
+	code, err := genAgentFile(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		// The executor prompt ends with the tools, byte for byte.
+		"b.WriteString(\"Tools you can call:\\n\")\n\tb.WriteString(input.Tools)\n\treturn b.String()",
+		"func (a *WorkerAgent) AsToolWith(build func(ctx context.Context, task string, tools []afagent.ToolSpec) (*Executor, error)) func(ctx context.Context, task string) (string, error) {",
+		"func (a *WorkerAgent) ResumeTask(ctx context.Context, ti *afagent.TaskInterrupt, messages []afagent.Message) (afagent.Message, error) {",
+		"SelectTools func(ctx context.Context, task string, available []afagent.ToolSpec) ([]afagent.ToolSpec, error)",
+		"HideSelectedTools bool",
+		"Workspace afvfs.FS",
+		"MaxTasks int",
+		"var bossTaskWorker = aftool.TaskWithInputs(WorkerAgentTool)",
+		"{Name: bossTaskWorker.Name, Description: bossTaskWorker.Description, Schema: bossTaskWorker.Schema},",
+		"ws = afvfs.NewMemory(afvfs.Limits{MaxTotalBytes: 4194304, MaxFiles: 256})",
+		"if ctx, err = afagent.WithWorkspace(ctx, ws, bossTaskWorker.Name); err != nil {",
+		"maxTasks = 3",
+		"ConcurrentLimit: maxTasks,",
+		"return afagent.DispatchTask(ctx, call, bossTaskWorker.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, a.Worker)",
+		"return afvfs.ReadTool(ctx, args.Path, args.Offset, args.Limit)",
+		"return afvfs.ListTool(ctx, args.Path)",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	// The worker has no workspace of its own, so its tool keeps the plain
+	// task schema, and it takes no MaxTasks.
+	worker := code[strings.Index(code, "type WorkerAgent struct"):strings.Index(code, "var WorkerAgentTools")]
+	if strings.Contains(worker, "MaxTasks int") || strings.Contains(worker, "Workspace afvfs.FS") {
+		t.Errorf("worker got orchestrator fields:\n%s", worker)
+	}
+	// Without a workspace, a subagent tool keeps the plain task schema.
+	plain, err := genAgentFile(t, ".title A\nHi.\n\n.agent x\n.tools y\n\nDoes x.\n\n.agent y\n\nDoes y.\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain, "TaskWithInputs") || strings.Contains(plain, "afvfs") || !strings.Contains(plain, "{Name: YAgentTool.Name,") {
+		t.Errorf("an agent without a workspace changed its subagent's tool:\n%s", plain)
+	}
+}

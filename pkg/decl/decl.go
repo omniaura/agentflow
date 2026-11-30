@@ -72,11 +72,17 @@ type Param struct {
 
 // Builtins are the tools an agent's .tools may name without declaring
 // them, unless the package declares a tool or agent of the same name:
-// send_message and list_agents, for messaging the owner's other agents.
+// send_message and list_agents, for messaging the owner's other agents,
+// and read_file and list_files, for reading the run's workspace.
 var Builtins = map[string]*Tool{
 	"send_message": {Name: "send_message", Builtin: true, Description: "Send a message to another agent."},
 	"list_agents":  {Name: "list_agents", Builtin: true, Description: "List the agents you can message."},
+	"read_file":    {Name: "read_file", Builtin: true, Description: "Read part of a file in the run's workspace, such as a task's result.md."},
+	"list_files":   {Name: "list_files", Builtin: true, Description: "List the files in the run's workspace."},
 }
+
+// WorkspaceBuiltins are the built-in tools that read the run's workspace.
+var WorkspaceBuiltins = []string{"read_file", "list_files"}
 
 // Tool is a parsed .tool section.
 type Tool struct {

@@ -206,6 +206,13 @@ Answers customer questions about their orders.
   it with a `task` string; set the generated field (`Tracker`) to `(&TrackerAgent{...}).AsTool(system)`.
   The subagent sees only the task, so its description should say what to put in one. Don't
   hand-write a "spawn_sub_agent" tool and its dispatch.
+- Parallel subagent tasks with shared files: `.workspace [size [files]]` and `.maxtasks n` on the
+  orchestrator, plus the built-ins `read_file` and `list_files` in its `.tools`. Each task gets
+  `/tasks/<n>/` (task.md, result.md, its files) and the orchestrator a JSON envelope (status,
+  answer excerpt, files, tools_used). Pick a task's tools with the subagent's `SelectTools`
+  (`HideSelectedTools` for code-mode tools), build its prompt per task with `AsToolWith`, and
+  resume a `*afagent.TaskInterrupt` (an approval inside a task) with `ResumeTask`, `afagent.Answer`
+  and the orchestrator's `Run`. Don't hand-write fan-out goroutines, task folders or result JSON.
 - `BeforeTurn func(ctx, turn, messages) ([]Message, error)` on a generated agent replaces the
   conversation before each model call: compaction and context-budget checks go there, not in a
   hand-written loop.

@@ -251,6 +251,14 @@ type NotesTools interface {
 type NotesAgent struct {
 	Model afagent.Model
 	Tools NotesTools
+	// SelectTools, when set, picks the tools of each run as another agent's
+	// task (AsTool) from AdditionalTools, such as the ones most relevant to
+	// the task. Calls to tools it left out are refused.
+	SelectTools func(ctx context.Context, task string, available []afagent.ToolSpec) ([]afagent.ToolSpec, error)
+	// HideSelectedTools keeps a task's selected tools out of the model's tool
+	// list: they reach only the prompt builder (AsToolWith) and
+	// afagent.TaskFromContext, for a code tool to call.
+	HideSelectedTools bool
 	// MaxTurns bounds the model calls of a run; 0 or less means 6.
 	MaxTurns int
 	// MaxToolCalls bounds the tool calls of a run; once they have run, the
@@ -271,6 +279,8 @@ type NotesAgent struct {
 	// ValidateToolCall checks each call before dispatch and MaxToolCalls.
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
+	// Run as a task, a loop ends the task as failed, and 0 means
+	// afagent.DefaultTaskLoopBreak; a negative value turns it off.
 	MaxConsecutiveToolCalls int
 	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
 	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
@@ -289,8 +299,8 @@ type NotesAgent struct {
 	// Names must be unique; DispatchAdditional must enforce the host's gate.
 	AdditionalTools    []afagent.ToolSpec
 	DispatchAdditional func(context.Context, afagent.ToolCall) (string, error)
-	// OnEvent, when set, sees each model response and tool call. With
-	// Concurrency above 1 it is called concurrently.
+	// OnEvent, when set, sees each model response and tool call. When calls
+	// run at once (Concurrency or MaxTasks above 1) it is called concurrently.
 	OnEvent func(afagent.Event)
 	// BeforeTurn, when set, may replace the conversation before each model
 	// call: to compact a long one, or add messages that arrived meanwhile.
@@ -307,6 +317,9 @@ type NotesAgent struct {
 	LastTurnMessage  string
 	ToolLimitMessage string
 	ToolLimitResult  string
+	// taskRun marks a run as another agent's task: a repeated tool call
+	// ends it as failed.
+	taskRun bool
 	// Output and CheckOutput supply a run-specific output contract. The host
 	// validates the answer in CheckOutput; a schema alone is only a request.
 	Output      *afagent.OutputSpec
@@ -325,11 +338,20 @@ var NotesAgentTools = []afagent.ToolSpec{
 // Run continues the conversation in messages until the model answers
 // without calling a tool, and returns the answer and the conversation.
 func (a *NotesAgent) Run(ctx context.Context, system *NotesAssistant, messages ...afagent.Message) (afagent.Result, error) {
+	return a.run(ctx, system.String(), messages)
+}
+
+// run runs the agent with a rendered system prompt.
+func (a *NotesAgent) run(ctx context.Context, system string, messages []afagent.Message) (afagent.Result, error) {
 	maxTurns := a.MaxTurns
 	if maxTurns <= 0 {
 		maxTurns = 6
 	}
 	maxToolCalls := a.MaxToolCalls
+	maxConsecutive := a.MaxConsecutiveToolCalls
+	if a.taskRun && maxConsecutive == 0 {
+		maxConsecutive = afagent.DefaultTaskLoopBreak
+	}
 	catalog, err := afagent.PrepareTools(ctx, NotesAgentTools, a.AdditionalTools, a.Allow)
 	if err != nil {
 		return afagent.Result{}, err
@@ -339,7 +361,7 @@ func (a *NotesAgent) Run(ctx context.Context, system *NotesAssistant, messages .
 	}
 	loop := afagent.Loop{
 		Model:                    a.Model,
-		System:                   system.String(),
+		System:                   system,
 		Tools:                    catalog.Tools,
 		MaxTurns:                 maxTurns,
 		MaxToolCalls:             maxToolCalls,
@@ -349,7 +371,7 @@ func (a *NotesAgent) Run(ctx context.Context, system *NotesAssistant, messages .
 		CountToolCall:            a.CountToolCall,
 		FormatToolError:          a.FormatToolError,
 		ValidateToolCall:         a.ValidateToolCall,
-		MaxConsecutiveToolCalls:  a.MaxConsecutiveToolCalls,
+		MaxConsecutiveToolCalls:  maxConsecutive,
 		LoopBreakMessage:         a.LoopBreakMessage,
 		LoopBreakResult:          a.LoopBreakResult,
 		ToolsForTurn:             a.ToolsForTurn,
@@ -367,6 +389,7 @@ func (a *NotesAgent) Run(ctx context.Context, system *NotesAssistant, messages .
 			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
 		},
 		AnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,
+		StopOnLoopBreak:  a.taskRun,
 		Output:           a.Output,
 		Check:            a.CheckOutput,
 	}
@@ -420,23 +443,62 @@ var NotesAgentTool = &aftool.Def[aftool.Task]{
 	}},
 }
 
-// AsTool runs the agent as another agent's tool: each call runs it
-// with the task as the user's message, and returns its answer.
+// AsTool runs the agent as another agent's tool: each call runs it as a
+// task (afagent.RunSubtask) with the task as the user's message, and
+// returns its answer. In a caller with a workspace, the task
+// gets a folder and the caller an afagent.TaskEnvelope.
 func (a *NotesAgent) AsTool(system *NotesAssistant) func(ctx context.Context, task string) (string, error) {
+	return a.AsToolWith(func(context.Context, string, []afagent.ToolSpec) (*NotesAssistant, error) { return system, nil })
+}
+
+// AsToolWith is AsTool with the system prompt built for each task, from
+// the task and the tools SelectTools picked for it, such as to list their
+// signatures. The prompt renders exactly as its template is written.
+func (a *NotesAgent) AsToolWith(build func(ctx context.Context, task string, tools []afagent.ToolSpec) (*NotesAssistant, error)) func(ctx context.Context, task string) (string, error) {
 	return func(ctx context.Context, task string) (string, error) {
-		ctx, err := afagent.Nest(ctx)
-		if err != nil {
-			return "", err
-		}
-		res, err := a.Run(ctx, system, afagent.Message{Role: afagent.User, Content: task})
-		if err != nil {
-			return "", err
-		}
-		if res.StopReason != "" {
-			return "", fmt.Errorf("agent stopped: %s", res.StopReason)
-		}
-		return res.Final, nil
+		return afagent.RunSubtask(ctx, a.subtask(task, func(ctx context.Context, task string, tools []afagent.ToolSpec) (string, error) {
+			system, err := build(ctx, task, tools)
+			if err != nil {
+				return "", err
+			}
+			if system == nil {
+				return "", errors.New("the notes agent has no system prompt for the task")
+			}
+			return system.String(), nil
+		}))
 	}
+}
+
+// ResumeTask continues a task of this agent that ti interrupted, such as
+// for an approval, once the host has answered its pending calls: messages
+// is ti.Messages with their results (afagent.Answer). It reuses the task's
+// system prompt, tools and folder, and returns the tool message that
+// answers ti.Call in the calling agent's conversation.
+func (a *NotesAgent) ResumeTask(ctx context.Context, ti *afagent.TaskInterrupt, messages []afagent.Message) (afagent.Message, error) {
+	return afagent.ResumeSubtask(ctx, a.subtask("", nil), ti, messages)
+}
+
+func (a *NotesAgent) subtask(task string, system func(ctx context.Context, task string, tools []afagent.ToolSpec) (string, error)) afagent.Subtask {
+	return afagent.Subtask{
+		Agent:        NotesAgentTool.Name,
+		Task:         task,
+		Available:    a.AdditionalTools,
+		Allow:        a.Allow,
+		Select:       a.SelectTools,
+		HideSelected: a.HideSelectedTools,
+		Dispatch:     a.DispatchAdditional,
+		System:       system,
+		Run:          a.runTask,
+	}
+}
+
+// runTask runs the agent as a task, offering tools besides its own.
+func (a *NotesAgent) runTask(ctx context.Context, system string, tools []afagent.ToolSpec, messages []afagent.Message) (afagent.Result, string, error) {
+	agent := *a
+	agent.AdditionalTools = tools
+	agent.taskRun = true
+	res, err := agent.run(ctx, system, messages)
+	return res, res.Final, err
 }
 
 // ForThread runs the agent as a thread's agent: it is an afthread.Agent,

@@ -669,7 +669,7 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 		}
 	}
 	// The built-ins, unless the package names something so.
-	for _, name := range []string{"send_message", "list_agents"} {
+	for _, name := range []string{"send_message", "list_agents", "read_file", "list_files"} {
 		add(name, decl.Builtins[name].Description, "built-in tool")
 	}
 	return items
@@ -720,6 +720,8 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 		add(".budget", "enable pre-turn context budgeting: .budget <compact_ratio> <synthesis_ratio>")
 		add(".proactive", "enable background snapshot folding: .proactive <start> <blocking> [min_yield]")
 		add(".recover", "enable one-shot emergency compaction and provider context-overflow recovery")
+		add(".workspace", "share a bounded workspace with its subagent tasks, each in /tasks/<n>/: .workspace [max_bytes [max_files]] (e.g. 4MiB 256)")
+		add(".maxtasks", "run up to N subagent tasks of a turn at once")
 		add(".returns", "the .output its final answer must be (default: text)")
 		add(".serve", "serve it over HTTP: .serve POST /path")
 	case ".output":
@@ -827,6 +829,8 @@ func (d *Document) SectionHover(pos Position) string {
 	}
 	var b strings.Builder
 	switch s := sec.(type) {
+	case *decl.Agent:
+		d.agentHover(&b, s)
 	case *decl.Tool:
 		what := "tool"
 		if s.Output {
@@ -922,4 +926,59 @@ func (d *Document) SectionHover(pos Position) string {
 		}
 	}
 	return b.String()
+}
+
+// agentHover describes an agent: its tools, which of them run as subagent
+// tasks, and its workspace.
+func (d *Document) agentHover(b *strings.Builder, a *decl.Agent) {
+	fmt.Fprintf(b, "**agent %s**\n\n", a.Name)
+	if l := strings.TrimSpace(a.Description); l != "" {
+		first, _, _ := strings.Cut(l, "\n")
+		b.WriteString(first + "\n\n")
+	}
+	if a.Tools == nil {
+		b.WriteString("- tools: every tool in this file\n")
+	} else if f, err := decl.Parse(d.Content); err == nil {
+		var siblings []ast.SiblingTool
+		if p := d.path(); p != "" {
+			siblings = ast.SiblingToolsRead(p, d.readSibling)
+		}
+		var tools, tasks []string
+		for _, name := range a.Tools {
+			t, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, name)
+			switch {
+			case err != nil:
+				tools = append(tools, "`"+name+"` (unknown)")
+			case sub != nil:
+				tasks = append(tasks, "`"+name+"`")
+			case t.Builtin:
+				tools = append(tools, "`"+name+"` (built-in)")
+			default:
+				tools = append(tools, "`"+name+"`")
+			}
+		}
+		if len(tools) > 0 {
+			fmt.Fprintf(b, "- tools: %s\n", strings.Join(tools, ", "))
+		}
+		if len(tasks) > 0 {
+			fmt.Fprintf(b, "- subagents, run as tasks: %s\n", strings.Join(tasks, ", "))
+		}
+	}
+	if a.Workspace {
+		limits := "default limits"
+		if a.WorkspaceBytes > 0 || a.WorkspaceFiles > 0 {
+			var parts []string
+			if a.WorkspaceBytes > 0 {
+				parts = append(parts, fmt.Sprintf("%d bytes", a.WorkspaceBytes))
+			}
+			if a.WorkspaceFiles > 0 {
+				parts = append(parts, fmt.Sprintf("%d files", a.WorkspaceFiles))
+			}
+			limits = strings.Join(parts, ", ")
+		}
+		fmt.Fprintf(b, "- workspace: in memory unless the host sets `Workspace` (%s); each task gets `/tasks/<n>/`\n", limits)
+	}
+	if a.MaxTasks > 0 {
+		fmt.Fprintf(b, "- at most %d tasks at once\n", a.MaxTasks)
+	}
 }

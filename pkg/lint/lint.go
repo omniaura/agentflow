@@ -161,15 +161,16 @@ func (l *linter) checkAgent(a *decl.Agent) {
 		off := l.directiveOffset(a, ".returns")
 		l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agent %s: no output %s in this file (%s)", a.Name, a.Returns, have))
 	}
-	if a.Tools == nil {
-		return
-	}
 	// .tools may name tools of the other .af files of the package.
-	siblings := ast.SiblingToolsRead(l.name, l.read)
-	cycled := false
+	var siblings []ast.SiblingTool
+	if a.Tools != nil {
+		siblings = ast.SiblingToolsRead(l.name, l.read)
+	}
+	cycled, subagents := false, false
 	for _, name := range a.Tools {
 		off := l.directiveOffset(a, ".tools")
 		_, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, name)
+		subagents = subagents || sub != nil
 		switch {
 		case err != nil:
 			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agent %s: %v", a.Name, err))
@@ -184,6 +185,10 @@ func (l *linter) checkAgent(a *decl.Agent) {
 				l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agents call each other in a cycle (%s), which could delegate without end", strings.Join(cycle, " → ")))
 			}
 		}
+	}
+	if a.MaxTasks > 0 && !subagents {
+		off := l.directiveOffset(a, ".maxtasks")
+		l.add(token.T{Start: off, End: off}, SeverityWarning, "AF013", fmt.Sprintf("agent %s: .maxtasks has no effect: its .tools name no agent to run as a task", a.Name))
 	}
 }
 
