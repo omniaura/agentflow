@@ -772,8 +772,76 @@ func isIdentByte(c byte) bool {
 	return c == '_' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
 }
 
+// schemaTypeMismatch describes how the .schema property prop, at path,
+// lets the model send a value the .param p doesn't decode, or returns "".
+// array is whether prop stands for p's array rather than one element, and
+// nullable whether null decodes (an optional property). A property without
+// "type" isn't checked.
+func schemaTypeMismatch(p *Param, prop json.RawMessage, path string, array, nullable bool) string {
+	var s struct {
+		Type       json.RawMessage            `json:"type"`
+		Items      json.RawMessage            `json:"items"`
+		Properties map[string]json.RawMessage `json:"properties"`
+		Enum       []json.RawMessage          `json:"enum"`
+	}
+	if json.Unmarshal(prop, &s) != nil {
+		return path + ": a property's schema must be a JSON object"
+	}
+	var types []string
+	if len(s.Type) > 0 {
+		var one string
+		if json.Unmarshal(s.Type, &one) == nil {
+			types = []string{one}
+		} else if json.Unmarshal(s.Type, &types) != nil {
+			return path + `: "type" must be a string or a list of strings`
+		}
+	}
+	want := map[Kind][]string{
+		String: {"string"}, Enum: {"string"}, Int: {"integer"}, Float: {"number", "integer"},
+		Bool: {"boolean"}, Object: {"object"},
+	}[p.Type.Kind]
+	if array {
+		want = []string{"array"}
+	}
+	for _, t := range types {
+		switch {
+		case p.Type.Kind == Any && !array:
+		case t == "null" && nullable:
+		case !slices.Contains(want, t):
+			declared := map[Kind]string{String: "string", Enum: "enum", Int: "int", Float: "float", Bool: "bool", Object: "object", Any: "any"}[p.Type.Kind]
+			if array {
+				declared = "[]" + declared
+			}
+			return fmt.Sprintf("%s is %s in .param, but its schema has type %q", path, declared, t)
+		}
+	}
+	if array {
+		if len(s.Items) == 0 {
+			return ""
+		}
+		return schemaTypeMismatch(p, s.Items, path+"[]", false, false)
+	}
+	if p.Type.Kind == Enum {
+		for _, v := range s.Enum {
+			var str string
+			if json.Unmarshal(v, &str) != nil || !slices.Contains(p.Type.Enum, str) {
+				return fmt.Sprintf("%s: enum value %s is not in .param's enum", path, v)
+			}
+		}
+	}
+	for _, c := range p.Children {
+		if cp, ok := s.Properties[c.Name]; ok {
+			if msg := schemaTypeMismatch(c, cp, path+"."+c.Name, c.Type.Array, c.Optional); msg != "" {
+				return msg
+			}
+		}
+	}
+	return ""
+}
+
 // checkSchema reports a .schema whose properties or required list don't
-// match the .param lines, which decode and check the arguments.
+// match the .param lines, which decode and check the arguments, or whose
+// property types let the model send what they don't decode.
 func (t *Tool) checkSchema() error {
 	var schema struct {
 		Type       string                     `json:"type"`
@@ -795,8 +863,12 @@ func (t *Tool) checkSchema() error {
 		if !p.Optional {
 			required = append(required, p.Name)
 		}
-		if _, ok := schema.Properties[p.Name]; !ok {
+		prop, ok := schema.Properties[p.Name]
+		if !ok {
 			return fail(fmt.Sprintf("parameter %s is not in its properties", p.Name))
+		}
+		if msg := schemaTypeMismatch(p, prop, p.Name, p.Type.Array, p.Optional); msg != "" {
+			return fail(msg)
 		}
 	}
 	for name := range schema.Properties {

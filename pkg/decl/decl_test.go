@@ -288,6 +288,11 @@ func TestParseToolSchema(t *testing.T) {
 		{"extra property", ".tool t\n.schema {\"type\":\"object\",\"properties\":{\"a\":{}}}\n", "property a has no .param line"},
 		{"required differs", ".tool t\n.param a\n.schema {\"type\":\"object\",\"properties\":{\"a\":{}}}\n", "required is [], but the required .param lines are [a]"},
 		{"not an object type", ".tool t\n.schema {\"type\":\"string\"}\n", `"type" must be "object"`},
+		{"type differs", ".tool t\n.param count int\n.schema {\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"string\"}},\"required\":[\"count\"]}\n", `count is int in .param, but its schema has type "string"`},
+		{"array differs", ".tool t\n.param ids []int\n.schema {\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"ids\"]}\n", `ids[] is int in .param, but its schema has type "string"`},
+		{"not an array", ".tool t\n.param ids []int\n.schema {\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"integer\"}},\"required\":[\"ids\"]}\n", `ids is []int in .param, but its schema has type "integer"`},
+		{"null for a required param", ".tool t\n.param a\n.schema {\"type\":\"object\",\"properties\":{\"a\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"a\"]}\n", `a is string in .param, but its schema has type "null"`},
+		{"enum value", ".tool t\n.param mode enum(a, b)\n.schema {\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"a\",\"c\"]}},\"required\":[\"mode\"]}\n", `mode: enum value "c" is not in .param's enum`},
 		{"twice", ".tool t\n.schema {\"type\":\"object\"}\n.schema {\"type\":\"object\"}\n", "only one .schema"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -297,6 +302,19 @@ func TestParseToolSchema(t *testing.T) {
 				t.Fatalf("got %v, want %q", err, tt.msg)
 			}
 		})
+	}
+	// Schemas the .param lines decode: a nullable optional, an integer for
+	// a float, an untyped property, an object's typed properties, and a
+	// narrower enum.
+	ok := ".tool t\n.param n float\n.param note? string\n.param raw any\n.param opts object\n.param opts.limit int\n.param mode enum(a, b)\n" +
+		".schema {\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"},\"note\":{\"type\":[\"string\",\"null\"]},\"raw\":{\"type\":\"array\"}," +
+		"\"opts\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}},\"mode\":{\"enum\":[\"a\"]}},\"required\":[\"n\",\"raw\",\"opts\",\"mode\"]}\n"
+	if _, err := Parse([]byte(ok)); err != nil {
+		t.Fatalf("compatible schema: %v", err)
+	}
+	bad := strings.Replace(ok, `"limit":{"type":"integer"}`, `"limit":{"type":"string"}`, 1)
+	if _, err := Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), `opts.limit is int in .param, but its schema has type "string"`) {
+		t.Fatalf("nested mismatch: %v", err)
 	}
 }
 

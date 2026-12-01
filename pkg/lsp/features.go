@@ -668,8 +668,13 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 			add(sib.Name(), description, kind+" in "+filepath.Base(sib.Path))
 		}
 	}
-	// The built-ins, unless the package names something so.
-	for _, name := range []string{"send_message", "list_agents", "read_file", "list_files"} {
+	// The built-ins, unless the package names something so. A toolset has
+	// no agent Messenger, so it may list only the workspace ones.
+	builtins := []string{"send_message", "list_agents", "read_file", "list_files"}
+	if d.sectionDirectiveAt(off) == ".toolset" {
+		builtins = decl.WorkspaceBuiltins
+	}
+	for _, name := range builtins {
 		add(name, decl.Builtins[name].Description, "built-in tool")
 	}
 	return items

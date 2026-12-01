@@ -785,9 +785,9 @@ func genToolsets(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, impo
 			switch {
 			case r.sub != nil:
 				fmt.Fprintf(buf, "return afagent.DispatchTask(ctx, call, %s.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, d.%s)\n", d, camel(r.sub.Name))
-			case r.tool.Name == "read_file":
+			case r.tool.Builtin && r.tool.Name == "read_file":
 				buf.WriteString("return afvfs.ReadTool(ctx, args.Path, args.Offset, args.Limit)\n")
-			case r.tool.Name == "list_files":
+			case r.tool.Builtin && r.tool.Name == "list_files":
 				buf.WriteString("return afvfs.ListTool(ctx, args.Path)\n")
 			default:
 				fmt.Fprintf(buf, "if d.Tools == nil {\nreturn \"\", fmt.Errorf(\"the %s toolset's tools are not set up\")\n}\nreturn d.Tools.%s(ctx, args)\n", ts.Name, camel(r.tool.Name))

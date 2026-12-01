@@ -266,6 +266,15 @@ func TestGenToolsetAndVerbatimSchema(t *testing.T) {
 	if strings.Contains(code, "func DispatchFastCode(") {
 		t.Error("a toolset with subagents got the plain dispatch func")
 	}
+	// A declared tool named like a workspace built-in runs the declared
+	// implementation, not afvfs.
+	shadow, err := genAgentFile(t, ".tool read_file\n.param url\nFetches a URL.\n\n.toolset s\n.tools read_file\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(shadow, "afvfs.ReadTool") || !strings.Contains(shadow, "return d.Tools.ReadFile(ctx, args)") {
+		t.Errorf("a declared read_file is dispatched as the built-in:\n%s", shadow)
+	}
 	for _, tt := range []struct{ name, src, msg string }{
 		{"unknown tool", ".toolset s\n.tools nope\n", "toolset s: no tool or agent nope"},
 		{"messaging", ".toolset s\n.tools send_message\n", "toolset s: send_message needs an agent's Messenger"},

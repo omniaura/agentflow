@@ -655,6 +655,11 @@ func TestToolSchemaAndToolsetCompletions(t *testing.T) {
 	if got := labels(Position{Line: 12, Character: len(".tools run_code, ")}, ".tools run_code, "); !slices.Contains(got, "worker") || !slices.Contains(got, "read_file") || slices.Contains(got, "run_code") {
 		t.Fatalf("toolset .tools completions = %v", got)
 	}
+	// A toolset has no Messenger: lint and af gen reject the messaging
+	// built-ins there, so they aren't offered.
+	if got := labels(Position{Line: 12, Character: len(".tools run_code, ")}, ".tools run_code, "); slices.Contains(got, "send_message") || slices.Contains(got, "list_agents") {
+		t.Fatalf("toolset .tools completions offer messaging built-ins: %v", got)
+	}
 	hover := doc.SectionHover(at(t, doc, "fast_code", 0))
 	if !strings.Contains(hover, "**toolset fast_code**") || !strings.Contains(hover, "`FastCodeToolsetSpecs` and `FastCodeDispatcher`") {
 		t.Fatalf("hover:\n%s", hover)
