@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/omniaura/agentflow/runtime/afagent"
+	"github.com/omniaura/agentflow/runtime/aftool"
 	"github.com/omniaura/agentflow/runtime/afvfs"
 )
 
@@ -253,11 +254,12 @@ func TestOrchestratorFansOutTasks(t *testing.T) {
 		}
 		envs = append(envs, env)
 	}
-	if got := envs[0].JSON(); got != `{"task":1,"agent":"code_task","status":"done","answer":"Ana sent it; saved to sender.txt.","result":"/tasks/1/result.md","files":["/tasks/1/sender.txt"],"tools_used":[{"name":"run_code","ok":true}]}` {
+	if got := envs[0].JSON(); got != `{"task":1,"agent":"code_task","status":"done","answer":"Ana sent it; saved to sender.txt.","result":"/tasks/1/result.md","files":["/tasks/1/sender.txt"],"tools_used":[{"name":"run_code","ok":true},{"name":"mail_search","ok":true,"via":"run_code"}]}` {
 		t.Errorf("task 1 = %s", got)
 	}
-	// calendar's task called mail_search, which wasn't selected for it.
-	if got := envs[1].JSON(); got != `{"task":2,"agent":"code_task","status":"done","answer":"Standup at 10:00.","result":"/tasks/2/result.md","tools_used":[{"name":"run_code","ok":false,"error":"tool mail_search is not available in this task"},{"name":"run_code","ok":true}]}` {
+	// calendar's task called mail_search, which wasn't selected for it. The
+	// connected tools its programs called follow each run_code call.
+	if got := envs[1].JSON(); got != `{"task":2,"agent":"code_task","status":"done","answer":"Standup at 10:00.","result":"/tasks/2/result.md","tools_used":[{"name":"run_code","ok":false,"error":"tool mail_search is not available in this task"},{"name":"calendar_list","ok":true,"via":"run_code"},{"name":"mail_search","ok":false,"error":"tool mail_search is not available in this task","via":"run_code"},{"name":"run_code","ok":true},{"name":"calendar_list","ok":true,"via":"run_code"}]}` {
 		t.Errorf("task 2 = %s", got)
 	}
 	// read_file marks what the file holds as data.
@@ -417,5 +419,68 @@ func TestApprovalInsideATaskResumes(t *testing.T) {
 	}
 	if len(h.sent) != 1 {
 		t.Errorf("sent = %v", h.sent)
+	}
+}
+
+// run_code's schema is exactly as tasks.af writes it, and the fast_code
+// toolset gives a host loop its spec and dispatcher without an agent.
+func TestFastCodeToolset(t *testing.T) {
+	want := "{\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\",\n  \"description\": \"The program to run.\"}}, \"required\": [\"code\"]}"
+	if string(RunCodeTool.Schema) != want || len(FastCodeToolsetSpecs) != 1 || string(FastCodeToolsetSpecs[0].Schema) != want {
+		t.Fatalf("schema = %s", RunCodeTool.Schema)
+	}
+	ctx, _ := afagent.WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), nil)
+	out, err := DispatchFastCode(ctx, sandbox{}, code("c1", "write notes.txt hi"))
+	if err != nil || out != "" {
+		t.Fatalf("DispatchFastCode = %q, %v", out, err)
+	}
+	if _, err := DispatchFastCode(ctx, sandbox{}, afagent.ToolCall{Name: "mail_send"}); err == nil {
+		t.Fatal("dispatched a tool outside the toolset")
+	}
+}
+
+// A host with its own model loop runs the orchestrator's tool batch with
+// afagent.RunBatch: the same numbering, cap, envelopes and pause as a
+// generated orchestrator.
+func TestHostLoopRunsATaskBatch(t *testing.T) {
+	h := &host{}
+	m := &models{executor: map[string][]afagent.Message{
+		"List today's calendar events.": {
+			{ToolCalls: []afagent.ToolCall{code("c1", "call calendar_list {\"day\":\"today\"}")}},
+			{Content: "Standup at 10:00."},
+		},
+		"Send mail to ana saying thanks.": {
+			{ToolCalls: []afagent.ToolCall{code("c1", "call mail_send {\"to\":\"ana\",\"body\":\"thanks\"}")}},
+		},
+	}}
+	_, executor := setup(t, h, m)
+	codeTask := executor.AsToolWith(executorPrompt)
+	taskTool := aftool.TaskWithInputs(CodeTaskAgentTool)
+	history := []afagent.Message{{Role: afagent.User, Content: "Thank Ana and check my day."}}
+	ctx, err := afagent.WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), history, taskTool.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := afagent.RunBatch(ctx, afagent.Batch{
+		Turn:     1,
+		Calls:    []afagent.ToolCall{task("t1", "List today's calendar events."), task("t2", "Send mail to ana saying thanks.")},
+		TaskCall: func(c afagent.ToolCall) bool { return c.Name == taskTool.Name },
+		MaxTasks: 4,
+		Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
+			args, err := taskTool.Decode(call.Arguments)
+			if err != nil {
+				return "", err
+			}
+			return afagent.DispatchTask(ctx, call, taskTool.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, codeTask)
+		},
+	})
+	if res.Err != nil || !res.Paused || len(res.Results) != 2 {
+		t.Fatalf("batch = %+v", res)
+	}
+	var calendar, mail afagent.TaskEnvelope
+	_ = json.Unmarshal([]byte(res.Results[0].Content), &calendar)
+	_ = json.Unmarshal([]byte(res.Results[1].Content), &mail)
+	if calendar.Task != 1 || calendar.Status != afagent.TaskDone || mail.Task != 2 || mail.Status != afagent.TaskNeedsApproval {
+		t.Fatalf("results = %s / %s", res.Results[0].Content, res.Results[1].Content)
 	}
 }

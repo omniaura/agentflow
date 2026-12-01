@@ -269,3 +269,34 @@ func TestParseToolEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestParseToolSchemaAndToolset(t *testing.T) {
+	src := ".tool run_code\n.param code The program.\n.param lang? The language.\n.toolset fast_code\n.schema {\"type\": \"object\",\n  \"properties\": {\"code\": {\"type\": \"string\"}, \"lang\": {\"type\": \"string\"}},\n  \"required\": [\"code\"]}\nRuns code.\n"
+	f, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := f.Tools[0]
+	want := "{\"type\": \"object\",\n  \"properties\": {\"code\": {\"type\": \"string\"}, \"lang\": {\"type\": \"string\"}},\n  \"required\": [\"code\"]}"
+	if tool.Schema != want || tool.Toolset != "fast_code" || tool.Description != "Runs code." {
+		t.Fatalf("tool = %+v", tool)
+	}
+	for _, tt := range []struct{ name, src, msg string }{
+		{"not JSON", ".tool t\n.param a\n.schema {nope\n", ".schema needs a JSON object"},
+		{"not an object", ".tool t\n.schema [1]\n", ".schema needs a JSON object"},
+		{"missing a param", ".tool t\n.param a\n.param b\n.schema {\"type\":\"object\",\"properties\":{\"a\":{}},\"required\":[\"a\",\"b\"]}\n", "parameter b is not in its properties"},
+		{"extra property", ".tool t\n.schema {\"type\":\"object\",\"properties\":{\"a\":{}}}\n", "property a has no .param line"},
+		{"required differs", ".tool t\n.param a\n.schema {\"type\":\"object\",\"properties\":{\"a\":{}}}\n", "required is [], but the required .param lines are [a]"},
+		{"not an object type", ".tool t\n.schema {\"type\":\"string\"}\n", `"type" must be "object"`},
+		{"twice", ".tool t\n.schema {\"type\":\"object\"}\n.schema {\"type\":\"object\"}\n", "only one .schema"},
+		{"bad toolset", ".tool t\n.toolset no way\n", ".toolset needs a name"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(tt.src))
+			var de *Error
+			if !errors.As(err, &de) || !strings.Contains(de.Msg, tt.msg) {
+				t.Fatalf("got %v, want %q", err, tt.msg)
+			}
+		})
+	}
+}

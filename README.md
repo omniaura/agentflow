@@ -266,6 +266,25 @@ Parameters work like `<!variables>`: nothing is declared up front, and AgentFlow
 
 `af lint` warns (AF012) when a description starts with what looks like a misspelled type, such as `strng`.
 
+**A schema written by hand.** The generated schema lists properties in `.param` order and closes the object with `"additionalProperties": false`. When a model was trained on an exact schema, write it after `.schema`. The model sees it byte for byte, and it may run over the lines that follow until the JSON is whole. The `.param` lines still define the arguments' Go type and check each call, and `.schema` must name the same properties and required ones:
+
+```af
+.tool run_code
+.param code The program to run.
+.schema {"type": "object", "properties": {"code": {"type": "string",
+  "description": "The program to run."}}, "required": ["code"]}
+
+Run a program in the sandbox.
+```
+
+**Tools without an agent.** `.toolset name` in a tool's section puts it in a toolset, for a host that runs its own model loop. For `.toolset fast_code`, the generated code has three parts:
+
+- `FastCodeToolset`, an interface with a method per tool
+- `FastCodeToolsetSpecs`, the tools as `[]afagent.ToolSpec`
+- `DispatchFastCode(ctx, impl, call)`, which decodes a call's arguments with its tool's decoder and calls the method
+
+A toolset's tools live in one file.
+
 A section ends at the next `.title` or `.tool` line.
 
 **Generated Go:**
@@ -878,7 +897,7 @@ res, err := orchestrator.Run(ctx, &Orchestrator{}, userMessage)
 
 `AsToolWith` builds the system prompt for each task from the task and its selected tools. `AsTool(system)` uses one prompt for every task. A prompt renders exactly as its template is written: `Tools you can call:\n<!tools>` ends with the tools, with no trailing newline added.
 
-Inside the task, the code tool finds its task with `afagent.TaskFromContext(ctx)`. `task.Dispatch(ctx, call)` runs a selected tool through `DispatchAdditional` and refuses any other. `afvfs.FromContext(ctx)` is the task's view of the workspace:
+Inside the task, the code tool finds its task with `afagent.TaskFromContext(ctx)`. `task.Dispatch(ctx, call)` runs a selected tool through `DispatchAdditional` and refuses any other. The task's envelope lists each such call in `tools_used`, after the `run_code` call that made it, as `{"name":"mail_search","ok":true,"via":"run_code"}`. A code tool that runs tools another way reports them with `task.RecordToolUse(ctx, name, err)`. `afvfs.FromContext(ctx)` is the task's view of the workspace:
 
 ```go
 func (s *sandbox) RunCode(ctx context.Context, args RunCodeArgs) (string, error) {
@@ -922,6 +941,8 @@ A failed task is a failed tool result for that call only: its siblings' results 
 - When the user decides, the host runs or declines the call and starts a new turn with the outcome in the conversation. The orchestrator sees the envelope and can hand out a follow-up task.
 
 This holds even when the orchestrator's own `InterruptTool` would match the task's error: a task's result never interrupts its caller.
+
+To stop sibling tasks too, rather than let them spend turns on calls the host refuses, call `afagent.PauseRun(ctx, reason)` when the approval card appears. Every agent loop under that run's pause scope stops before its next model call, with `StopReason` `afagent.StopPaused`, and a task stopped this way is `interrupted`. Calls already running finish. `Loop.Run` and `RunBatch` make the scope, and a host with its own loop makes one per turn with `afagent.WithPause`.
 
 **Resuming a task mid-run.** With `ResumableTasks` set on the orchestrator, the task's call is left unanswered instead, and the orchestrator's run ends with an `*afagent.TaskInterrupt`. Its sibling tasks of that turn all run to their ends, finished or interrupted: none is canceled, and the orchestrator's calls after the tasks don't start. `afagent.TaskInterrupts(err)` returns each interrupted task. A `TaskInterrupt` carries:
 
@@ -972,7 +993,36 @@ Underneath, `afagent.Loop` has these pieces:
 - `CallFromContext`, for where a call sits in its batch
 - `StopOnLoopBreak`
 
-`afagent.WithWorkspace` starts a run's workspace. `afagent.DispatchTask`, `RunSubtask` and `ResumeSubtask` are what generated agents call, for wiring tasks by hand.
+`afagent.WithWorkspace` starts a run's workspace.
+
+**Hosts with their own model loop.** A host that runs its own tool batches gets the same tasks with `afagent.RunBatch`:
+
+- it numbers tasks in call order per batch
+- tasks run up to `MaxTasks` at once
+- results come back in call order
+- `BatchResult.Paused` says a task waits for approval
+
+```go
+ctx, _ := afagent.WithWorkspace(ctx, ws, history, "code_task") // per turn
+taskTool := aftool.TaskWithInputs(CodeTaskAgentTool)
+res := afagent.RunBatch(ctx, afagent.Batch{
+	Turn: turn, Calls: calls, MaxTasks: 4, Concurrency: 4,
+	TaskCall: func(c afagent.ToolCall) bool { return c.Name == taskTool.Name },
+	Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
+		if call.Name != taskTool.Name {
+			return runHostTool(ctx, call)
+		}
+		args, err := taskTool.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return afagent.DispatchTask(ctx, call, taskTool.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, codeTask)
+	},
+})
+// Append res.Results; if res.Paused, end the turn as awaiting approval.
+```
+
+`afagent.WithCall` gives a call its place in the batch for hosts that dispatch calls one at a time. `afagent.DispatchTask`, `RunSubtask` and `ResumeSubtask` are what generated agents call, for wiring tasks by hand.
 
 ### Retries, fallback and metering
 

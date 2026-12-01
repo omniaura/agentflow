@@ -35,7 +35,12 @@ func genTools(buf *bytes.Buffer, tools []*decl.Tool) (usesJSON bool) {
 		fmt.Fprintf(buf, "var %sTool = &aftool.Def[%s]{\n", name, args)
 		fmt.Fprintf(buf, "Name: %s,\n", strconv.Quote(t.Name))
 		fmt.Fprintf(buf, "Description: %s,\n", goString(t.Description))
-		fmt.Fprintf(buf, "Schema: []byte(%s),\n", goString(objectSchema(t.Params, "")))
+		schema := objectSchema(t.Params, "")
+		if t.Schema != "" {
+			// .schema: the model sees it exactly as written.
+			schema = t.Schema
+		}
+		fmt.Fprintf(buf, "Schema: []byte(%s),\n", goString(schema))
 		if t.MaxBytes > 0 {
 			fmt.Fprintf(buf, "MaxBytes: %d,\n", t.MaxBytes)
 		}

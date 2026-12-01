@@ -23,6 +23,9 @@ Tools you can call:
 
 .tool run_code
 .param code The program to run.
+.toolset fast_code
+.schema {"type": "object", "properties": {"code": {"type": "string",
+  "description": "The program to run."}}, "required": ["code"]}
 
 Run a program in the sandbox. The tools listed in the system prompt are
 functions it can call. Returns what it prints.

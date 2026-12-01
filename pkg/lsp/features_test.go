@@ -632,3 +632,14 @@ func TestSubagentTaskDirectives(t *testing.T) {
 		t.Fatalf("diagnostics = %+v", d)
 	}
 }
+
+func TestToolSchemaAndToolsetCompletions(t *testing.T) {
+	doc := mustOpenTestDocument(t, ".title A\nHi.\n\n.tool run_code\n.param code\n.\n")
+	var labels []string
+	for _, it := range doc.GetCompletionItems(Position{Line: 5, Character: 1}) {
+		labels = append(labels, it.Label)
+	}
+	if !slices.Contains(labels, ".schema") || !slices.Contains(labels, ".toolset") {
+		t.Fatalf("tool directive completions = %v", labels)
+	}
+}

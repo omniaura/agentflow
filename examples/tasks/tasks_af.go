@@ -25,10 +25,37 @@ var RunCodeTool = &aftool.Def[RunCodeArgs]{
 	Name: "run_code",
 	Description: `Run a program in the sandbox. The tools listed in the system prompt are
 functions it can call. Returns what it prints.`,
-	Schema: []byte(`{"type":"object","properties":{"code":{"type":"string","description":"The program to run."}},"required":["code"],"additionalProperties":false}`),
+	Schema: []byte(`{"type": "object", "properties": {"code": {"type": "string",
+  "description": "The program to run."}}, "required": ["code"]}`),
 	Shape: aftool.Shape{Kind: aftool.Object, Fields: []aftool.Field{
 		{Name: "code", Required: true, Shape: aftool.Shape{Kind: aftool.String}},
 	}},
+}
+
+// FastCodeToolset runs the tools of the fast_code toolset. Each method gets the
+// call's decoded arguments; its result or error goes back to the model.
+type FastCodeToolset interface {
+	// RunCode: Run a program in the sandbox. The tools listed in the system prompt are
+	RunCode(ctx context.Context, args RunCodeArgs) (string, error)
+}
+
+// FastCodeToolsetSpecs describes the tools of the fast_code toolset to a model.
+var FastCodeToolsetSpecs = []afagent.ToolSpec{
+	{Name: RunCodeTool.Name, Description: RunCodeTool.Description, Schema: RunCodeTool.Schema},
+}
+
+// DispatchFastCode runs call with tools if it calls a tool of the fast_code toolset:
+// it decodes the arguments with the tool's decoder and calls its method.
+func DispatchFastCode(ctx context.Context, tools FastCodeToolset, call afagent.ToolCall) (string, error) {
+	switch call.Name {
+	case RunCodeTool.Name:
+		args, err := RunCodeTool.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return tools.RunCode(ctx, args)
+	}
+	return "", fmt.Errorf("tool %s is not in the fast_code toolset", call.Name)
 }
 
 // CodeTaskTools runs the tools of the code_task agent. Each method gets the call's

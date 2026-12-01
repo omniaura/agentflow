@@ -708,6 +708,8 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 		add(".sql", "implement the tool with a sqlc query: .sql :one|:many|:exec|:execrows")
 		add(".sqlc", "run a query sqlc reads: .sqlc queries/notes.sql [ListNotes], or .sqlc ListNotes")
 		add(".empty", "what the model is told when the query finds no row: .empty message")
+		add(".schema", "show the model this JSON Schema exactly as written, over the following lines until it is whole; .param lines still check the arguments")
+		add(".toolset", "export the tool in a toolset, a tool list and dispatcher without an agent: .toolset name")
 	case ".agent":
 		add(".system", "the system prompt's title, or none for a runtime System string (default: the file's only prompt)")
 		add(".tools", "the tools it may call, from any .af file of the directory (default: every tool in this file)")

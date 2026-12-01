@@ -19,6 +19,7 @@ package decl
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -30,7 +31,7 @@ import (
 var SectionDirectives = []string{".tool", ".route", ".output", ".agent"}
 
 // ToolDirectives are the directives allowed inside a tool section.
-var ToolDirectives = []string{".param", ".maxbytes", ".auth", ".sql", ".sqlc", ".empty"}
+var ToolDirectives = []string{".param", ".maxbytes", ".auth", ".sql", ".sqlc", ".empty", ".schema", ".toolset"}
 
 // OutputDirectives are the directives allowed inside an output section.
 var OutputDirectives = []string{".field", ".maxbytes"}
@@ -117,6 +118,15 @@ type Tool struct {
 	// Warnings flag likely mistakes that still parse, such as a misspelled
 	// type read as the start of a description.
 	Warnings []*Error
+	// Schema, from .schema, is the JSON Schema the model is shown, exactly
+	// as written, in place of the one generated from the .param lines,
+	// which still define and check the arguments. SchemaOffset is the
+	// offset of the .schema line.
+	Schema       string
+	SchemaOffset int
+	// Toolset, from .toolset, names the group of tools generated code
+	// exports a tool list and dispatcher for, without an agent.
+	Toolset string
 }
 
 // File holds the declaration sections of one .af file.
@@ -325,6 +335,29 @@ func ParseTool(src []byte, start, end int) (*Tool, error) {
 				return nil, &Error{Offset: off, Msg: ".empty needs the message the model gets when the query finds no row"}
 			}
 			t.Empty = &Empty{Msg: msg, Offset: off}
+		case !t.Output && hasDirective([]byte(l), ".schema"):
+			if t.Schema != "" {
+				return nil, &Error{Offset: off, Msg: "only one .schema"}
+			}
+			// The JSON may go on over the lines that follow, until it is
+			// whole.
+			body := strings.TrimSpace(strings.TrimPrefix(l, ".schema"))
+			for !json.Valid([]byte(body)) && i < end {
+				var next string
+				next, i = line(src, i, end)
+				body += "\n" + next
+			}
+			body = strings.TrimSpace(body)
+			if !json.Valid([]byte(body)) || !strings.HasPrefix(body, "{") {
+				return nil, &Error{Offset: off, Msg: ".schema needs a JSON object, the tool's JSON Schema exactly as the model should see it"}
+			}
+			t.Schema, t.SchemaOffset = body, off
+		case !t.Output && hasDirective([]byte(l), ".toolset"):
+			name := strings.TrimSpace(strings.TrimPrefix(l, ".toolset"))
+			if !toolNameRE.MatchString(name) {
+				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".toolset needs a name of 1-64 letters, digits, '_' or '-', got %q", name)}
+			}
+			t.Toolset = name
 		case !t.Output && hasDirective([]byte(l), ".auth"):
 			for _, name := range strings.FieldsFunc(strings.TrimPrefix(l, ".auth"), func(r rune) bool { return r == ' ' || r == '\t' || r == ',' }) {
 				if !identRE.MatchString(name) {
@@ -354,6 +387,11 @@ func ParseTool(src []byte, start, end int) (*Tool, error) {
 	t.Description = strings.TrimRight(trimLeadingBlankLines(strings.Join(desc, "\n")), " \t\n")
 	for _, p := range t.Params {
 		inferOptional(p)
+	}
+	if t.Schema != "" {
+		if err := t.checkSchema(); err != nil {
+			return nil, err
+		}
 	}
 	if t.Output {
 		if err := checkStrict(t.Params, ""); err != nil {
@@ -718,4 +756,45 @@ func sqlBody(src []byte, start, end int, directives []string) (string, error) {
 
 func isIdentByte(c byte) bool {
 	return c == '_' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+// checkSchema reports a .schema whose properties or required list don't
+// match the .param lines, which decode and check the arguments.
+func (t *Tool) checkSchema() error {
+	var schema struct {
+		Type       string                     `json:"type"`
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+	}
+	fail := func(msg string) error {
+		return &Error{Offset: t.SchemaOffset, Msg: ".schema: " + msg}
+	}
+	if err := json.Unmarshal([]byte(t.Schema), &schema); err != nil {
+		return fail(err.Error())
+	}
+	if schema.Type != "object" {
+		return fail(`the arguments are an object: "type" must be "object"`)
+	}
+	var params, required []string
+	for _, p := range t.Params {
+		params = append(params, p.Name)
+		if !p.Optional {
+			required = append(required, p.Name)
+		}
+		if _, ok := schema.Properties[p.Name]; !ok {
+			return fail(fmt.Sprintf("parameter %s is not in its properties", p.Name))
+		}
+	}
+	for name := range schema.Properties {
+		if !slices.Contains(params, name) {
+			return fail(fmt.Sprintf("property %s has no .param line", name))
+		}
+	}
+	got := slices.Clone(schema.Required)
+	slices.Sort(got)
+	slices.Sort(required)
+	if !slices.Equal(got, required) {
+		return fail(fmt.Sprintf("required is %v, but the required .param lines are %v", got, required))
+	}
+	return nil
 }

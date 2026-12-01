@@ -3,6 +3,7 @@ package gogen
 import (
 	"bytes"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -676,4 +677,57 @@ func genAgentServer(buf *bytes.Buffer, a *decl.Agent, name, system string, retur
 		fmt.Fprintf(buf, "resp := %sAgentResponse{Answer: res.Final, Usage: res.Usage}\n", name)
 	}
 	buf.WriteString("if stream != nil {\nstream.Send(\"done\", resp)\nreturn\n}\nafhttp.WriteJSON(w, r, http.StatusOK, resp)\n}\n\n")
+}
+
+// genToolsets writes, per .toolset named by the file's tools, a
+// <Name>Toolset interface with a method per tool, <Name>ToolsetSpecs
+// describing them to a model, and Dispatch<Name>, which decodes a call's
+// arguments with its tool's decoder and runs its method: a host's own
+// loop gets the tools without declaring an agent.
+func genToolsets(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, imports map[string]bool) error {
+	var names []string
+	members := map[string][]*decl.Tool{}
+	for _, t := range f.Tools {
+		if t.Toolset == "" {
+			continue
+		}
+		if members[t.Toolset] == nil {
+			names = append(names, t.Toolset)
+		}
+		members[t.Toolset] = append(members[t.Toolset], t)
+	}
+	for _, name := range names {
+		for _, s := range siblings {
+			if s.Tool != nil && s.Tool.Toolset == name {
+				return &DeclError{Offset: members[name][0].Start, Err: fmt.Errorf("toolset %s has tools in %s too; declare a toolset's tools in one file", name, filepath.Base(s.Path))}
+			}
+		}
+		imports["context"] = true
+		imports["fmt"] = true
+		imports[AfagentImport] = true
+		set := camel(name)
+		fmt.Fprintf(buf, "// %sToolset runs the tools of the %s toolset. Each method gets the\n// call's decoded arguments; its result or error goes back to the model.\n", set, name)
+		fmt.Fprintf(buf, "type %sToolset interface {\n", set)
+		for _, t := range members[name] {
+			tn := camel(t.Name)
+			if desc := firstLine(t.Description); desc != "" {
+				fmt.Fprintf(buf, "// %s: %s\n", tn, desc)
+			}
+			fmt.Fprintf(buf, "%s(ctx context.Context, args %sArgs) (string, error)\n", tn, tn)
+		}
+		buf.WriteString("}\n\n")
+		fmt.Fprintf(buf, "// %sToolsetSpecs describes the tools of the %s toolset to a model.\nvar %sToolsetSpecs = []afagent.ToolSpec{\n", set, name, set)
+		for _, t := range members[name] {
+			d := camel(t.Name) + "Tool"
+			fmt.Fprintf(buf, "{Name: %s.Name, Description: %s.Description, Schema: %s.Schema},\n", d, d, d)
+		}
+		buf.WriteString("}\n\n")
+		fmt.Fprintf(buf, "// Dispatch%s runs call with tools if it calls a tool of the %s toolset:\n// it decodes the arguments with the tool's decoder and calls its method.\nfunc Dispatch%s(ctx context.Context, tools %sToolset, call afagent.ToolCall) (string, error) {\nswitch call.Name {\n", set, name, set, set)
+		for _, t := range members[name] {
+			d := camel(t.Name) + "Tool"
+			fmt.Fprintf(buf, "case %s.Name:\nargs, err := %s.Decode(call.Arguments)\nif err != nil {\nreturn \"\", err\n}\nreturn tools.%s(ctx, args)\n", d, d, camel(t.Name))
+		}
+		fmt.Fprintf(buf, "}\nreturn \"\", fmt.Errorf(\"tool %%s is not in the %s toolset\", call.Name)\n}\n\n", name)
+	}
+	return nil
 }

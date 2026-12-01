@@ -213,8 +213,11 @@ Answers customer questions about their orders.
   (`HideSelectedTools` for code-mode tools), and build its prompt per task with `AsToolWith`. An
   approval inside a task (its `InterruptTool`) answers the task `needs_approval` and ends the
   orchestrator's run with `StopReason` `awaiting_approval`, every call answered; set
-  `ResumableTasks` to get a `*afagent.TaskInterrupt` to resume with `ResumeTask` instead. Don't
-  hand-write fan-out goroutines, task folders or result JSON.
+  `ResumableTasks` to get a `*afagent.TaskInterrupt` to resume with `ResumeTask` instead. A host
+  with its own model loop runs batches with `afagent.RunBatch`, gets tools without an agent from
+  `.toolset name` (`<Name>ToolsetSpecs`, `Dispatch<Name>`), pins a trained schema with `.schema`,
+  and stops sibling tasks with `afagent.PauseRun`. Don't hand-write fan-out goroutines, task
+  folders, numbering or result JSON.
 - `BeforeTurn func(ctx, turn, messages) ([]Message, error)` on a generated agent replaces the
   conversation before each model call: compaction and context-budget checks go there, not in a
   hand-written loop.
