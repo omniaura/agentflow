@@ -946,3 +946,149 @@ func TestTaskInputsAreFilesOrEarlierTasks(t *testing.T) {
 		})
 	}
 }
+
+// A host with its own model loop runs a batch through RunBatch: tasks are
+// numbered in call order per batch, even with the same turn number,
+// capped by MaxTasks, and results come back in call order.
+func TestRunBatchForAHostLoop(t *testing.T) {
+	w := &worker{script: func(task string) []Message { return []Message{{Content: "did " + task}} }}
+	fn := w.asTool(nil)
+	ws := afvfs.NewMemory(afvfs.Limits{})
+	ctx, _ := WithWorkspace(context.Background(), ws, nil, "work")
+	var now, peak atomic.Int32
+	dispatch := func(ctx context.Context, call ToolCall) (string, error) {
+		if call.Name != "work" {
+			return "looked", nil
+		}
+		n := now.Add(1)
+		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		time.Sleep(10 * time.Millisecond)
+		now.Add(-1)
+		var args struct{ Task string }
+		_ = json.Unmarshal([]byte(call.Arguments), &args)
+		return DispatchTask(ctx, call, "work", TaskRequest{Task: args.Task}, fn)
+	}
+	isTask := func(c ToolCall) bool { return c.Name == "work" }
+	first := RunBatch(ctx, Batch{Calls: []ToolCall{taskCall("a", "one"), {ID: "x", Name: "look"}, taskCall("b", "two"), taskCall("c", "three")},
+		Dispatch: dispatch, TaskCall: isTask, MaxTasks: 2, Concurrency: 4})
+	second := RunBatch(ctx, Batch{Calls: []ToolCall{taskCall("d", "four")}, Dispatch: dispatch, TaskCall: isTask, MaxTasks: 2})
+	if first.Err != nil || second.Err != nil || first.Paused {
+		t.Fatalf("errs = %v, %v", first.Err, second.Err)
+	}
+	var got []string
+	for _, m := range append(first.Results, second.Results...) {
+		if strings.HasPrefix(m.Content, "{") {
+			env := envelope(t, m)
+			got = append(got, fmt.Sprintf("%s=%d:%s", m.ToolCallID, env.Task, env.Answer))
+		} else {
+			got = append(got, m.ToolCallID+"="+m.Content)
+		}
+	}
+	if s := strings.Join(got, " "); s != "a=1:did one x=looked b=2:did two c=3:did three d=4:did four" {
+		t.Errorf("results = %s", s)
+	}
+	if peak.Load() > 2 {
+		t.Errorf("%d tasks ran at once, MaxTasks is 2", peak.Load())
+	}
+}
+
+// A code tool records the connected tools its program calls; they follow
+// the call that ran them in the envelope's tools_used.
+func TestRecordedToolUsesFillTheEnvelope(t *testing.T) {
+	w := &worker{
+		script: func(task string) []Message {
+			return []Message{{ToolCalls: []ToolCall{{ID: "r", Name: "run_code"}}}, {Content: "ok"}}
+		},
+		tools: func(ctx context.Context, call ToolCall) (string, error) {
+			task := TaskFromContext(ctx)
+			_, _ = task.Dispatch(ctx, ToolCall{Name: "mail_search"})
+			_, _ = task.Dispatch(ctx, ToolCall{Name: "mail_send"})
+			task.RecordToolUse(ctx, "web_fetch", errors.New("timed out"))
+			return "ran", nil
+		},
+	}
+	fn := w.asTool(func(s *Subtask) {
+		s.Available = []ToolSpec{{Name: "mail_search"}}
+		s.Dispatch = func(context.Context, ToolCall) (string, error) { return "[]", nil }
+	})
+	model, _ := script(t, Message{ToolCalls: []ToolCall{taskCall("t1", "search")}}, Message{Content: "done"})
+	ctx, _ := WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), nil, "work")
+	res, err := orchestrator(model, fn, nil).Run(ctx, []Message{{Role: User, Content: "go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"name":"run_code","ok":true},{"name":"mail_search","ok":true,"via":"run_code"},{"name":"mail_send","ok":false,"error":"tool mail_send is not available in this task","via":"run_code"},{"name":"web_fetch","ok":false,"error":"timed out","via":"run_code"}]`
+	if b, _ := json.Marshal(envelope(t, res.Messages[2]).ToolsUsed); string(b) != want {
+		t.Fatalf("tools_used =\n%s\nwant\n%s", b, want)
+	}
+}
+
+// When the host pauses the run, such as when one task shows an approval
+// card, running sibling tasks stop at their next turn as interrupted.
+func TestPauseRunStopsSiblingTasks(t *testing.T) {
+	approval := errors.New("approval required")
+	paused, browsing := make(chan struct{}), make(chan struct{})
+	var siblingTurns atomic.Int32
+	w := &worker{
+		script: func(task string) []Message {
+			if task == "send" {
+				return []Message{{ToolCalls: []ToolCall{{ID: "r", Name: "run_code", Arguments: "send"}}}}
+			}
+			return []Message{
+				{ToolCalls: []ToolCall{{ID: "r1", Name: "run_code", Arguments: "wait"}}},
+				{ToolCalls: []ToolCall{{ID: "r2", Name: "run_code", Arguments: "more"}}},
+				{Content: "never"},
+			}
+		},
+		tools: func(ctx context.Context, call ToolCall) (string, error) {
+			switch call.Arguments {
+			case "send":
+				<-browsing // the sibling is mid-turn when the card shows
+				PauseRun(ctx, "approval card shown")
+				close(paused)
+				return "", approval
+			case "wait":
+				siblingTurns.Add(1)
+				close(browsing)
+				<-paused
+				return "refused: the turn is paused", nil
+			}
+			siblingTurns.Add(1)
+			return "ran", nil
+		},
+		interrupt: func(err error) bool { return errors.Is(err, approval) },
+	}
+	model, reqs := script(t, Message{ToolCalls: []ToolCall{taskCall("t1", "send"), taskCall("t2", "browse")}})
+	ctx, _ := WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), nil, "work")
+	res, err := orchestrator(model, w.asTool(nil), nil).Run(ctx, []Message{{Role: User, Content: "go"}})
+	if err != nil || res.StopReason != StopAwaitingApproval || len(*reqs) != 1 {
+		t.Fatalf("err = %v, stop = %q", err, res.StopReason)
+	}
+	if env := envelope(t, res.Messages[2]); env.Status != TaskNeedsApproval {
+		t.Errorf("send = %s", env.JSON())
+	}
+	if env := envelope(t, res.Messages[3]); env.Status != TaskInterrupted || !strings.Contains(env.Error, "paused") || siblingTurns.Load() != 1 {
+		t.Errorf("browse = %s after %d tool calls", env.JSON(), siblingTurns.Load())
+	}
+	if len(Unanswered(res.Messages)) != 0 {
+		t.Fatal("unanswered calls")
+	}
+}
+
+func TestPauseRunStopsALoopBeforeItsNextTurn(t *testing.T) {
+	model, reqs := script(t, calls("a"), Message{Content: "never"})
+	l := Loop{Model: model, Tools: []ToolSpec{{Name: "a"}}, Dispatch: func(ctx context.Context, call ToolCall) (string, error) {
+		if !PauseRun(ctx, "card") {
+			t.Error("the run has no pause scope")
+		}
+		return "ok", nil
+	}}
+	res, err := l.Run(context.Background(), []Message{{Role: User, Content: "go"}})
+	if err != nil || res.StopReason != StopPaused || len(*reqs) != 1 || len(Unanswered(res.Messages)) != 0 {
+		t.Fatalf("err = %v, res = %+v", err, res)
+	}
+	if PauseRun(context.Background(), "x") {
+		t.Fatal("paused a context without a scope")
+	}
+}

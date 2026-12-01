@@ -104,6 +104,9 @@ type TaskToolUse struct {
 	Name  string `json:"name"`
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
+	// Via is the task's own tool whose run made this call, such as
+	// run_code for a connected tool its program called (RecordToolUse).
+	Via string `json:"via,omitempty"`
 }
 
 // JSON returns the envelope as compact JSON.
@@ -169,6 +172,9 @@ type TaskInterrupt struct {
 	Usage    Usage      `json:"usage"`
 	// Files are the workspace paths the task wrote before it stopped.
 	Files []string `json:"files,omitempty"`
+	// Used are the calls the task's code made (RecordToolUse), by the
+	// task's call that made them.
+	Used map[string][]TaskToolUse `json:"used,omitempty"`
 	// Reason is Err's message.
 	Reason string `json:"reason"`
 	// Err is what interrupted the task: the error InterruptTool matched,
@@ -203,7 +209,7 @@ func (e *TaskInterrupt) Answer(status, note string) Message {
 
 func (e *TaskInterrupt) envelope(status, note string) TaskEnvelope {
 	env := TaskEnvelope{Task: e.Task, Label: e.Label, Agent: e.Agent, Status: status, Files: e.Files, Error: bound(note, taskErrorBytes)}
-	env.ToolsUsed, env.MoreToolsUsed = toolsUsed(e.Messages)
+	env.ToolsUsed, env.MoreToolsUsed = toolsUsed(e.Messages, e.Used)
 	for _, c := range e.Pending {
 		env.Pending = append(env.Pending, c.Name)
 	}
@@ -225,7 +231,17 @@ func (e *TaskInterrupt) Context(ctx context.Context, dispatch func(context.Conte
 			return ctx, err
 		}
 	}
-	return slot.context(ctx, Subtask{Agent: e.Agent, Dispatch: dispatch}, e.Tools), nil
+	ctx = slot.context(ctx, Subtask{Agent: e.Agent, Dispatch: dispatch}, e.Tools)
+	// What the host runs here is the task's: record it in e.Used, under
+	// the pending call when there is one.
+	if e.Used == nil {
+		e.Used = map[string][]TaskToolUse{}
+	}
+	TaskFromContext(ctx).used = &toolUses{byID: e.Used}
+	if len(e.Pending) == 1 {
+		ctx = WithCall(ctx, CallInfo{Batch: e.Pending})
+	}
+	return ctx, nil
 }
 
 // TaskInterrupts returns the task interruptions err holds: one, or each of
@@ -270,6 +286,27 @@ type TaskInfo struct {
 	// gave them.
 	Tools    []ToolSpec
 	dispatch func(context.Context, ToolCall) (string, error)
+	used     *toolUses
+}
+
+// RecordToolUse records that the task's code called the tool name, which
+// failed with err when it isn't nil: the task's envelope lists it in
+// tools_used, after the call of the task's own tool that ran it (from
+// ctx). Dispatch records its calls itself; a host whose code tool runs
+// tools another way records them with this.
+func (t *TaskInfo) RecordToolUse(ctx context.Context, name string, err error) {
+	if t == nil || t.used == nil {
+		return
+	}
+	use := TaskToolUse{Name: name, OK: err == nil}
+	if err != nil {
+		use.Error = bound(err.Error(), taskErrorBytes)
+	}
+	id := ""
+	if info, ok := CallFromContext(ctx); ok && info.Index < len(info.Batch) {
+		id = info.Batch[info.Index].ID
+	}
+	t.used.record(id, use)
 }
 
 // Allows reports whether the task may call the tool named name.
@@ -284,7 +321,8 @@ func (t *TaskInfo) Allows(name string) bool {
 
 // Dispatch runs call through the agent's DispatchAdditional if the tool
 // was selected for the task, and refuses it otherwise.
-func (t *TaskInfo) Dispatch(ctx context.Context, call ToolCall) (string, error) {
+func (t *TaskInfo) Dispatch(ctx context.Context, call ToolCall) (out string, err error) {
+	defer func() { t.RecordToolUse(ctx, call.Name, err) }()
 	if !t.Allows(call.Name) {
 		return "", fmt.Errorf("tool %s is not available in this task", call.Name)
 	}
@@ -316,10 +354,10 @@ type taskBoard struct {
 	root  string
 	names map[string]bool
 
-	mu       sync.Mutex
-	next     int
-	planTurn int
-	planned  map[int]int
+	mu      sync.Mutex
+	next    int
+	planKey string
+	planned map[int]int
 }
 
 type boardKey struct{}
@@ -400,8 +438,14 @@ func (b *taskBoard) number(ctx context.Context, call ToolCall) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if info, ok := CallFromContext(ctx); ok && info.Index < len(info.Batch) && info.Batch[info.Index].ID == call.ID {
-		if b.planned == nil || b.planTurn != info.Turn {
-			b.planTurn, b.planned = info.Turn, map[int]int{}
+		// A batch is planned once: by its turn and its calls, so a host
+		// that numbers turns loosely still gets each batch planned.
+		key := strconv.Itoa(info.Turn)
+		for _, c := range info.Batch {
+			key += "\x00" + c.ID
+		}
+		if b.planned == nil || b.planKey != key {
+			b.planKey, b.planned = key, map[int]int{}
 			for i, c := range info.Batch {
 				if b.names[c.Name] {
 					b.planned[i] = b.next
@@ -448,6 +492,8 @@ type taskSlot struct {
 
 	mu  sync.Mutex
 	res Result
+	// used records the calls the task's code makes.
+	used toolUses
 }
 
 // slotFor returns the slot the caller one level up made for this run.
@@ -619,12 +665,14 @@ func (s *taskSlot) finish(ctx context.Context, answer string, err error) TaskEnv
 	excerpt, _, end := afvfs.Excerpt(answer, 0, TaskAnswerBytes)
 	env.Answer, env.AnswerTruncated = excerpt, end < len(answer)
 	env.Files = s.files(ctx)
-	env.ToolsUsed, env.MoreToolsUsed = toolsUsed(res.Messages)
+	env.ToolsUsed, env.MoreToolsUsed = toolsUsed(res.Messages, s.used.snapshot())
 	return env
 }
 
-// toolsUsed summarizes the tool calls of a conversation from its messages.
-func toolsUsed(messages []Message) ([]TaskToolUse, int) {
+// toolsUsed summarizes the tool calls of a conversation from its
+// messages, each followed by the calls recorded under it (RecordToolUse),
+// and then the recorded calls of no call.
+func toolsUsed(messages []Message, used map[string][]TaskToolUse) ([]TaskToolUse, int) {
 	results := map[string]Message{}
 	for _, m := range messages {
 		if m.Role == Tool {
@@ -633,15 +681,18 @@ func toolsUsed(messages []Message) ([]TaskToolUse, int) {
 	}
 	var out []TaskToolUse
 	more := 0
+	add := func(u TaskToolUse) {
+		if len(out) == TaskToolsUsed {
+			more++
+			return
+		}
+		out = append(out, u)
+	}
 	for _, m := range messages {
 		if m.Role != Assistant {
 			continue
 		}
 		for _, c := range m.ToolCalls {
-			if len(out) == TaskToolsUsed {
-				more++
-				continue
-			}
 			u := TaskToolUse{Name: c.Name}
 			switch r, ok := results[c.ID]; {
 			case !ok:
@@ -651,10 +702,43 @@ func toolsUsed(messages []Message) ([]TaskToolUse, int) {
 			default:
 				u.OK = true
 			}
-			out = append(out, u)
+			add(u)
+			for _, inner := range used[c.ID] {
+				inner.Via = c.Name
+				add(inner)
+			}
 		}
 	}
+	for _, inner := range used[""] {
+		add(inner)
+	}
 	return out, more
+}
+
+// toolUses records the calls a task's code makes, by the task's call that
+// made them ("" for none).
+type toolUses struct {
+	mu   sync.Mutex
+	byID map[string][]TaskToolUse
+}
+
+func (u *toolUses) record(id string, use TaskToolUse) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.byID == nil {
+		u.byID = map[string][]TaskToolUse{}
+	}
+	u.byID[id] = append(u.byID[id], use)
+}
+
+func (u *toolUses) snapshot() map[string][]TaskToolUse {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	out := make(map[string][]TaskToolUse, len(u.byID))
+	for k, v := range u.byID {
+		out[k] = append([]TaskToolUse(nil), v...)
+	}
+	return out
 }
 
 func bound(s string, n int) string {
@@ -767,7 +851,7 @@ func (s *taskSlot) context(ctx context.Context, sub Subtask, tools []ToolSpec) c
 			folder = t.Folder
 		}
 	}
-	info := &TaskInfo{Agent: sub.Agent, Task: s.req.Task, Label: s.req.Label, Number: s.number, Folder: folder, Inputs: s.inputs, Tools: tools, dispatch: sub.Dispatch}
+	info := &TaskInfo{Agent: sub.Agent, Task: s.req.Task, Label: s.req.Label, Number: s.number, Folder: folder, Inputs: s.inputs, Tools: tools, dispatch: sub.Dispatch, used: &s.used}
 	ctx = context.WithValue(ctx, taskInfoKey{}, info)
 	if s.view != nil {
 		ctx = afvfs.WithFS(ctx, s.view)
@@ -800,6 +884,7 @@ func (s *taskSlot) run(ctx context.Context, sub Subtask, system string, tools []
 			System: system, Tools: tools,
 			Messages: res.Messages, Pending: pending, Usage: res.Usage,
 			Files: s.files(ctx), Reason: err.Error(), Err: err, Workspace: s.ws, Depth: depthOf(ctx),
+			Used: s.used.snapshot(),
 		}
 	}
 	if err != nil {
@@ -834,6 +919,11 @@ func ResumeSubtask(ctx context.Context, s Subtask, ti *TaskInterrupt, messages [
 	}
 	slot := &taskSlot{depth: depthOf(ctx) - 1, agent: ti.Agent, call: ti.Call, number: ti.Task,
 		req: TaskRequest{Task: ti.Text, Inputs: ti.Inputs, Label: ti.Label}}
+	for id, uses := range ti.Used {
+		for _, u := range uses {
+			slot.used.record(id, u)
+		}
+	}
 	ws := ti.Workspace
 	if ws == nil {
 		ws = afvfs.FromContext(ctx)
