@@ -233,7 +233,7 @@ func TestGenSubagentTasks(t *testing.T) {
 }
 
 func TestGenToolsetAndVerbatimSchema(t *testing.T) {
-	src := ".tool run_code\n.param code The program.\n.toolset fast_code\n.schema {\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}}, \"required\": [\"code\"]}\nRuns code.\n\n.tool other\nNot in a set.\n"
+	src := ".title E\nRun.\n\n.tool run_code\n.param code The program.\n.schema {\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}}, \"required\": [\"code\"]}\nRuns code.\n\n.tool other\nNot in a set.\n\n.agent code_task\n.tools run_code\n\nRuns a task.\n\n.toolset fast_code\n.tools run_code, code_task, read_file, list_files\n\nA fast turn's tools.\n\n.toolset plain\n.tools other\n"
 	code, err := genAgentFile(t, src)
 	if err != nil {
 		t.Fatal(err)
@@ -243,23 +243,38 @@ func TestGenToolsetAndVerbatimSchema(t *testing.T) {
 		// additionalProperties.
 		"[]byte(`{\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}}, \"required\": [\"code\"]}`),",
 		"type FastCodeToolset interface {\n\t// RunCode: Runs code.\n\tRunCode(ctx context.Context, args RunCodeArgs) (string, error)\n}",
-		"var FastCodeToolsetSpecs = []afagent.ToolSpec{\n\t{Name: RunCodeTool.Name, Description: RunCodeTool.Description, Schema: RunCodeTool.Schema},\n}",
-		"func DispatchFastCode(ctx context.Context, tools FastCodeToolset, call afagent.ToolCall) (string, error) {",
+		"var fastCodeToolsetCodeTask = aftool.TaskWithInputs(CodeTaskAgentTool)",
+		"var FastCodeToolsetSpecs = []afagent.ToolSpec{\n\t{Name: RunCodeTool.Name, Description: RunCodeTool.Description, Schema: RunCodeTool.Schema},\n\t{Name: fastCodeToolsetCodeTask.Name,",
+		"{Name: aftool.ReadFile.Name, Description: aftool.ReadFile.Description, Schema: aftool.ReadFile.Schema},\n\t{Name: aftool.ListFiles.Name,",
+		"var FastCodeToolsetTasks = []string{fastCodeToolsetCodeTask.Name}",
+		"type FastCodeDispatcher struct {",
+		"Tools FastCodeToolset",
+		"CodeTask func(ctx context.Context, task string) (string, error)",
+		"func (d *FastCodeDispatcher) TaskCall(call afagent.ToolCall) bool {",
+		"func (d *FastCodeDispatcher) Dispatch(ctx context.Context, call afagent.ToolCall) (string, error) {",
+		"return afagent.DispatchTask(ctx, call, fastCodeToolsetCodeTask.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, d.CodeTask)",
+		"return afvfs.ReadTool(ctx, args.Path, args.Offset, args.Limit)",
+		"return afvfs.ListTool(ctx, args.Path)",
 		"return \"\", fmt.Errorf(\"tool %s is not in the fast_code toolset\", call.Name)",
+		// A toolset of declared tools only keeps its plain dispatch func.
+		"func DispatchPlain(ctx context.Context, tools PlainToolset, call afagent.ToolCall) (string, error) {\n\treturn (&PlainDispatcher{Tools: tools}).Dispatch(ctx, call)\n}",
 	} {
 		if !strings.Contains(code, want) {
-			t.Errorf("missing %q in\n%s", want, code)
+			t.Errorf("missing %q", want)
 		}
 	}
-	if strings.Contains(code, "OtherTool.Name, Description") {
-		t.Error("a tool outside the toolset is in it")
+	if strings.Contains(code, "func DispatchFastCode(") {
+		t.Error("a toolset with subagents got the plain dispatch func")
 	}
-	// A toolset spans one file.
-	f, _ := ast.NewFile("a.af", []byte(src))
-	sib, _ := ast.NewFile("b.af", []byte(".tool more\n.toolset fast_code\nMore.\n"))
-	var buf bytes.Buffer
-	err = GenFileOptions(&buf, f, "bot", Options{SiblingTools: []ast.SiblingTool{{Path: "b.af", Tool: sib.Tools[0]}}})
-	if err == nil || !strings.Contains(err.Error(), "toolset fast_code has tools in b.af too") {
-		t.Fatalf("err = %v", err)
+	for _, tt := range []struct{ name, src, msg string }{
+		{"unknown tool", ".toolset s\n.tools nope\n", "toolset s: no tool or agent nope"},
+		{"messaging", ".toolset s\n.tools send_message\n", "toolset s: send_message needs an agent's Messenger"},
+		{"agent without a description", ".agent a\n\n.toolset s\n.tools a\n", "toolset s: agent a needs a description"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := genAgentFile(t, tt.src); err == nil || !strings.Contains(err.Error(), tt.msg) {
+				t.Fatalf("err = %v, want %q", err, tt.msg)
+			}
+		})
 	}
 }

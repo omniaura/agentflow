@@ -187,7 +187,7 @@ func sectionTokens(src []byte, tok token.T) []sectionToken {
 			if len(fields) > 1 {
 				out = append(out, sectionToken{fields[1].start, end, TokenTypeParameter})
 			}
-		case len(fields) > 0 && (string(fields[0].text(src)) == ".tool" || string(fields[0].text(src)) == ".output" || string(fields[0].text(src)) == ".agent"):
+		case len(fields) > 0 && (string(fields[0].text(src)) == ".tool" || string(fields[0].text(src)) == ".output" || string(fields[0].text(src)) == ".agent" || string(fields[0].text(src)) == ".toolset"):
 			out = append(out, sectionToken{fields[0].start, fields[0].end, TokenTypeKeyword})
 			if len(fields) > 1 {
 				out = append(out, sectionToken{fields[1].start, end, TokenTypeFunction})

@@ -251,3 +251,27 @@ func TestLintSubagentTasks(t *testing.T) {
 		})
 	}
 }
+
+func TestLintToolsets(t *testing.T) {
+	for _, tt := range []struct {
+		name, src string
+		want      []string
+	}{
+		{"tools, an agent and built-ins", ".title A\nHi.\n\n.tool run_code\nRuns.\n\n.agent worker\n\nWorks.\n\n.toolset fast\n.tools run_code, worker, read_file, list_files\n", nil},
+		{"bad names", ".title A\nHi.\n\n.agent bare\n\n.toolset fast\n.tools nope, send_message, bare\n", []string{
+			"6 AF011 toolset fast: no tool or agent nope in this file or the other .af files of its directory (have bare)",
+			"6 AF011 toolset fast: send_message needs an agent's Messenger; a toolset can't list it",
+			"6 AF011 toolset fast: agent bare needs a description to be called as a tool: the model reads it to know when to call it",
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			for _, d := range lintString(t, tt.src) {
+				got = append(got, fmt.Sprintf("%d %s %s", d.Line, d.Code, d.Message))
+			}
+			if strings.Join(got, "\n") != strings.Join(tt.want, "\n") {
+				t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(tt.want, "\n"))
+			}
+		})
+	}
+}

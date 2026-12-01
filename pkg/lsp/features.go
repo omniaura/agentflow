@@ -688,7 +688,7 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 		}
 		return items
 	}
-	if sec := d.sectionDirectiveAt(d.positionToOffset(pos)); sec == ".agent" && toolsListRE.Match(beforeCursor) {
+	if sec := d.sectionDirectiveAt(d.positionToOffset(pos)); (sec == ".agent" || sec == ".toolset") && toolsListRE.Match(beforeCursor) {
 		return d.toolNameCompletions(d.positionToOffset(pos), beforeCursor)
 	}
 	trimmed := bytes.TrimSpace(beforeCursor)
@@ -709,7 +709,6 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 		add(".sqlc", "run a query sqlc reads: .sqlc queries/notes.sql [ListNotes], or .sqlc ListNotes")
 		add(".empty", "what the model is told when the query finds no row: .empty message")
 		add(".schema", "show the model this JSON Schema exactly as written, over the following lines until it is whole; .param lines still check the arguments")
-		add(".toolset", "export the tool in a toolset, a tool list and dispatcher without an agent: .toolset name")
 	case ".agent":
 		add(".system", "the system prompt's title, or none for a runtime System string (default: the file's only prompt)")
 		add(".tools", "the tools it may call, from any .af file of the directory (default: every tool in this file)")
@@ -726,6 +725,8 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 		add(".maxtasks", "run up to N subagent tasks of a turn at once")
 		add(".returns", "the .output its final answer must be (default: text)")
 		add(".serve", "serve it over HTTP: .serve POST /path")
+	case ".toolset":
+		add(".tools", "its tools: tools, agents run as tasks, read_file and list_files")
 	case ".output":
 		add(".field", "output field: .field name [type] [description]")
 		add(".maxbytes", "cap the output's size")
@@ -757,6 +758,7 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 	add(".route", "serve a sqlc query: .route METHOD /path Query")
 	add(".output", "declare a structured output: .output name")
 	add(".agent", "declare a tool-calling agent: .agent name")
+	add(".toolset", "declare tools a host's own loop runs without an agent, with a generated dispatcher: .toolset name")
 	return items
 }
 
@@ -833,6 +835,13 @@ func (d *Document) SectionHover(pos Position) string {
 	switch s := sec.(type) {
 	case *decl.Agent:
 		d.agentHover(&b, s)
+	case *decl.Toolset:
+		fmt.Fprintf(&b, "**toolset %s**\n\n", s.Name)
+		if l := strings.TrimSpace(s.Description); l != "" {
+			first, _, _ := strings.Cut(l, "\n")
+			b.WriteString(first + "\n\n")
+		}
+		fmt.Fprintf(&b, "- tools: `%s`\n- generates `%sToolsetSpecs` and `%sDispatcher`\n", strings.Join(s.Tools, "`, `"), camelName(s.Name), camelName(s.Name))
 	case *decl.Tool:
 		what := "tool"
 		if s.Output {
@@ -983,4 +992,9 @@ func (d *Document) agentHover(b *strings.Builder, a *decl.Agent) {
 	if a.MaxTasks > 0 {
 		fmt.Fprintf(b, "- at most %d tasks at once\n", a.MaxTasks)
 	}
+}
+
+// camelName is the Go name generated code gives a section's name.
+func camelName(s string) string {
+	return string(bytcase.ToCamel([]byte(strings.ReplaceAll(s, "-", "_"))))
 }

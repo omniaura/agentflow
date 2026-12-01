@@ -422,31 +422,30 @@ func TestApprovalInsideATaskResumes(t *testing.T) {
 	}
 }
 
-// run_code's schema is exactly as tasks.af writes it, and the fast_code
-// toolset gives a host loop its spec and dispatcher without an agent.
-func TestFastCodeToolset(t *testing.T) {
+// run_code's schema is exactly as tasks.af writes it.
+func TestRunCodeSchemaIsVerbatim(t *testing.T) {
 	want := "{\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\",\n  \"description\": \"The program to run.\"}}, \"required\": [\"code\"]}"
-	if string(RunCodeTool.Schema) != want || len(FastCodeToolsetSpecs) != 1 || string(FastCodeToolsetSpecs[0].Schema) != want {
+	if string(RunCodeTool.Schema) != want {
 		t.Fatalf("schema = %s", RunCodeTool.Schema)
-	}
-	ctx, _ := afagent.WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), nil)
-	out, err := DispatchFastCode(ctx, sandbox{}, code("c1", "write notes.txt hi"))
-	if err != nil || out != "" {
-		t.Fatalf("DispatchFastCode = %q, %v", out, err)
-	}
-	if _, err := DispatchFastCode(ctx, sandbox{}, afagent.ToolCall{Name: "mail_send"}); err == nil {
-		t.Fatal("dispatched a tool outside the toolset")
 	}
 }
 
-// A host with its own model loop runs the orchestrator's tool batch with
-// afagent.RunBatch: the same numbering, cap, envelopes and pause as a
+// A host with its own model loop runs the orchestrator's tools from the
+// fast_code toolset with afagent.RunBatch: no agent and no hand-written
+// dispatch, with the same numbering, cap, envelopes and pause as a
 // generated orchestrator.
-func TestHostLoopRunsATaskBatch(t *testing.T) {
+func TestHostLoopRunsTheFastCodeToolset(t *testing.T) {
+	var names []string
+	for _, spec := range FastCodeToolsetSpecs {
+		names = append(names, spec.Name)
+	}
+	if strings.Join(names, " ") != "code_task read_file list_files" || string(FastCodeToolsetSpecs[0].Schema) != aftool.TaskSchema {
+		t.Fatalf("specs = %v, %s", names, FastCodeToolsetSpecs[0].Schema)
+	}
 	h := &host{}
 	m := &models{executor: map[string][]afagent.Message{
 		"List today's calendar events.": {
-			{ToolCalls: []afagent.ToolCall{code("c1", "call calendar_list {\"day\":\"today\"}")}},
+			{ToolCalls: []afagent.ToolCall{code("c1", "call calendar_list {\"day\":\"today\"}\nwrite day.txt standup")}},
 			{Content: "Standup at 10:00."},
 		},
 		"Send mail to ana saying thanks.": {
@@ -454,26 +453,16 @@ func TestHostLoopRunsATaskBatch(t *testing.T) {
 		},
 	}}
 	_, executor := setup(t, h, m)
-	codeTask := executor.AsToolWith(executorPrompt)
-	taskTool := aftool.TaskWithInputs(CodeTaskAgentTool)
+	tools := &FastCodeDispatcher{CodeTask: executor.AsToolWith(executorPrompt)}
 	history := []afagent.Message{{Role: afagent.User, Content: "Thank Ana and check my day."}}
-	ctx, err := afagent.WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), history, taskTool.Name)
+	ctx, err := afagent.WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), history, FastCodeToolsetTasks...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := afagent.RunBatch(ctx, afagent.Batch{
-		Turn:     1,
-		Calls:    []afagent.ToolCall{task("t1", "List today's calendar events."), task("t2", "Send mail to ana saying thanks.")},
-		TaskCall: func(c afagent.ToolCall) bool { return c.Name == taskTool.Name },
-		MaxTasks: 4,
-		Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
-			args, err := taskTool.Decode(call.Arguments)
-			if err != nil {
-				return "", err
-			}
-			return afagent.DispatchTask(ctx, call, taskTool.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, codeTask)
-		},
-	})
+	batch := func(turn int, calls ...afagent.ToolCall) afagent.BatchResult {
+		return afagent.RunBatch(ctx, afagent.Batch{Turn: turn, Calls: calls, MaxTasks: 4, Dispatch: tools.Dispatch, TaskCall: tools.TaskCall})
+	}
+	res := batch(1, task("t1", "List today's calendar events."), task("t2", "Send mail to ana saying thanks."))
 	if res.Err != nil || !res.Paused || len(res.Results) != 2 {
 		t.Fatalf("batch = %+v", res)
 	}
@@ -482,5 +471,20 @@ func TestHostLoopRunsATaskBatch(t *testing.T) {
 	_ = json.Unmarshal([]byte(res.Results[1].Content), &mail)
 	if calendar.Task != 1 || calendar.Status != afagent.TaskDone || mail.Task != 2 || mail.Status != afagent.TaskNeedsApproval {
 		t.Fatalf("results = %s / %s", res.Results[0].Content, res.Results[1].Content)
+	}
+	// read_file and list_files read the workspace of ctx.
+	res = batch(2,
+		afagent.ToolCall{ID: "r", Name: "read_file", Arguments: `{"path":"/tasks/1/day.txt"}`},
+		afagent.ToolCall{ID: "l", Name: "list_files", Arguments: `{"path":"/tasks/1"}`},
+		afagent.ToolCall{ID: "x", Name: "run_code", Arguments: `{"code":""}`},
+	)
+	if got := res.Results[0].Content; !strings.Contains(got, "<file>\nstandup\n</file>") {
+		t.Errorf("read_file = %q", got)
+	}
+	if got := res.Results[1].Content; got != "/tasks/1/day.txt (7 bytes)\n/tasks/1/result.md (17 bytes)\n/tasks/1/task.md (29 bytes)" {
+		t.Errorf("list_files = %q", got)
+	}
+	if got := res.Results[2]; !got.IsError || got.Content != "tool run_code is not in the fast_code toolset" {
+		t.Errorf("run_code = %+v", got)
 	}
 }

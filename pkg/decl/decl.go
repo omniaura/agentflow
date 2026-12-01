@@ -28,10 +28,14 @@ import (
 )
 
 // SectionDirectives are the directives that start a declaration section.
-var SectionDirectives = []string{".tool", ".route", ".output", ".agent"}
+// .toolset comes before .tool, which it starts with.
+var SectionDirectives = []string{".toolset", ".tool", ".route", ".output", ".agent"}
+
+// ToolsetDirectives are the directives allowed inside a toolset section.
+var ToolsetDirectives = []string{".tools"}
 
 // ToolDirectives are the directives allowed inside a tool section.
-var ToolDirectives = []string{".param", ".maxbytes", ".auth", ".sql", ".sqlc", ".empty", ".schema", ".toolset"}
+var ToolDirectives = []string{".param", ".maxbytes", ".auth", ".sql", ".sqlc", ".empty", ".schema"}
 
 // OutputDirectives are the directives allowed inside an output section.
 var OutputDirectives = []string{".field", ".maxbytes"}
@@ -124,9 +128,6 @@ type Tool struct {
 	// offset of the .schema line.
 	Schema       string
 	SchemaOffset int
-	// Toolset, from .toolset, names the group of tools generated code
-	// exports a tool list and dispatcher for, without an agent.
-	Toolset string
 }
 
 // File holds the declaration sections of one .af file.
@@ -137,6 +138,8 @@ type File struct {
 	// with .field for .param.
 	Outputs []*Tool
 	Agents  []*Agent
+	// Toolsets are .toolset sections.
+	Toolsets []*Toolset
 }
 
 // Error is a declaration error at a byte offset in the source.
@@ -195,6 +198,20 @@ func Parse(src []byte) (File, error) {
 			continue
 		}
 		end := SectionEnd(src, i)
+		if hasDirective(src[i:], ".toolset") {
+			ts, err := ParseToolset(src, i, end)
+			if err != nil {
+				return f, err
+			}
+			for _, prev := range f.Toolsets {
+				if prev.Name == ts.Name {
+					return f, &Error{Offset: i, Msg: fmt.Sprintf("toolset %q is declared twice", ts.Name)}
+				}
+			}
+			f.Toolsets = append(f.Toolsets, ts)
+			i = end
+			continue
+		}
 		if hasDirective(src[i:], ".agent") {
 			a, err := ParseAgent(src, i, end)
 			if err != nil {
@@ -248,6 +265,9 @@ func Parse(src []byte) (File, error) {
 // ParseSection parses the declaration section src[start:end] and returns a
 // *Tool, a *Route or an *Agent.
 func ParseSection(src []byte, start, end int) (any, error) {
+	if hasDirective(src[start:], ".toolset") {
+		return ParseToolset(src, start, end)
+	}
 	if hasDirective(src[start:], ".agent") {
 		return ParseAgent(src, start, end)
 	}
@@ -352,12 +372,6 @@ func ParseTool(src []byte, start, end int) (*Tool, error) {
 				return nil, &Error{Offset: off, Msg: ".schema needs a JSON object, the tool's JSON Schema exactly as the model should see it"}
 			}
 			t.Schema, t.SchemaOffset = body, off
-		case !t.Output && hasDirective([]byte(l), ".toolset"):
-			name := strings.TrimSpace(strings.TrimPrefix(l, ".toolset"))
-			if !toolNameRE.MatchString(name) {
-				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".toolset needs a name of 1-64 letters, digits, '_' or '-', got %q", name)}
-			}
-			t.Toolset = name
 		case !t.Output && hasDirective([]byte(l), ".auth"):
 			for _, name := range strings.FieldsFunc(strings.TrimPrefix(l, ".auth"), func(r rune) bool { return r == ' ' || r == '\t' || r == ',' }) {
 				if !identRE.MatchString(name) {

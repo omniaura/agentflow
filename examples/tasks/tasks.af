@@ -23,7 +23,6 @@ Tools you can call:
 
 .tool run_code
 .param code The program to run.
-.toolset fast_code
 .schema {"type": "object", "properties": {"code": {"type": "string",
   "description": "The program to run."}}, "required": ["code"]}
 
@@ -47,3 +46,8 @@ everything it needs: it sees nothing else of this conversation.
 .maxturns 8
 
 Answers the user, handing work to code tasks that run in parallel.
+
+.toolset fast_code
+.tools code_task, read_file, list_files
+
+The orchestrator's tools, for a host that runs its own model loop.

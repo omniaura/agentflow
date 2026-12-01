@@ -270,15 +270,15 @@ func TestParseToolEmpty(t *testing.T) {
 	}
 }
 
-func TestParseToolSchemaAndToolset(t *testing.T) {
-	src := ".tool run_code\n.param code The program.\n.param lang? The language.\n.toolset fast_code\n.schema {\"type\": \"object\",\n  \"properties\": {\"code\": {\"type\": \"string\"}, \"lang\": {\"type\": \"string\"}},\n  \"required\": [\"code\"]}\nRuns code.\n"
+func TestParseToolSchema(t *testing.T) {
+	src := ".tool run_code\n.param code The program.\n.param lang? The language.\n.schema {\"type\": \"object\",\n  \"properties\": {\"code\": {\"type\": \"string\"}, \"lang\": {\"type\": \"string\"}},\n  \"required\": [\"code\"]}\nRuns code.\n"
 	f, err := Parse([]byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
 	tool := f.Tools[0]
 	want := "{\"type\": \"object\",\n  \"properties\": {\"code\": {\"type\": \"string\"}, \"lang\": {\"type\": \"string\"}},\n  \"required\": [\"code\"]}"
-	if tool.Schema != want || tool.Toolset != "fast_code" || tool.Description != "Runs code." {
+	if tool.Schema != want || tool.Description != "Runs code." {
 		t.Fatalf("tool = %+v", tool)
 	}
 	for _, tt := range []struct{ name, src, msg string }{
@@ -289,7 +289,35 @@ func TestParseToolSchemaAndToolset(t *testing.T) {
 		{"required differs", ".tool t\n.param a\n.schema {\"type\":\"object\",\"properties\":{\"a\":{}}}\n", "required is [], but the required .param lines are [a]"},
 		{"not an object type", ".tool t\n.schema {\"type\":\"string\"}\n", `"type" must be "object"`},
 		{"twice", ".tool t\n.schema {\"type\":\"object\"}\n.schema {\"type\":\"object\"}\n", "only one .schema"},
-		{"bad toolset", ".tool t\n.toolset no way\n", ".toolset needs a name"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(tt.src))
+			var de *Error
+			if !errors.As(err, &de) || !strings.Contains(de.Msg, tt.msg) {
+				t.Fatalf("got %v, want %q", err, tt.msg)
+			}
+		})
+	}
+}
+
+func TestParseToolset(t *testing.T) {
+	src := ".tool run_code\nRuns code.\n\n.toolset fast_code\n.tools run_code, code_task\n.tools read_file\nA fast code turn's tools.\n"
+	f, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Tools) != 1 || len(f.Toolsets) != 1 {
+		t.Fatalf("file = %+v", f)
+	}
+	ts := f.Toolsets[0]
+	if ts.Name != "fast_code" || strings.Join(ts.Tools, ",") != "run_code,code_task,read_file" || ts.Description != "A fast code turn's tools." {
+		t.Fatalf("toolset = %+v", ts)
+	}
+	for _, tt := range []struct{ name, src, msg string }{
+		{"no tools", ".toolset t\nNothing.\n", "toolset t needs a .tools line"},
+		{"bad name", ".toolset no way\n.tools a\n", "toolset name \"no way\""},
+		{"listed twice", ".toolset t\n.tools a, a\n", ".tools lists a twice"},
+		{"declared twice", ".toolset t\n.tools a\n\n.toolset t\n.tools b\n", "toolset \"t\" is declared twice"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Parse([]byte(tt.src))

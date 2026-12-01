@@ -634,12 +634,29 @@ func TestSubagentTaskDirectives(t *testing.T) {
 }
 
 func TestToolSchemaAndToolsetCompletions(t *testing.T) {
-	doc := mustOpenTestDocument(t, ".title A\nHi.\n\n.tool run_code\n.param code\n.\n")
-	var labels []string
-	for _, it := range doc.GetCompletionItems(Position{Line: 5, Character: 1}) {
-		labels = append(labels, it.Label)
+	doc := mustOpenTestDocument(t, ".title A\nHi.\n\n.tool run_code\n.param code\n.\n\n.agent worker\n\nWorks.\n\n.toolset fast_code\n.tools run_code, \n.\n\nFast tools.\n")
+	labels := func(pos Position, before string) []string {
+		var out []string
+		items := doc.GetCompletionItems(pos)
+		if before != "" {
+			items = doc.directiveCompletions(pos, []byte(before))
+		}
+		for _, it := range items {
+			out = append(out, it.Label)
+		}
+		return out
 	}
-	if !slices.Contains(labels, ".schema") || !slices.Contains(labels, ".toolset") {
-		t.Fatalf("tool directive completions = %v", labels)
+	if got := labels(Position{Line: 5, Character: 1}, ""); !slices.Contains(got, ".schema") || !slices.Contains(got, ".toolset") {
+		t.Fatalf("tool directive completions = %v", got)
+	}
+	if got := labels(Position{Line: 13, Character: 1}, ""); !slices.Contains(got, ".tools") {
+		t.Fatalf("toolset directive completions = %v", got)
+	}
+	if got := labels(Position{Line: 12, Character: len(".tools run_code, ")}, ".tools run_code, "); !slices.Contains(got, "worker") || !slices.Contains(got, "read_file") || slices.Contains(got, "run_code") {
+		t.Fatalf("toolset .tools completions = %v", got)
+	}
+	hover := doc.SectionHover(at(t, doc, "fast_code", 0))
+	if !strings.Contains(hover, "**toolset fast_code**") || !strings.Contains(hover, "`FastCodeToolsetSpecs` and `FastCodeDispatcher`") {
+		t.Fatalf("hover:\n%s", hover)
 	}
 }

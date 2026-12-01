@@ -277,13 +277,29 @@ Parameters work like `<!variables>`: nothing is declared up front, and AgentFlow
 Run a program in the sandbox.
 ```
 
-**Tools without an agent.** `.toolset name` in a tool's section puts it in a toolset, for a host that runs its own model loop. For `.toolset fast_code`, the generated code has three parts:
+**Tools without an agent.** A `.toolset` section names tools that a host's own model loop runs without an agent. It may list tools, agents, which run as subagent tasks, and the built-ins `read_file` and `list_files`:
 
-- `FastCodeToolset`, an interface with a method per tool
-- `FastCodeToolsetSpecs`, the tools as `[]afagent.ToolSpec`
-- `DispatchFastCode(ctx, impl, call)`, which decodes a call's arguments with its tool's decoder and calls the method
+```af
+.toolset fast_code
+.tools code_task, read_file, list_files
 
-A toolset's tools live in one file.
+The orchestrator's tools, for a host that runs its own model loop.
+```
+
+For `.toolset fast_code`, the generated code has:
+
+- `FastCodeToolsetSpecs`, the tools as `[]afagent.ToolSpec`. A subagent takes a task with optional `inputs` and a `label`.
+- `FastCodeToolsetTasks`, the names of its subagent tools, for `afagent.WithWorkspace`.
+- `FastCodeToolset`, an interface with a method per declared tool.
+- `FastCodeDispatcher`, with a `Tools` field for the declared tools and a func field per subagent, such as `CodeTask`, which you set with `AsTool` or `AsToolWith`. Its `Dispatch(ctx, call)` decodes each call and runs it:
+  - a declared tool's method
+  - a subagent, as a task through `afagent.DispatchTask`
+  - `read_file` and `list_files`, on the workspace of `ctx`
+
+  Its `TaskCall(call)` reports the task calls.
+- `DispatchFastCode(ctx, tools, call)`, generated when the toolset lists only declared tools.
+
+[Hosts with their own model loop](#subagent-tasks-and-the-workspace) run it with `afagent.RunBatch`.
 
 A section ends at the next `.title` or `.tool` line.
 
@@ -1002,22 +1018,18 @@ Underneath, `afagent.Loop` has these pieces:
 - results come back in call order
 - `BatchResult.Paused` says a task waits for approval
 
+```af
+.toolset fast_code
+.tools code_task, read_file, list_files
+```
+
 ```go
-ctx, _ := afagent.WithWorkspace(ctx, ws, history, "code_task") // per turn
-taskTool := aftool.TaskWithInputs(CodeTaskAgentTool)
+tools := &FastCodeDispatcher{CodeTask: executor.AsToolWith(buildPrompt)}
+ctx, _ := afagent.WithWorkspace(afagent.WithPause(ctx), ws, history, FastCodeToolsetTasks...) // per turn
 res := afagent.RunBatch(ctx, afagent.Batch{
 	Turn: turn, Calls: calls, MaxTasks: 4, Concurrency: 4,
-	TaskCall: func(c afagent.ToolCall) bool { return c.Name == taskTool.Name },
-	Dispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) {
-		if call.Name != taskTool.Name {
-			return runHostTool(ctx, call)
-		}
-		args, err := taskTool.Decode(call.Arguments)
-		if err != nil {
-			return "", err
-		}
-		return afagent.DispatchTask(ctx, call, taskTool.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, codeTask)
-	},
+	TaskCall: tools.TaskCall,
+	Dispatch: tools.Dispatch, // or route the host's other tools first
 })
 // Append res.Results; if res.Paused, end the turn as awaiting approval.
 ```

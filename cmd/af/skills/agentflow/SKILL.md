@@ -215,7 +215,8 @@ Answers customer questions about their orders.
   orchestrator's run with `StopReason` `awaiting_approval`, every call answered; set
   `ResumableTasks` to get a `*afagent.TaskInterrupt` to resume with `ResumeTask` instead. A host
   with its own model loop runs batches with `afagent.RunBatch`, gets tools without an agent from
-  `.toolset name` (`<Name>ToolsetSpecs`, `Dispatch<Name>`), pins a trained schema with `.schema`,
+  a `.toolset name` section listing tools, agents and `read_file`/`list_files` (`<Name>ToolsetSpecs`,
+  `<Name>Dispatcher` with a func field per agent), pins a trained schema with `.schema`,
   and stops sibling tasks with `afagent.PauseRun`. Don't hand-write fan-out goroutines, task
   folders, numbering or result JSON.
 - `BeforeTurn func(ctx, turn, messages) ([]Message, error)` on a generated agent replaces the

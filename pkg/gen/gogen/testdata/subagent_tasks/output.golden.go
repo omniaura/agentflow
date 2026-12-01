@@ -32,28 +32,64 @@ functions it can call. Returns what it prints.`,
 	}},
 }
 
-// FastCodeToolset runs the tools of the fast_code toolset. Each method gets the
-// call's decoded arguments; its result or error goes back to the model.
-type FastCodeToolset interface {
-	// RunCode: Run a program in the sandbox. The tools listed in the system prompt are
-	RunCode(ctx context.Context, args RunCodeArgs) (string, error)
-}
+// fastCodeToolsetCodeTask is the code_task agent as a tool of the fast_code toolset: a task, with
+// optional inputs and a label.
+var fastCodeToolsetCodeTask = aftool.TaskWithInputs(CodeTaskAgentTool)
 
 // FastCodeToolsetSpecs describes the tools of the fast_code toolset to a model.
 var FastCodeToolsetSpecs = []afagent.ToolSpec{
-	{Name: RunCodeTool.Name, Description: RunCodeTool.Description, Schema: RunCodeTool.Schema},
+	{Name: fastCodeToolsetCodeTask.Name, Description: fastCodeToolsetCodeTask.Description, Schema: fastCodeToolsetCodeTask.Schema},
+	{Name: aftool.ReadFile.Name, Description: aftool.ReadFile.Description, Schema: aftool.ReadFile.Schema},
+	{Name: aftool.ListFiles.Name, Description: aftool.ListFiles.Description, Schema: aftool.ListFiles.Schema},
 }
 
-// DispatchFastCode runs call with tools if it calls a tool of the fast_code toolset:
-// it decodes the arguments with the tool's decoder and calls its method.
-func DispatchFastCode(ctx context.Context, tools FastCodeToolset, call afagent.ToolCall) (string, error) {
+// FastCodeToolsetTasks names the tools of the fast_code toolset that run subagent
+// tasks, for afagent.WithWorkspace.
+var FastCodeToolsetTasks = []string{fastCodeToolsetCodeTask.Name}
+
+// FastCodeDispatcher runs the calls of the fast_code toolset:
+//
+// The orchestrator's tools, for a host that runs its own model loop.
+type FastCodeDispatcher struct {
+	// CodeTask runs the code_task agent on a task the model writes. Set it to
+	// (&CodeTaskAgent{...}).AsTool(...) or AsToolWith(...), or to any func.
+	CodeTask func(ctx context.Context, task string) (string, error)
+}
+
+// TaskCall reports whether call runs a subagent task, for
+// afagent.Batch.TaskCall.
+func (d *FastCodeDispatcher) TaskCall(call afagent.ToolCall) bool {
 	switch call.Name {
-	case RunCodeTool.Name:
-		args, err := RunCodeTool.Decode(call.Arguments)
+	case fastCodeToolsetCodeTask.Name:
+		return true
+	}
+	return false
+}
+
+// Dispatch runs call if it calls a tool of the fast_code toolset: it decodes
+// the arguments with the tool's decoder and runs the tool. Run it from
+// afagent.RunBatch so subagent tasks are numbered and capped as in an
+// agent's loop.
+func (d *FastCodeDispatcher) Dispatch(ctx context.Context, call afagent.ToolCall) (string, error) {
+	switch call.Name {
+	case fastCodeToolsetCodeTask.Name:
+		args, err := fastCodeToolsetCodeTask.Decode(call.Arguments)
 		if err != nil {
 			return "", err
 		}
-		return tools.RunCode(ctx, args)
+		return afagent.DispatchTask(ctx, call, fastCodeToolsetCodeTask.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, d.CodeTask)
+	case aftool.ReadFile.Name:
+		args, err := aftool.ReadFile.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return afvfs.ReadTool(ctx, args.Path, args.Offset, args.Limit)
+	case aftool.ListFiles.Name:
+		args, err := aftool.ListFiles.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return afvfs.ListTool(ctx, args.Path)
 	}
 	return "", fmt.Errorf("tool %s is not in the fast_code toolset", call.Name)
 }

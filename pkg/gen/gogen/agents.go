@@ -3,7 +3,6 @@ package gogen
 import (
 	"bytes"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -679,55 +678,125 @@ func genAgentServer(buf *bytes.Buffer, a *decl.Agent, name, system string, retur
 	buf.WriteString("if stream != nil {\nstream.Send(\"done\", resp)\nreturn\n}\nafhttp.WriteJSON(w, r, http.StatusOK, resp)\n}\n\n")
 }
 
-// genToolsets writes, per .toolset named by the file's tools, a
-// <Name>Toolset interface with a method per tool, <Name>ToolsetSpecs
-// describing them to a model, and Dispatch<Name>, which decodes a call's
-// arguments with its tool's decoder and runs its method: a host's own
-// loop gets the tools without declaring an agent.
+// genToolsets writes, per .toolset section, what a host's own model loop
+// needs to run its tools without an agent: <Name>ToolsetSpecs describing
+// them to a model, <Name>ToolsetTasks naming its subagent tools, a
+// <Name>Toolset interface with a method per declared tool, and
+// <Name>Dispatcher, whose Dispatch decodes a call's arguments and runs it:
+// a declared tool's method, a subagent as a task (afagent.DispatchTask), or
+// read_file and list_files on the context's workspace. A toolset of
+// declared tools only also gets Dispatch<Name>(ctx, tools, call).
 func genToolsets(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, imports map[string]bool) error {
-	var names []string
-	members := map[string][]*decl.Tool{}
-	for _, t := range f.Tools {
-		if t.Toolset == "" {
-			continue
-		}
-		if members[t.Toolset] == nil {
-			names = append(names, t.Toolset)
-		}
-		members[t.Toolset] = append(members[t.Toolset], t)
-	}
-	for _, name := range names {
-		for _, s := range siblings {
-			if s.Tool != nil && s.Tool.Toolset == name {
-				return &DeclError{Offset: members[name][0].Start, Err: fmt.Errorf("toolset %s has tools in %s too; declare a toolset's tools in one file", name, filepath.Base(s.Path))}
+	for _, ts := range f.Toolsets {
+		var refs []toolRef
+		var methods, subs, files []toolRef
+		set := camel(ts.Name)
+		for _, name := range ts.Tools {
+			t, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, name)
+			switch {
+			case err != nil:
+				return &DeclError{Offset: ts.Start, Err: fmt.Errorf("toolset %s: %w", ts.Name, err)}
+			case sub != nil && strings.TrimSpace(sub.Description) == "":
+				return &DeclError{Offset: ts.Start, Err: fmt.Errorf("toolset %s: agent %s needs a description to be called as a tool: the model reads it to know when to call it", ts.Name, sub.Name)}
+			case sub != nil:
+				r := toolRef{sub: sub, inputs: lowerFirst(set) + "Toolset" + camel(sub.Name)}
+				refs, subs = append(refs, r), append(subs, r)
+			case t.Builtin && slices.Contains(decl.WorkspaceBuiltins, t.Name):
+				r := toolRef{tool: t}
+				refs, files = append(refs, r), append(files, r)
+			case t.Builtin:
+				return &DeclError{Offset: ts.Start, Err: fmt.Errorf("toolset %s: %s needs an agent's Messenger; a toolset can't list it", ts.Name, t.Name)}
+			default:
+				r := toolRef{tool: t}
+				refs, methods = append(refs, r), append(methods, r)
 			}
 		}
 		imports["context"] = true
 		imports["fmt"] = true
 		imports[AfagentImport] = true
-		set := camel(name)
-		fmt.Fprintf(buf, "// %sToolset runs the tools of the %s toolset. Each method gets the\n// call's decoded arguments; its result or error goes back to the model.\n", set, name)
-		fmt.Fprintf(buf, "type %sToolset interface {\n", set)
-		for _, t := range members[name] {
-			tn := camel(t.Name)
-			if desc := firstLine(t.Description); desc != "" {
-				fmt.Fprintf(buf, "// %s: %s\n", tn, desc)
-			}
-			fmt.Fprintf(buf, "%s(ctx context.Context, args %sArgs) (string, error)\n", tn, tn)
+		if len(subs) > 0 || len(files) > 0 {
+			imports[AftoolImport] = true
 		}
-		buf.WriteString("}\n\n")
-		fmt.Fprintf(buf, "// %sToolsetSpecs describes the tools of the %s toolset to a model.\nvar %sToolsetSpecs = []afagent.ToolSpec{\n", set, name, set)
-		for _, t := range members[name] {
-			d := camel(t.Name) + "Tool"
+		if len(files) > 0 {
+			imports[AfvfsImport] = true
+		}
+		if len(methods) > 0 {
+			fmt.Fprintf(buf, "// %sToolset runs the declared tools of the %s toolset. Each method\n// gets the call's decoded arguments; its result or error goes back to the\n// model.\n", set, ts.Name)
+			fmt.Fprintf(buf, "type %sToolset interface {\n", set)
+			for _, r := range methods {
+				tn := camel(r.tool.Name)
+				if desc := firstLine(r.tool.Description); desc != "" {
+					fmt.Fprintf(buf, "// %s: %s\n", tn, desc)
+				}
+				fmt.Fprintf(buf, "%s(ctx context.Context, args %sArgs) (string, error)\n", tn, tn)
+			}
+			buf.WriteString("}\n\n")
+		}
+		for _, r := range subs {
+			fmt.Fprintf(buf, "// %s is the %s agent as a tool of the %s toolset: a task, with\n// optional inputs and a label.\nvar %s = aftool.TaskWithInputs(%sAgentTool)\n\n", r.inputs, r.sub.Name, ts.Name, r.inputs, camel(r.sub.Name))
+		}
+		fmt.Fprintf(buf, "// %sToolsetSpecs describes the tools of the %s toolset to a model.\nvar %sToolsetSpecs = []afagent.ToolSpec{\n", set, ts.Name, set)
+		for _, r := range refs {
+			d := r.def()
 			fmt.Fprintf(buf, "{Name: %s.Name, Description: %s.Description, Schema: %s.Schema},\n", d, d, d)
 		}
 		buf.WriteString("}\n\n")
-		fmt.Fprintf(buf, "// Dispatch%s runs call with tools if it calls a tool of the %s toolset:\n// it decodes the arguments with the tool's decoder and calls its method.\nfunc Dispatch%s(ctx context.Context, tools %sToolset, call afagent.ToolCall) (string, error) {\nswitch call.Name {\n", set, name, set, set)
-		for _, t := range members[name] {
-			d := camel(t.Name) + "Tool"
-			fmt.Fprintf(buf, "case %s.Name:\nargs, err := %s.Decode(call.Arguments)\nif err != nil {\nreturn \"\", err\n}\nreturn tools.%s(ctx, args)\n", d, d, camel(t.Name))
+		fmt.Fprintf(buf, "// %sToolsetTasks names the tools of the %s toolset that run subagent\n// tasks, for afagent.WithWorkspace.\nvar %sToolsetTasks = []string{", set, ts.Name, set)
+		for i, r := range subs {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			fmt.Fprintf(buf, "%s.Name", r.def())
 		}
-		fmt.Fprintf(buf, "}\nreturn \"\", fmt.Errorf(\"tool %%s is not in the %s toolset\", call.Name)\n}\n\n", name)
+		buf.WriteString("}\n\n")
+
+		fmt.Fprintf(buf, "// %sDispatcher runs the calls of the %s toolset", set, ts.Name)
+		if ts.Description != "" {
+			buf.WriteString(":\n//\n")
+			for _, l := range strings.Split(ts.Description, "\n") {
+				fmt.Fprintf(buf, "// %s\n", strings.TrimRight(l, " \t"))
+			}
+		} else {
+			buf.WriteString(".\n")
+		}
+		fmt.Fprintf(buf, "type %sDispatcher struct {\n", set)
+		if len(methods) > 0 {
+			fmt.Fprintf(buf, "// Tools runs the toolset's declared tools.\nTools %sToolset\n", set)
+		}
+		for _, r := range subs {
+			sn := camel(r.sub.Name)
+			fmt.Fprintf(buf, "// %s runs the %s agent on a task the model writes. Set it to\n// (&%sAgent{...}).AsTool(...) or AsToolWith(...), or to any func.\n%s func(ctx context.Context, task string) (string, error)\n", sn, r.sub.Name, sn, sn)
+		}
+		buf.WriteString("}\n\n")
+		if len(subs) > 0 {
+			fmt.Fprintf(buf, "// TaskCall reports whether call runs a subagent task, for\n// afagent.Batch.TaskCall.\nfunc (d *%sDispatcher) TaskCall(call afagent.ToolCall) bool {\nswitch call.Name {\ncase ", set)
+			for i, r := range subs {
+				if i > 0 {
+					buf.WriteString(", ")
+				}
+				fmt.Fprintf(buf, "%s.Name", r.def())
+			}
+			buf.WriteString(":\nreturn true\n}\nreturn false\n}\n\n")
+		}
+		fmt.Fprintf(buf, "// Dispatch runs call if it calls a tool of the %s toolset: it decodes\n// the arguments with the tool's decoder and runs the tool. Run it from\n// afagent.RunBatch so subagent tasks are numbered and capped as in an\n// agent's loop.\nfunc (d *%sDispatcher) Dispatch(ctx context.Context, call afagent.ToolCall) (string, error) {\nswitch call.Name {\n", ts.Name, set)
+		for _, r := range refs {
+			d := r.def()
+			fmt.Fprintf(buf, "case %s.Name:\nargs, err := %s.Decode(call.Arguments)\nif err != nil {\nreturn \"\", err\n}\n", d, d)
+			switch {
+			case r.sub != nil:
+				fmt.Fprintf(buf, "return afagent.DispatchTask(ctx, call, %s.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, d.%s)\n", d, camel(r.sub.Name))
+			case r.tool.Name == "read_file":
+				buf.WriteString("return afvfs.ReadTool(ctx, args.Path, args.Offset, args.Limit)\n")
+			case r.tool.Name == "list_files":
+				buf.WriteString("return afvfs.ListTool(ctx, args.Path)\n")
+			default:
+				fmt.Fprintf(buf, "if d.Tools == nil {\nreturn \"\", fmt.Errorf(\"the %s toolset's tools are not set up\")\n}\nreturn d.Tools.%s(ctx, args)\n", ts.Name, camel(r.tool.Name))
+			}
+		}
+		fmt.Fprintf(buf, "}\nreturn \"\", fmt.Errorf(\"tool %%s is not in the %s toolset\", call.Name)\n}\n\n", ts.Name)
+		if len(methods) > 0 && len(subs) == 0 {
+			fmt.Fprintf(buf, "// Dispatch%s runs call with tools if it calls a tool of the %s toolset.\nfunc Dispatch%s(ctx context.Context, tools %sToolset, call afagent.ToolCall) (string, error) {\nreturn (&%sDispatcher{Tools: tools}).Dispatch(ctx, call)\n}\n\n", set, ts.Name, set, set, set)
+		}
 	}
 	return nil
 }

@@ -99,6 +99,7 @@ type linter struct {
 	read       ast.ReadFunc
 	outputs    []string
 	agents     []*decl.Agent
+	toolsets   []*decl.Toolset
 	hasTitle   bool
 	hasContent bool
 }
@@ -135,6 +136,27 @@ func (l *linter) check(tokens token.Slice) {
 	}
 	for _, a := range l.agents {
 		l.checkAgent(a)
+	}
+	for _, ts := range l.toolsets {
+		l.checkToolset(ts)
+	}
+}
+
+// checkToolset reports a toolset whose tools are not in the package, or
+// can't run without an agent.
+func (l *linter) checkToolset(ts *decl.Toolset) {
+	siblings := ast.SiblingToolsRead(l.name, l.read)
+	off := ts.Start
+	for _, name := range ts.Tools {
+		t, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, name)
+		switch {
+		case err != nil:
+			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("toolset %s: %v", ts.Name, err))
+		case sub != nil && strings.TrimSpace(sub.Description) == "":
+			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("toolset %s: agent %s needs a description to be called as a tool: the model reads it to know when to call it", ts.Name, sub.Name))
+		case sub == nil && t.Builtin && !slices.Contains(decl.WorkspaceBuiltins, t.Name):
+			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("toolset %s: %s needs an agent's Messenger; a toolset can't list it", ts.Name, t.Name))
+		}
 	}
 }
 
@@ -241,6 +263,9 @@ func (l *linter) checkSection(tok token.T) {
 		}
 	case *decl.Route:
 		key = "route " + s.Method + " " + s.Path
+	case *decl.Toolset:
+		key = fmt.Sprintf("toolset %q", s.Name)
+		l.toolsets = append(l.toolsets, s)
 	case *decl.Agent:
 		key = fmt.Sprintf("agent %q", s.Name)
 		l.agents = append(l.agents, s)
