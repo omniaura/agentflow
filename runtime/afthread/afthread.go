@@ -212,6 +212,10 @@ func Run(ctx context.Context, s Store, owner, id string, agent Agent) (afagent.R
 		return msgs, save(ctx, msgs)
 	}
 	res, runErr := runAgent(ctx, agent, msgs, before)
+	// A run that ended mid-batch, interrupted or deferred, leaves calls
+	// unanswered; no provider accepts such a conversation, so the thread
+	// saves each with a failed result instead of breaking every later run.
+	res.Messages = answerPending(res.Messages, runErr)
 	var saveErr error
 	if len(res.Messages) > 0 {
 		saveErr = save(context.WithoutCancel(ctx), res.Messages)
@@ -252,4 +256,30 @@ func sameStart(msgs, prefix []afagent.Message) bool {
 		}
 	}
 	return true
+}
+
+// PendingResult is the result the thread saves for a call its run left
+// unanswered.
+const PendingResult = "not run: the run ended before this call was answered"
+
+// answerPending answers the calls msgs leaves unanswered with failed
+// results.
+func answerPending(msgs []afagent.Message, runErr error) []afagent.Message {
+	pending := afagent.Unanswered(msgs)
+	if len(pending) == 0 {
+		return msgs
+	}
+	text := PendingResult
+	if runErr != nil {
+		text += ": " + runErr.Error()
+	}
+	results := make([]afagent.Message, len(pending))
+	for i, c := range pending {
+		results[i] = afagent.Message{Role: afagent.Tool, ToolCallID: c.ID, Content: text, IsError: true}
+	}
+	answered, err := afagent.Answer(msgs, results...)
+	if err != nil {
+		return msgs
+	}
+	return answered
 }
