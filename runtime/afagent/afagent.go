@@ -475,7 +475,15 @@ type CallInfo struct {
 	// Batch is the turn's calls that are dispatched, in the model's order.
 	// Calls ValidateToolCall or MaxToolCalls refused are left out.
 	Batch []ToolCall
+	// ResumableTasks is the Loop's: whether a subagent task's interruption
+	// may end the run (see DispatchTask).
+	ResumableTasks bool
 }
+
+// StopAwaitingApproval is the Result.StopReason of a run that ended after
+// a batch in which a subagent task waited for its host, such as for a
+// user's approval (TaskNeedsApproval).
+const StopAwaitingApproval = "awaiting_approval"
 
 type callKey struct{}
 
@@ -509,8 +517,8 @@ type Loop struct {
 	// completed results, but has no result for the interrupted or unstarted
 	// calls (Result.Interrupted, Unanswered). The host must resolve all
 	// outstanding calls before passing that conversation to a provider again.
-	// A *TaskInterrupt, a subagent task's own interruption, always
-	// interrupts, whether InterruptTool is set or not.
+	// A subagent task's result (*TaskError) never interrupts; see
+	// ResumableTasks for a task's own interruption.
 	InterruptTool func(error) bool
 	// DeferTool, when set, classifies a dispatch error that leaves the call
 	// unanswered for later resolution (such as human approval) while still
@@ -616,6 +624,14 @@ type Loop struct {
 	// above 0 further caps the ConcurrentCall ones.
 	ConcurrentCall  func(ToolCall) bool
 	ConcurrentLimit int
+	// ResumableTasks lets a subagent task's interruption (its InterruptTool
+	// or DeferTool matched, or a hook stopped it with calls unanswered) end
+	// the run with a *TaskInterrupt, leaving the task's call unanswered for
+	// the host to resume (ResumeSubtask). Without it, the task's call is
+	// answered with a TaskNeedsApproval envelope, the batch's other calls
+	// run on, and the run ends after the batch with StopReason
+	// StopAwaitingApproval and no unanswered call.
+	ResumableTasks bool
 	// StopOnLoopBreak ends the run with ErrLoopBroken when
 	// MaxConsecutiveToolCalls catches a loop, instead of withholding tools
 	// for a synthesis turn. The repeated call still gets LoopBreakResult, so
@@ -963,19 +979,19 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 				}
 			}
 		}
-		results, attempted, deferred, interrupted, interrupt := l.runTools(ctx, res.Turns, calls, validationErrs, limitRefused)
-		res.Messages = append(res.Messages, results...)
-		res.ToolCalls += attempted
-		if len(deferred) > 0 {
-			res.Deferred = deferred
+		b := l.runTools(ctx, res.Turns, calls, validationErrs, limitRefused)
+		res.Messages = append(res.Messages, b.results...)
+		res.ToolCalls += b.counted
+		if len(b.deferred) > 0 {
+			res.Deferred = b.deferred
 		}
-		if len(interrupted) > 0 {
-			res.Interrupted = interrupted
+		if len(b.interrupted) > 0 {
+			res.Interrupted = b.interrupted
 		}
-		if interrupt != nil {
-			return res, interrupt
+		if b.err != nil {
+			return res, b.err
 		}
-		if len(deferred) > 0 {
+		if len(b.deferred) > 0 {
 			return res, ErrDeferred
 		}
 		if l.AfterTools != nil {
@@ -991,6 +1007,12 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 				return res, err
 			}
 			res.Messages = msgs
+		}
+		if b.paused {
+			// A task waits for its host, such as for an approval: every
+			// call is answered, and the run ends after the batch.
+			res.StopReason = StopAwaitingApproval
+			return res, nil
 		}
 		if limitHit && res.Turns < maxTurns && len(turnTools) > 0 && l.ToolLimitMessage != "" && !toolLimitNudged {
 			toolLimitNudged = true
@@ -1040,16 +1062,26 @@ type outcome struct {
 	err         error
 	interrupted bool
 	deferred    bool
+	// paused is a subagent task answered as waiting for its host.
+	paused bool
 }
 
-// isInterrupt reports whether err ends the run: a subagent task's
-// interruption, or what InterruptTool matches.
+// isInterrupt reports whether err ends the run: a resumable subagent
+// task's interruption, or what InterruptTool matches. A task's answered
+// result (*TaskError) never does.
 func (l *Loop) isInterrupt(err error) bool {
 	if err == nil {
 		return false
 	}
+	var te *TaskError
+	if errors.As(err, &te) {
+		return false
+	}
 	var ti *TaskInterrupt
-	return errors.As(err, &ti) || (l.InterruptTool != nil && l.InterruptTool(err))
+	if errors.As(err, &ti) {
+		return l.ResumableTasks
+	}
+	return l.InterruptTool != nil && l.InterruptTool(err)
 }
 
 // runCall dispatches one call and classifies its outcome.
@@ -1058,7 +1090,19 @@ func (l *Loop) runCall(ctx context.Context, turn int, call ToolCall) outcome {
 	out, err := l.dispatch(ctx, call)
 	o := outcome{msg: Message{Role: Tool, ToolCallID: call.ID, Content: out}, err: err}
 	o.interrupted = l.isInterrupt(err)
-	o.deferred = !o.interrupted && err != nil && l.DeferTool != nil && l.DeferTool(err)
+	var te *TaskError
+	var ti *TaskInterrupt
+	switch {
+	case o.interrupted || err == nil:
+	case errors.As(err, &te):
+		o.paused = te.Envelope.Status == TaskNeedsApproval
+	case errors.As(err, &ti):
+		// A task's interruption that isn't resumable here is answered as
+		// waiting, so no call is left unanswered.
+		err = &TaskError{Envelope: ti.envelope(TaskNeedsApproval, ti.Reason), Interrupt: ti}
+		o.err, o.paused = err, true
+	}
+	o.deferred = !o.interrupted && !o.paused && err != nil && l.DeferTool != nil && l.DeferTool(err)
 	if err != nil && !o.deferred {
 		o.msg.Content, o.msg.IsError = l.formatToolErr(err), true
 	}
@@ -1070,10 +1114,23 @@ func (l *Loop) runCall(ctx context.Context, turn int, call ToolCall) outcome {
 	return o
 }
 
+// batch is what a turn's tool calls came to.
+type batch struct {
+	// results are the tool messages, in call order.
+	results     []Message
+	counted     int
+	deferred    []ToolCall
+	interrupted []ToolCall
+	// paused is a task answered as waiting for its host.
+	paused bool
+	// err is the interruption that ended the batch.
+	err error
+}
+
 // runTools runs the calls of one turn and returns their results in call
 // order, since providers expect them so, with the calls deferred and
 // interrupted, and the interruption that ended the batch.
-func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validationErrs []error, limitRefused []bool) (results []Message, counted int, deferred, interrupted []ToolCall, err error) {
+func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validationErrs []error, limitRefused []bool) (b batch) {
 	refused := func(i int) bool { return (validationErrs != nil && validationErrs[i] != nil) || limitRefused[i] }
 	refusal := func(i int) Message {
 		call := calls[i]
@@ -1086,65 +1143,65 @@ func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validat
 	}
 	counts := func(call ToolCall) bool { return l.CountToolCall == nil || l.CountToolCall(call) }
 	var (
-		batch    []ToolCall
-		index    = make([]int, len(calls))
-		together = make([]bool, len(calls))
+		dispatched []ToolCall
+		index      = make([]int, len(calls))
+		together   = make([]bool, len(calls))
 	)
 	for i, call := range calls {
 		if refused(i) {
 			continue
 		}
-		index[i] = len(batch)
-		batch = append(batch, call)
+		index[i] = len(dispatched)
+		dispatched = append(dispatched, call)
 		together[i] = l.ConcurrentCall != nil && l.ConcurrentCall(call)
 	}
 	callCtx := func(i int) context.Context {
-		return context.WithValue(ctx, callKey{}, CallInfo{Turn: turn, Index: index[i], Batch: batch})
+		return context.WithValue(ctx, callKey{}, CallInfo{Turn: turn, Index: index[i], Batch: dispatched, ResumableTasks: l.ResumableTasks})
 	}
 	var interrupts []error
 	collect := func(call ToolCall, o outcome) {
+		b.paused = b.paused || o.paused
 		switch {
 		case o.interrupted:
-			interrupted = append(interrupted, call)
+			b.interrupted = append(b.interrupted, call)
 			interrupts = append(interrupts, o.err)
 		case o.deferred:
-			deferred = append(deferred, call)
+			b.deferred = append(b.deferred, call)
 		default:
-			results = append(results, o.msg)
+			b.results = append(b.results, o.msg)
 		}
 	}
-	done := func() ([]Message, int, []ToolCall, []ToolCall, error) {
+	done := func() batch {
 		switch len(interrupts) {
 		case 0:
-			return results, counted, deferred, interrupted, nil
 		case 1:
-			return results, counted, deferred, interrupted, interrupts[0]
+			b.err = interrupts[0]
+		default:
+			b.err = errors.Join(interrupts...)
 		}
-		return results, counted, deferred, interrupted, errors.Join(interrupts...)
+		return b
 	}
-	// runGroup runs calls[from:to] at once, at most limit at a time, and
-	// returns their outcomes in call order.
-	runGroup := func(from, to, limit int, capTogether int) []outcome {
+	// runGroup runs calls[from:to] at once and returns their outcomes in
+	// call order. ConcurrentCall calls run at most taskLimit at a time and
+	// the others at most otherLimit, so tasks don't take other calls' slots.
+	runGroup := func(from, to, otherLimit, taskLimit int) []outcome {
 		outs := make([]outcome, to-from)
-		sem := make(chan struct{}, limit)
-		var capSem chan struct{}
-		if capTogether > 0 {
-			capSem = make(chan struct{}, capTogether)
-		}
+		other := make(chan struct{}, max(1, otherLimit))
+		tasks := make(chan struct{}, max(1, taskLimit))
 		var wg sync.WaitGroup
 		for i := from; i < to; i++ {
 			if refused(i) {
 				continue
+			}
+			sem := other
+			if together[i] {
+				sem = tasks
 			}
 			wg.Add(1)
 			sem <- struct{}{}
 			go func(i int) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				if capSem != nil && together[i] {
-					capSem <- struct{}{}
-					defer func() { <-capSem }()
-				}
 				outs[i-from] = l.runCall(callCtx(i), turn, calls[i])
 			}(i)
 		}
@@ -1152,6 +1209,11 @@ func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validat
 		return outs
 	}
 	gated := l.InterruptTool != nil || l.DeferTool != nil
+	// Tasks run up to ConcurrentLimit at once, or Concurrency without one.
+	taskLimit := l.ConcurrentLimit
+	if taskLimit <= 0 {
+		taskLimit = l.Concurrency
+	}
 
 	if !gated && l.Concurrency > 1 && len(calls) > 1 {
 		// Every call at once. Refusals are reported first, in order, as
@@ -1161,13 +1223,13 @@ func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validat
 			if refused(i) {
 				refusals[i] = refusal(i)
 			} else if counts(calls[i]) {
-				counted++
+				b.counted++
 			}
 		}
-		outs := runGroup(0, len(calls), l.Concurrency, l.ConcurrentLimit)
+		outs := runGroup(0, len(calls), l.Concurrency, taskLimit)
 		for i, call := range calls {
 			if m, ok := refusals[i]; ok {
-				results = append(results, m)
+				b.results = append(b.results, m)
 				continue
 			}
 			collect(call, outs[i])
@@ -1183,12 +1245,13 @@ func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validat
 			}
 			if j-i > 1 {
 				if gated && ctx.Err() != nil {
-					return results, counted, deferred, interrupted, ctx.Err()
+					b.err = ctx.Err()
+					return b
 				}
-				outs := runGroup(i, j, l.ConcurrentLimit, 0)
+				outs := runGroup(i, j, 1, l.ConcurrentLimit)
 				for k := i; k < j; k++ {
 					if counts(calls[k]) {
-						counted++
+						b.counted++
 					}
 					collect(calls[k], outs[k-i])
 				}
@@ -1200,16 +1263,17 @@ func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validat
 			}
 		}
 		if refused(i) {
-			results = append(results, refusal(i))
+			b.results = append(b.results, refusal(i))
 			i++
 			continue
 		}
 		if gated && ctx.Err() != nil {
-			return results, counted, deferred, interrupted, ctx.Err()
+			b.err = ctx.Err()
+			return b
 		}
 		o := l.runCall(callCtx(i), turn, calls[i])
 		if counts(calls[i]) {
-			counted++
+			b.counted++
 		}
 		collect(calls[i], o)
 		if o.interrupted {

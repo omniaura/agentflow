@@ -272,3 +272,13 @@ func TestReadAndListTools(t *testing.T) {
 		t.Fatalf("empty list_files = %q", got)
 	}
 }
+
+func TestReadToolReportsTheResolvedPath(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory(Limits{})
+	_ = m.WriteFile(ctx, "/tasks/2/out.txt", []byte("x"))
+	got, err := ReadTool(WithFS(ctx, &View{FS: m, Dir: "/tasks/2"}), "out.txt", 0, 0)
+	if err != nil || !strings.HasPrefix(got, "File /tasks/2/out.txt,") {
+		t.Fatalf("read_file = %q, %v", got, err)
+	}
+}

@@ -143,6 +143,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 				buf.WriteString("; 0 or less leaves them to\n// Concurrency.\n")
 			}
 			buf.WriteString("MaxTasks int\n")
+			buf.WriteString("// ResumableTasks lets a subagent task that its InterruptTool or DeferTool\n// stopped, such as for an approval, end the run with an\n// *afagent.TaskInterrupt for the host to resume with ResumeTask. Without\n// it, the task is answered with a needs_approval envelope, the batch runs\n// on, and the run stops after it (StopReason afagent.StopAwaitingApproval)\n// with every call answered.\nResumableTasks bool\n")
 		}
 		if a.Workspace {
 			buf.WriteString("// Workspace is the files the run's tools and subagent tasks share; each\n// task gets a folder, /tasks/<n>/. Nil means the workspace of a task this\n// run is for, or else a new in-memory one, discarded with the run.\nWorkspace afvfs.FS\n")
@@ -170,9 +171,9 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		buf.WriteString("// FormatToolError formats recoverable tool errors into tool messages.\nFormatToolError func(error) string\n")
 		buf.WriteString("// ValidateToolCall checks each call before dispatch and MaxToolCalls.\nValidateToolCall func(ctx context.Context, call afagent.ToolCall) error\n")
 		if a.LoopBreak > 0 {
-			fmt.Fprintf(buf, "// MaxConsecutiveToolCalls breaks repeated identical single-tool loops; 0 or less means %d.\n// Run as a task, a loop ends the task as failed.\nMaxConsecutiveToolCalls int\n", a.LoopBreak)
+			fmt.Fprintf(buf, "// MaxConsecutiveToolCalls breaks repeated identical single-tool loops; 0 or less means %d.\n// Run as a task in a caller's workspace, a loop ends the task as failed.\nMaxConsecutiveToolCalls int\n", a.LoopBreak)
 		} else {
-			buf.WriteString("// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.\n// Run as a task, a loop ends the task as failed, and 0 means\n// afagent.DefaultTaskLoopBreak; a negative value turns it off.\nMaxConsecutiveToolCalls int\n")
+			buf.WriteString("// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.\n// Run as a task in a caller's workspace, a loop ends the task as failed,\n// and 0 means afagent.DefaultTaskLoopBreak; a negative value turns it off.\nMaxConsecutiveToolCalls int\n")
 		}
 		buf.WriteString("// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic\n// tool error emitted when MaxConsecutiveToolCalls breaks a loop.\nLoopBreakMessage string\nLoopBreakResult string\n")
 		buf.WriteString("// ToolsForTurn optionally resolves the offered tools before each model call\n// (dispatch still enforces the prepared catalog).\nToolsForTurn func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.ToolSpec, error)\n")
@@ -199,7 +200,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 			buf.WriteString("// Context configures context-window budgeting, compaction, proactive\n// folding, and overflow recovery declared on this agent.\nContext afcompact.ContextConfig\n")
 			buf.WriteString("// threadBefore is wired by ForThread to run after the context controller.\nthreadBefore func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)\n")
 		}
-		buf.WriteString("// taskRun marks a run as another agent's task: a repeated tool call\n// ends it as failed.\ntaskRun bool\n")
+		buf.WriteString("// taskRun marks a run as a task in another agent's workspace: a repeated\n// tool call ends it as failed.\ntaskRun bool\n")
 		if returns != nil {
 			fmt.Fprintf(buf, "// Check, when set, vets a decoded answer beyond its schema, such as\n// that it covers every input. Its error goes back to the model as\n// written, and the model answers again within MaxTurns.\nCheck func(ctx context.Context, out %sOutput) error\n", camel(returns.Name))
 		} else {
@@ -288,7 +289,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 				taskTools += ", " + r.def() + ".Name"
 			}
 			fmt.Fprintf(buf, "ws := a.Workspace\nif ws == nil {\nws = afvfs.FromContext(ctx)\n}\nif ws == nil {\nws = afvfs.NewMemory(afvfs.Limits{%s})\n}\n", limits)
-			fmt.Fprintf(buf, "if ctx, err = afagent.WithWorkspace(ctx, ws%s); err != nil {\nreturn %s{}, err\n}\n", taskTools, result)
+			fmt.Fprintf(buf, "if ctx, err = afagent.WithWorkspace(ctx, ws, messages%s); err != nil {\nreturn %s{}, err\n}\n", taskTools, result)
 		}
 		modelExpr := "a.Model"
 		if hasWatchdog {
@@ -308,7 +309,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 			for i, r := range subs {
 				names[i] = r.def() + ".Name"
 			}
-			fmt.Fprintf(buf, "ConcurrentCall: func(call afagent.ToolCall) bool {\nswitch call.Name {\ncase %s:\nreturn true\n}\nreturn false\n},\nConcurrentLimit: maxTasks,\n", strings.Join(names, ", "))
+			fmt.Fprintf(buf, "ConcurrentCall: func(call afagent.ToolCall) bool {\nswitch call.Name {\ncase %s:\nreturn true\n}\nreturn false\n},\nConcurrentLimit: maxTasks,\nResumableTasks: a.ResumableTasks,\n", strings.Join(names, ", "))
 		}
 		if returns == nil {
 			buf.WriteString("Output: a.Output,\nCheck: a.CheckOutput,\n}\n")
@@ -393,7 +394,7 @@ func genAgentAsTool(buf *bytes.Buffer, a *decl.Agent, name, system string, retur
 	case system != "":
 		fmt.Fprintf(buf, "func (a *%sAgent) AsTool(system *%s) func(ctx context.Context, task string) (string, error) {\nreturn a.AsToolWith(func(context.Context, string, []afagent.ToolSpec) (*%s, error) { return system, nil })\n}\n\n", name, system, system)
 		fmt.Fprintf(buf, "// AsToolWith is AsTool with the system prompt built for each task, from\n// the task and the tools SelectTools picked for it, such as to list their\n// signatures. The prompt renders exactly as its template is written.\n")
-		fmt.Fprintf(buf, "func (a *%sAgent) AsToolWith(build %s (*%s, error)) func(ctx context.Context, task string) (string, error) {\nreturn func(ctx context.Context, task string) (string, error) {\nreturn afagent.RunSubtask(ctx, a.subtask(task, %s (string, error) {\nsystem, err := build(ctx, task, tools)\nif err != nil {\nreturn \"\", err\n}\nif system == nil {\nreturn \"\", errors.New(\"the %s agent has no system prompt for the task\")\n}\nreturn system.String(), nil\n}))\n}\n}\n\n", name, build, system, build, a.Name)
+		fmt.Fprintf(buf, "func (a *%sAgent) AsToolWith(build %s (*%s, error)) func(ctx context.Context, task string) (string, error) {\nreturn func(ctx context.Context, task string) (string, error) {\nreturn afagent.RunSubtask(ctx, a.subtask(task, %s (string, error) {\nsystem, err := build(ctx, task, tools)\nif err != nil {\nreturn \"\", err\n}\nreturn system.String(), nil\n}))\n}\n}\n\n", name, build, system, build)
 	case a.SystemNone:
 		fmt.Fprintf(buf, "func (a *%sAgent) AsTool() func(ctx context.Context, task string) (string, error) {\nreturn a.AsToolWith(func(context.Context, string, []afagent.ToolSpec) (string, error) { return a.System, nil })\n}\n\n", name)
 		fmt.Fprintf(buf, "// AsToolWith is AsTool with the system prompt built for each task, from\n// the task and the tools SelectTools picked for it.\n")
@@ -407,7 +408,7 @@ func genAgentAsTool(buf *bytes.Buffer, a *decl.Agent, name, system string, retur
 
 	fmt.Fprintf(buf, "func (a *%sAgent) subtask(task string, system %s (string, error)) afagent.Subtask {\nreturn afagent.Subtask{\nAgent: %sAgentTool.Name,\nTask: task,\nAvailable: a.AdditionalTools,\nAllow: a.Allow,\nSelect: a.SelectTools,\nHideSelected: a.HideSelectedTools,\nDispatch: a.DispatchAdditional,\nSystem: system,\nRun: a.runTask,\n}\n}\n\n", name, build, name)
 
-	fmt.Fprintf(buf, "// runTask runs the agent as a task, offering tools besides its own.\nfunc (a *%sAgent) runTask(ctx context.Context, system string, tools []afagent.ToolSpec, messages []afagent.Message) (afagent.Result, string, error) {\nagent := *a\nagent.AdditionalTools = tools\nagent.taskRun = true\nres, err := agent.run(ctx, system, messages)\n", name)
+	fmt.Fprintf(buf, "// runTask runs the agent as a task, offering tools besides its own.\nfunc (a *%sAgent) runTask(ctx context.Context, system string, tools []afagent.ToolSpec, messages []afagent.Message) (afagent.Result, string, error) {\nagent := *a\nagent.AdditionalTools = tools\n// In a caller's workspace, a task that repeats a call fails.\nif t := afagent.TaskFromContext(ctx); t != nil && t.Folder != \"\" {\nagent.taskRun = true\n}\nres, err := agent.run(ctx, system, messages)\n", name)
 	if returns != nil {
 		imports["encoding/json"] = true
 		buf.WriteString("if err != nil || res.StopReason != \"\" {\nreturn res.Result, \"\", err\n}\nb, err := json.Marshal(res.Output)\nreturn res.Result, string(b), err\n}\n\n")

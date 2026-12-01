@@ -684,7 +684,7 @@ tracker := &TrackerAgent{Model: model, Tools: &courier{}}
 concierge := &ConciergeAgent{Model: model, Tools: &shop{}, Tracker: tracker.AsTool(&Support{})}
 ```
 
-The subagent has its own model, tools, turn limit and events, and sees only the task, so the calling model must put everything it needs in it. A subagent run as a task that repeats the same tool call with the same arguments `afagent.DefaultTaskLoopBreak` (3) turns in a row ends as failed, rather than spending its turns; its `MaxConsecutiveToolCalls` changes the count, and a negative value turns this off. An agent can't list itself, agents can't call each other in a cycle, and a subagent needs a description. At run time, `AsTool` refuses to nest subagents deeper than `afagent.MaxDepth` (8), which also covers custom wiring the static check can't see.
+The subagent has its own model, tools, turn limit and events, and sees only the task, so the calling model must put everything it needs in it. An agent can't list itself, agents can't call each other in a cycle, and a subagent needs a description. At run time, `AsTool` refuses to nest subagents deeper than `afagent.MaxDepth` (8), which also covers custom wiring the static check can't see.
 
 **Messaging other agents.** `send_message` and `list_agents` are built-in tools, unless the package declares a tool or agent with one of those names:
 
@@ -896,7 +896,7 @@ func (s *sandbox) RunCode(ctx context.Context, args RunCodeArgs) (string, error)
 /tasks/1/...         files the task wrote
 ```
 
-A task writes only in its own folder, and relative paths resolve there. Other tasks' folders are hidden from it, unless the orchestrator names files or folders in the task's optional `inputs`, which it may read but not write. Files outside `/tasks` are shared. The orchestrator gets the task's tool as `{"task": "...", "inputs": [...], "label": "..."}`, where only `task` is required, and reads files with the built-in `read_file` (an excerpt from an offset, at most 16,000 bytes) and `list_files`. These two are built in like `send_message`, offered only when named in `.tools`, unless the package declares a tool of the same name. `read_file` marks what it returns as data, not instructions, since files can hold email, web pages or another model's output.
+A task writes only in its own folder, and relative paths resolve there. Other tasks' folders are hidden from it, unless the orchestrator names files or folders in the task's optional `inputs`, which it may read but not write. Inputs can't be the whole workspace, `/tasks`, the task's own folder, or the folder of a task still running in the same turn. Files outside `/tasks` are shared. A subagent with `.workspace` of its own, run as a task, nests its tasks in its folder, such as `/tasks/1/tasks/1/`. Numbering continues after the tasks the conversation already cites, so in a later run, even in a new workspace, an old path such as `/tasks/1/result.md` never names a new task's file. The orchestrator gets the task's tool as `{"task": "...", "inputs": [...], "label": "..."}`, where only `task` is required, and reads files with the built-in `read_file` (an excerpt from an offset, at most 16,000 bytes) and `list_files`. These two are built in like `send_message`, offered only when named in `.tools`, unless the package declares a tool of the same name. `read_file` marks what it returns as data, not instructions, since files can hold email, web pages or another model's output.
 
 **What the orchestrator gets.** In a run with a workspace, the result of a task is an envelope the harness builds from the task's run, not from the subagent's own account of it:
 
@@ -905,17 +905,27 @@ A task writes only in its own folder, and relative paths resolve there. Other ta
  "result":"/tasks/1/result.md","files":["/tasks/1/sender.txt"],"tools_used":[{"name":"run_code","ok":true}]}
 ```
 
-- `status` is `done`, or `partial` when the task answered at its turn or tool-call limit. It is `failed` when it ended in an error or repeated itself, and `interrupted` when a hook stopped it or it was canceled.
+- `status` is `done`, or `partial` when the task answered at its turn or tool-call limit. It is `failed` when it ended in an error or repeated itself, `interrupted` when a hook stopped it or it was canceled, and `needs_approval` when it waits for the user (see below).
+- A task that repeats the same tool call with the same arguments `afagent.DefaultTaskLoopBreak` (3) turns in a row ends as `failed`, rather than spending its turns. The subagent's `MaxConsecutiveToolCalls` changes the count, and a negative value turns this off. Only tasks in a caller's workspace do this.
 - `answer` is at most 1,500 bytes; `answer_truncated` says the rest is in `result.md`.
 - `files` lists what the task wrote. `tools_used` lists its tool calls, with each failure's error.
 
 A failed task is a failed tool result for that call only: its siblings' results still come back, and the orchestrator decides what to do. Without a workspace, a subagent's result is its answer, as before.
 
-**Parallel tasks.** Calls to subagents in one turn run at once, up to `MaxTasks` (`.maxtasks`), even when `InterruptTool` keeps the agent's other calls sequential. When `MaxTasks` is 0, they follow `Concurrency` like any other call. Results come back in call order. Canceling the run's context cancels every task. Nesting is still bounded by `afagent.MaxDepth`.
+**Parallel tasks.** Calls to subagents in one turn run at once, up to `MaxTasks` (`.maxtasks`), even when `InterruptTool` keeps the agent's other calls sequential. When `MaxTasks` is 0, they run up to `Concurrency` at once, without taking the slots `Concurrency` gives the other calls. Results come back in call order. Canceling the run's context cancels every task. Nesting is still bounded by `afagent.MaxDepth`.
 
-**Approvals inside a task.** When a subagent's `InterruptTool` (or `DeferTool`) matches a tool error, such as a write that waits for the user's approval, the task stops with its call unanswered. The orchestrator's run then ends with an `*afagent.TaskInterrupt`. Its sibling tasks of that turn all run to their ends, finished or interrupted: none is canceled, and the orchestrator's calls after the tasks don't start. `afagent.TaskInterrupts(err)` returns each interrupted task. A `TaskInterrupt` carries:
+**Approvals inside a task.** A subagent's `InterruptTool` (or `DeferTool`) stops its task on a matching tool error, such as a write waiting for the user's approval. By default the turn then pauses; nothing waits:
 
-- the task's number, folder, agent and text
+- The task's call is answered with a `needs_approval` envelope. Its `pending` field names the tool it waited on, its `error` field says why, and `tools_used` lists what the task ran before it stopped.
+- Sibling tasks of that turn run to their ends and return their envelopes; none is canceled. Pass the run's context to your tools: a host that keeps a per-turn pause in it refuses the siblings' later calls.
+- The orchestrator's run ends after that batch with `res.StopReason == afagent.StopAwaitingApproval` and a nil error. Every call is answered, so `res.Messages` is ready to save.
+- When the user decides, the host runs or declines the call and starts a new turn with the outcome in the conversation. The orchestrator sees the envelope and can hand out a follow-up task.
+
+This holds even when the orchestrator's own `InterruptTool` would match the task's error: a task's result never interrupts its caller.
+
+**Resuming a task mid-run.** With `ResumableTasks` set on the orchestrator, the task's call is left unanswered instead, and the orchestrator's run ends with an `*afagent.TaskInterrupt`. Its sibling tasks of that turn all run to their ends, finished or interrupted: none is canceled, and the orchestrator's calls after the tasks don't start. `afagent.TaskInterrupts(err)` returns each interrupted task. A `TaskInterrupt` carries:
+
+- the task's number, folder, agent, text and depth
 - the orchestrator's `Call` it answers
 - the subagent's `Messages`, ending with its `Pending` calls
 - its rendered `System` prompt and selected `Tools`
@@ -944,7 +954,9 @@ orchestrator.Workspace = interrupts[0].Workspace
 res, err = orchestrator.Run(ctx, &Orchestrator{}, res.Messages...)
 ```
 
-`ResumeTask` refuses a conversation that still has a pending call, and returns a new `TaskInterrupt` if the task stops again. For a task nested in another task, resume the innermost first: its answer resolves the pending call of the task above it. A run whose workspace was made for it loses it unless the host keeps `ti.Workspace`, so resumable hosts often set `Workspace` themselves.
+`ResumeTask` refuses a conversation that still has a pending call, and returns a new `TaskInterrupt` if the task stops again. It resumes the task as deep in subagents as it ran. After a JSON round trip, pass the workspace in the context (`afvfs.WithFS`): the task's view is rebuilt from its folder, behind the views of the tasks above it. For a task nested in another task, resume the innermost first: its answer resolves the pending call of the task above it. A run whose workspace was made for it loses it unless the host keeps `ti.Workspace`, so resumable hosts often set `Workspace` themselves.
+
+`afthread.Run` never saves a conversation with unanswered calls. If a run ends mid-batch, such as an orchestrator's own `InterruptTool`, it saves each pending call with a failed result (`afthread.PendingResult`), so the thread's next run can reach a provider.
 
 **Writing the orchestrator's prompt.** The prompt decides how well delegation works. Rules that work well, as in [examples/tasks/tasks.af](examples/tasks/tasks.af):
 
@@ -953,7 +965,14 @@ res, err = orchestrator.Run(ctx, &Orchestrator{}, res.Messages...)
 - start every independent task in the same turn
 - write each task self-contained: what to do, why, and what a finished result looks like, naming earlier results in `inputs`
 
-Underneath, `afagent.Loop` has `ConcurrentCall` and `ConcurrentLimit` for running calls as a group, `CallFromContext` for where a call sits in its batch, and `StopOnLoopBreak`. `afagent.DispatchTask`, `RunSubtask` and `ResumeSubtask` are what generated agents call, for wiring tasks by hand.
+Underneath, `afagent.Loop` has these pieces:
+
+- `ConcurrentCall` and `ConcurrentLimit`, for running calls as a group
+- `ResumableTasks`
+- `CallFromContext`, for where a call sits in its batch
+- `StopOnLoopBreak`
+
+`afagent.WithWorkspace` starts a run's workspace. `afagent.DispatchTask`, `RunSubtask` and `ResumeSubtask` are what generated agents call, for wiring tasks by hand.
 
 ### Retries, fallback and metering
 

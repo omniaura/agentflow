@@ -48,7 +48,7 @@ type ChatLoopAgent struct {
 	// ValidateToolCall checks each call before dispatch and MaxToolCalls.
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops; 0 or less means 3.
-	// Run as a task, a loop ends the task as failed.
+	// Run as a task in a caller's workspace, a loop ends the task as failed.
 	MaxConsecutiveToolCalls int
 	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
 	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
@@ -96,8 +96,8 @@ type ChatLoopAgent struct {
 	Context afcompact.ContextConfig
 	// threadBefore is wired by ForThread to run after the context controller.
 	threadBefore func(ctx context.Context, turn int, messages []afagent.Message) ([]afagent.Message, error)
-	// taskRun marks a run as another agent's task: a repeated tool call
-	// ends it as failed.
+	// taskRun marks a run as a task in another agent's workspace: a repeated
+	// tool call ends it as failed.
 	taskRun bool
 	// Output and CheckOutput supply a run-specific output contract. The host
 	// validates the answer in CheckOutput; a schema alone is only a request.
@@ -301,7 +301,10 @@ func (a *ChatLoopAgent) subtask(task string, system func(ctx context.Context, ta
 func (a *ChatLoopAgent) runTask(ctx context.Context, system string, tools []afagent.ToolSpec, messages []afagent.Message) (afagent.Result, string, error) {
 	agent := *a
 	agent.AdditionalTools = tools
-	agent.taskRun = true
+	// In a caller's workspace, a task that repeats a call fails.
+	if t := afagent.TaskFromContext(ctx); t != nil && t.Folder != "" {
+		agent.taskRun = true
+	}
 	res, err := agent.run(ctx, system, messages)
 	return res, res.Final, err
 }

@@ -74,8 +74,8 @@ type CodeTaskAgent struct {
 	// ValidateToolCall checks each call before dispatch and MaxToolCalls.
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
-	// Run as a task, a loop ends the task as failed, and 0 means
-	// afagent.DefaultTaskLoopBreak; a negative value turns it off.
+	// Run as a task in a caller's workspace, a loop ends the task as failed,
+	// and 0 means afagent.DefaultTaskLoopBreak; a negative value turns it off.
 	MaxConsecutiveToolCalls int
 	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
 	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
@@ -112,8 +112,8 @@ type CodeTaskAgent struct {
 	LastTurnMessage  string
 	ToolLimitMessage string
 	ToolLimitResult  string
-	// taskRun marks a run as another agent's task: a repeated tool call
-	// ends it as failed.
+	// taskRun marks a run as a task in another agent's workspace: a repeated
+	// tool call ends it as failed.
 	taskRun bool
 	// Output and CheckOutput supply a run-specific output contract. The host
 	// validates the answer in CheckOutput; a schema alone is only a request.
@@ -230,9 +230,6 @@ func (a *CodeTaskAgent) AsToolWith(build func(ctx context.Context, task string, 
 			if err != nil {
 				return "", err
 			}
-			if system == nil {
-				return "", errors.New("the code_task agent has no system prompt for the task")
-			}
 			return system.String(), nil
 		}))
 	}
@@ -265,7 +262,10 @@ func (a *CodeTaskAgent) subtask(task string, system func(ctx context.Context, ta
 func (a *CodeTaskAgent) runTask(ctx context.Context, system string, tools []afagent.ToolSpec, messages []afagent.Message) (afagent.Result, string, error) {
 	agent := *a
 	agent.AdditionalTools = tools
-	agent.taskRun = true
+	// In a caller's workspace, a task that repeats a call fails.
+	if t := afagent.TaskFromContext(ctx); t != nil && t.Folder != "" {
+		agent.taskRun = true
+	}
 	res, err := agent.run(ctx, system, messages)
 	return res, res.Final, err
 }
@@ -304,6 +304,13 @@ type OrchestratorAgent struct {
 	// MaxTasks is how many subagent tasks of a turn run at once, even when
 	// InterruptTool keeps other calls sequential; 0 or less means 4.
 	MaxTasks int
+	// ResumableTasks lets a subagent task that its InterruptTool or DeferTool
+	// stopped, such as for an approval, end the run with an
+	// *afagent.TaskInterrupt for the host to resume with ResumeTask. Without
+	// it, the task is answered with a needs_approval envelope, the batch runs
+	// on, and the run stops after it (StopReason afagent.StopAwaitingApproval)
+	// with every call answered.
+	ResumableTasks bool
 	// Workspace is the files the run's tools and subagent tasks share; each
 	// task gets a folder, /tasks/<n>/. Nil means the workspace of a task this
 	// run is for, or else a new in-memory one, discarded with the run.
@@ -336,8 +343,8 @@ type OrchestratorAgent struct {
 	// ValidateToolCall checks each call before dispatch and MaxToolCalls.
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
-	// Run as a task, a loop ends the task as failed, and 0 means
-	// afagent.DefaultTaskLoopBreak; a negative value turns it off.
+	// Run as a task in a caller's workspace, a loop ends the task as failed,
+	// and 0 means afagent.DefaultTaskLoopBreak; a negative value turns it off.
 	MaxConsecutiveToolCalls int
 	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
 	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
@@ -374,8 +381,8 @@ type OrchestratorAgent struct {
 	LastTurnMessage  string
 	ToolLimitMessage string
 	ToolLimitResult  string
-	// taskRun marks a run as another agent's task: a repeated tool call
-	// ends it as failed.
+	// taskRun marks a run as a task in another agent's workspace: a repeated
+	// tool call ends it as failed.
 	taskRun bool
 	// Output and CheckOutput supply a run-specific output contract. The host
 	// validates the answer in CheckOutput; a schema alone is only a request.
@@ -429,7 +436,7 @@ func (a *OrchestratorAgent) run(ctx context.Context, system string, messages []a
 	if ws == nil {
 		ws = afvfs.NewMemory(afvfs.Limits{MaxTotalBytes: 4194304, MaxFiles: 256})
 	}
-	if ctx, err = afagent.WithWorkspace(ctx, ws, orchestratorTaskCodeTask.Name); err != nil {
+	if ctx, err = afagent.WithWorkspace(ctx, ws, messages, orchestratorTaskCodeTask.Name); err != nil {
 		return afagent.Result{}, err
 	}
 	loop := afagent.Loop{
@@ -471,6 +478,7 @@ func (a *OrchestratorAgent) run(ctx context.Context, system string, messages []a
 			return false
 		},
 		ConcurrentLimit: maxTasks,
+		ResumableTasks:  a.ResumableTasks,
 		Output:          a.Output,
 		Check:           a.CheckOutput,
 	}
@@ -530,9 +538,6 @@ func (a *OrchestratorAgent) AsToolWith(build func(ctx context.Context, task stri
 			if err != nil {
 				return "", err
 			}
-			if system == nil {
-				return "", errors.New("the orchestrator agent has no system prompt for the task")
-			}
 			return system.String(), nil
 		}))
 	}
@@ -565,7 +570,10 @@ func (a *OrchestratorAgent) subtask(task string, system func(ctx context.Context
 func (a *OrchestratorAgent) runTask(ctx context.Context, system string, tools []afagent.ToolSpec, messages []afagent.Message) (afagent.Result, string, error) {
 	agent := *a
 	agent.AdditionalTools = tools
-	agent.taskRun = true
+	// In a caller's workspace, a task that repeats a call fails.
+	if t := afagent.TaskFromContext(ctx); t != nil && t.Folder != "" {
+		agent.taskRun = true
+	}
 	res, err := agent.run(ctx, system, messages)
 	return res, res.Final, err
 }

@@ -279,8 +279,8 @@ type NotesAgent struct {
 	// ValidateToolCall checks each call before dispatch and MaxToolCalls.
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
-	// Run as a task, a loop ends the task as failed, and 0 means
-	// afagent.DefaultTaskLoopBreak; a negative value turns it off.
+	// Run as a task in a caller's workspace, a loop ends the task as failed,
+	// and 0 means afagent.DefaultTaskLoopBreak; a negative value turns it off.
 	MaxConsecutiveToolCalls int
 	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
 	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
@@ -317,8 +317,8 @@ type NotesAgent struct {
 	LastTurnMessage  string
 	ToolLimitMessage string
 	ToolLimitResult  string
-	// taskRun marks a run as another agent's task: a repeated tool call
-	// ends it as failed.
+	// taskRun marks a run as a task in another agent's workspace: a repeated
+	// tool call ends it as failed.
 	taskRun bool
 	// Output and CheckOutput supply a run-specific output contract. The host
 	// validates the answer in CheckOutput; a schema alone is only a request.
@@ -461,9 +461,6 @@ func (a *NotesAgent) AsToolWith(build func(ctx context.Context, task string, too
 			if err != nil {
 				return "", err
 			}
-			if system == nil {
-				return "", errors.New("the notes agent has no system prompt for the task")
-			}
 			return system.String(), nil
 		}))
 	}
@@ -496,7 +493,10 @@ func (a *NotesAgent) subtask(task string, system func(ctx context.Context, task 
 func (a *NotesAgent) runTask(ctx context.Context, system string, tools []afagent.ToolSpec, messages []afagent.Message) (afagent.Result, string, error) {
 	agent := *a
 	agent.AdditionalTools = tools
-	agent.taskRun = true
+	// In a caller's workspace, a task that repeats a call fails.
+	if t := afagent.TaskFromContext(ctx); t != nil && t.Folder != "" {
+		agent.taskRun = true
+	}
 	res, err := agent.run(ctx, system, messages)
 	return res, res.Final, err
 }

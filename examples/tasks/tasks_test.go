@@ -270,6 +270,63 @@ func TestOrchestratorFansOutTasks(t *testing.T) {
 	}
 }
 
+// The default: an approval inside a task pauses the turn. The task's call
+// is answered with a needs_approval envelope naming what waits, its
+// sibling finishes, and the orchestrator's run ends after that batch with
+// every call answered, ready to persist. On the user's decision, the host
+// runs the call and starts a new turn, where the orchestrator sees the
+// envelope and can hand out a follow-up task.
+func TestApprovalPausesTheTurn(t *testing.T) {
+	h := &host{}
+	m := &models{
+		orchestrator: []afagent.Message{{ToolCalls: []afagent.ToolCall{
+			task("t1", "List today's calendar events."),
+			task("t2", "Send mail to ana saying thanks."),
+		}}},
+		executor: map[string][]afagent.Message{
+			"List today's calendar events.": {
+				{ToolCalls: []afagent.ToolCall{code("c1", "call calendar_list {\"day\":\"today\"}")}},
+				{Content: "Standup at 10:00."},
+			},
+			"Send mail to ana saying thanks.": {
+				{ToolCalls: []afagent.ToolCall{code("c1", "call mail_send {\"to\":\"ana\",\"body\":\"thanks\"}")}},
+			},
+		},
+	}
+	orchestrator, _ := setup(t, h, m)
+	// The orchestrator's own approvals interrupt it; a task's don't.
+	orchestrator.InterruptTool = func(err error) bool { return errors.Is(err, errApproval) }
+	res, err := orchestrator.Run(context.Background(), &Orchestrator{}, afagent.Message{Role: afagent.User, Content: "Thank Ana and check my day."})
+	if err != nil || res.StopReason != afagent.StopAwaitingApproval {
+		t.Fatalf("err = %v, stop = %q", err, res.StopReason)
+	}
+	if p := afagent.Unanswered(res.Messages); len(p) != 0 {
+		t.Fatalf("unanswered = %+v", p)
+	}
+	var calendar, mail afagent.TaskEnvelope
+	_ = json.Unmarshal([]byte(res.Messages[2].Content), &calendar)
+	_ = json.Unmarshal([]byte(res.Messages[3].Content), &mail)
+	if calendar.Status != afagent.TaskDone || calendar.Answer != "Standup at 10:00." {
+		t.Errorf("calendar = %s", calendar.JSON())
+	}
+	if mail.Status != afagent.TaskNeedsApproval || fmt.Sprint(mail.Pending) != "[run_code]" || mail.Error != "approval required" || !res.Messages[3].IsError {
+		t.Errorf("mail = %s", res.Messages[3].Content)
+	}
+	if len(m.requests["orchestrator"]) != 1 {
+		t.Errorf("the orchestrator was asked again: %d calls", len(m.requests["orchestrator"]))
+	}
+}
+
+// AsTool takes a nil prompt of a type with no fields, as before.
+func TestAsToolWithANilPrompt(t *testing.T) {
+	m := &models{orchestrator: []afagent.Message{{Content: "hi"}}}
+	orchestrator, _ := setup(t, &host{}, m)
+	out, err := orchestrator.AsTool(nil)(context.Background(), "say hi")
+	if err != nil || out != "hi" {
+		t.Fatalf("AsTool(nil) = %q, %v", out, err)
+	}
+}
+
 func TestApprovalInsideATaskResumes(t *testing.T) {
 	h := &host{}
 	m := &models{
@@ -292,6 +349,8 @@ func TestApprovalInsideATaskResumes(t *testing.T) {
 		},
 	}
 	orchestrator, executor := setup(t, h, m)
+	// This host resumes a task mid-run, so the task's call stays open.
+	orchestrator.ResumableTasks = true
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	res, err := orchestrator.Run(ctx, &Orchestrator{}, afagent.Message{Role: afagent.User, Content: "Thank Ana and check my day."})

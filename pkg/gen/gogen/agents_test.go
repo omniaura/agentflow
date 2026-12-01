@@ -199,7 +199,13 @@ func TestGenSubagentTasks(t *testing.T) {
 		"var bossTaskWorker = aftool.TaskWithInputs(WorkerAgentTool)",
 		"{Name: bossTaskWorker.Name, Description: bossTaskWorker.Description, Schema: bossTaskWorker.Schema},",
 		"ws = afvfs.NewMemory(afvfs.Limits{MaxTotalBytes: 4194304, MaxFiles: 256})",
-		"if ctx, err = afagent.WithWorkspace(ctx, ws, bossTaskWorker.Name); err != nil {",
+		"if ctx, err = afagent.WithWorkspace(ctx, ws, messages, bossTaskWorker.Name); err != nil {",
+		"ResumableTasks bool",
+		"ResumableTasks:  a.ResumableTasks,",
+		// Only a task in a caller's workspace fails on a repeated call.
+		"if t := afagent.TaskFromContext(ctx); t != nil && t.Folder != \"\" {\n\t\tagent.taskRun = true\n\t}",
+		// A nil prompt of a type with no fields still renders.
+		"system, err := build(ctx, task, tools)\n\t\t\tif err != nil {\n\t\t\t\treturn \"\", err\n\t\t\t}\n\t\t\treturn system.String(), nil",
 		"maxTasks = 3",
 		"ConcurrentLimit: maxTasks,",
 		"return afagent.DispatchTask(ctx, call, bossTaskWorker.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, a.Worker)",

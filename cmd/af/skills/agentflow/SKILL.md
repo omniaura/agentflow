@@ -210,9 +210,11 @@ Answers customer questions about their orders.
   orchestrator, plus the built-ins `read_file` and `list_files` in its `.tools`. Each task gets
   `/tasks/<n>/` (task.md, result.md, its files) and the orchestrator a JSON envelope (status,
   answer excerpt, files, tools_used). Pick a task's tools with the subagent's `SelectTools`
-  (`HideSelectedTools` for code-mode tools), build its prompt per task with `AsToolWith`, and
-  resume a `*afagent.TaskInterrupt` (an approval inside a task) with `ResumeTask`, `afagent.Answer`
-  and the orchestrator's `Run`. Don't hand-write fan-out goroutines, task folders or result JSON.
+  (`HideSelectedTools` for code-mode tools), and build its prompt per task with `AsToolWith`. An
+  approval inside a task (its `InterruptTool`) answers the task `needs_approval` and ends the
+  orchestrator's run with `StopReason` `awaiting_approval`, every call answered; set
+  `ResumableTasks` to get a `*afagent.TaskInterrupt` to resume with `ResumeTask` instead. Don't
+  hand-write fan-out goroutines, task folders or result JSON.
 - `BeforeTurn func(ctx, turn, messages) ([]Message, error)` on a generated agent replaces the
   conversation before each model call: compaction and context-budget checks go there, not in a
   hand-written loop.

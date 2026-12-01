@@ -25,6 +25,10 @@ type View struct {
 	Private []string
 }
 
+// Resolve returns the clean absolute path name stands for in the view:
+// relative paths are in Dir.
+func (v *View) Resolve(name string) (string, error) { return v.resolve("resolve", name) }
+
 func (v *View) resolve(op, name string) (string, error) {
 	p, err := Clean(name)
 	if err != nil {

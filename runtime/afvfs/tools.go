@@ -70,7 +70,11 @@ func ReadTool(ctx context.Context, path string, offset, limit int) (string, erro
 	if err != nil {
 		return "", err
 	}
+	// Report the path read, as the view resolved it.
 	p, err := Clean(path)
+	if r, ok := fsys.(interface{ Resolve(string) (string, error) }); ok {
+		p, err = r.Resolve(path)
+	}
 	if err != nil {
 		p = path
 	}
