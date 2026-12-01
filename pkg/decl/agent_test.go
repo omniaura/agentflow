@@ -136,3 +136,45 @@ func TestParseAgentRuntimeDirectiveErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAgentWorkspaceAndMaxTasks(t *testing.T) {
+	for _, tt := range []struct {
+		name, src   string
+		bytes       int64
+		files, max  int
+		noWorkspace bool
+	}{
+		{"defaults", ".agent a\n.workspace\n.maxtasks 4\nDoes a.\n", 0, 0, 4, false},
+		{"size in MiB and a file count", ".agent a\n.workspace 4MiB 256\n", 4 << 20, 256, 0, false},
+		{"size in KB", ".agent a\n.workspace 512kb\n", 512 << 10, 0, 0, false},
+		{"plain bytes", ".agent a\n.workspace 1000\n", 1000, 0, 0, false},
+		{"no workspace", ".agent a\n.maxtasks 2\n", 0, 0, 2, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f, err := Parse([]byte(tt.src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := f.Agents[0]
+			if a.Workspace == tt.noWorkspace || a.WorkspaceBytes != tt.bytes || a.WorkspaceFiles != tt.files || a.MaxTasks != tt.max {
+				t.Fatalf("agent = %+v", a)
+			}
+		})
+	}
+	for _, tt := range []struct{ name, src, msg string }{
+		{"zero tasks", ".agent a\n.maxtasks 0\n", ".maxtasks needs a positive integer"},
+		{"no tasks", ".agent a\n.maxtasks\n", ".maxtasks needs a positive integer"},
+		{"bad size", ".agent a\n.workspace big\n", ".workspace size must be a positive number of bytes"},
+		{"zero size", ".agent a\n.workspace 0MiB\n", ".workspace size must be a positive number of bytes"},
+		{"bad file count", ".agent a\n.workspace 1MiB -2\n", ".workspace file count must be a positive integer"},
+		{"too many arguments", ".agent a\n.workspace 1MiB 2 3\n", ".workspace takes an optional size and file count"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(tt.src))
+			var de *Error
+			if !errors.As(err, &de) || !strings.Contains(de.Msg, tt.msg) {
+				t.Fatalf("got %v, want %q", err, tt.msg)
+			}
+		})
+	}
+}

@@ -668,8 +668,13 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 			add(sib.Name(), description, kind+" in "+filepath.Base(sib.Path))
 		}
 	}
-	// The built-ins, unless the package names something so.
-	for _, name := range []string{"send_message", "list_agents"} {
+	// The built-ins, unless the package names something so. A toolset has
+	// no agent Messenger, so it may list only the workspace ones.
+	builtins := []string{"send_message", "list_agents", "read_file", "list_files"}
+	if d.sectionDirectiveAt(off) == ".toolset" {
+		builtins = decl.WorkspaceBuiltins
+	}
+	for _, name := range builtins {
 		add(name, decl.Builtins[name].Description, "built-in tool")
 	}
 	return items
@@ -688,7 +693,7 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 		}
 		return items
 	}
-	if sec := d.sectionDirectiveAt(d.positionToOffset(pos)); sec == ".agent" && toolsListRE.Match(beforeCursor) {
+	if sec := d.sectionDirectiveAt(d.positionToOffset(pos)); (sec == ".agent" || sec == ".toolset") && toolsListRE.Match(beforeCursor) {
 		return d.toolNameCompletions(d.positionToOffset(pos), beforeCursor)
 	}
 	trimmed := bytes.TrimSpace(beforeCursor)
@@ -708,6 +713,7 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 		add(".sql", "implement the tool with a sqlc query: .sql :one|:many|:exec|:execrows")
 		add(".sqlc", "run a query sqlc reads: .sqlc queries/notes.sql [ListNotes], or .sqlc ListNotes")
 		add(".empty", "what the model is told when the query finds no row: .empty message")
+		add(".schema", "show the model this JSON Schema exactly as written, over the following lines until it is whole; .param lines still check the arguments")
 	case ".agent":
 		add(".system", "the system prompt's title, or none for a runtime System string (default: the file's only prompt)")
 		add(".tools", "the tools it may call, from any .af file of the directory (default: every tool in this file)")
@@ -720,8 +726,12 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 		add(".budget", "enable pre-turn context budgeting: .budget <compact_ratio> <synthesis_ratio>")
 		add(".proactive", "enable background snapshot folding: .proactive <start> <blocking> [min_yield]")
 		add(".recover", "enable one-shot emergency compaction and provider context-overflow recovery")
+		add(".workspace", "share a bounded workspace with its subagent tasks, each in /tasks/<n>/: .workspace [max_bytes [max_files]] (e.g. 4MiB 256)")
+		add(".maxtasks", "run up to N subagent tasks of a turn at once")
 		add(".returns", "the .output its final answer must be (default: text)")
 		add(".serve", "serve it over HTTP: .serve POST /path")
+	case ".toolset":
+		add(".tools", "its tools: tools, agents run as tasks, read_file and list_files")
 	case ".output":
 		add(".field", "output field: .field name [type] [description]")
 		add(".maxbytes", "cap the output's size")
@@ -753,6 +763,7 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 	add(".route", "serve a sqlc query: .route METHOD /path Query")
 	add(".output", "declare a structured output: .output name")
 	add(".agent", "declare a tool-calling agent: .agent name")
+	add(".toolset", "declare tools a host's own loop runs without an agent, with a generated dispatcher: .toolset name")
 	return items
 }
 
@@ -827,6 +838,15 @@ func (d *Document) SectionHover(pos Position) string {
 	}
 	var b strings.Builder
 	switch s := sec.(type) {
+	case *decl.Agent:
+		d.agentHover(&b, s)
+	case *decl.Toolset:
+		fmt.Fprintf(&b, "**toolset %s**\n\n", s.Name)
+		if l := strings.TrimSpace(s.Description); l != "" {
+			first, _, _ := strings.Cut(l, "\n")
+			b.WriteString(first + "\n\n")
+		}
+		fmt.Fprintf(&b, "- tools: `%s`\n- generates `%sToolsetSpecs` and `%sDispatcher`\n", strings.Join(s.Tools, "`, `"), camelName(s.Name), camelName(s.Name))
 	case *decl.Tool:
 		what := "tool"
 		if s.Output {
@@ -922,4 +942,64 @@ func (d *Document) SectionHover(pos Position) string {
 		}
 	}
 	return b.String()
+}
+
+// agentHover describes an agent: its tools, which of them run as subagent
+// tasks, and its workspace.
+func (d *Document) agentHover(b *strings.Builder, a *decl.Agent) {
+	fmt.Fprintf(b, "**agent %s**\n\n", a.Name)
+	if l := strings.TrimSpace(a.Description); l != "" {
+		first, _, _ := strings.Cut(l, "\n")
+		b.WriteString(first + "\n\n")
+	}
+	if a.Tools == nil {
+		b.WriteString("- tools: every tool in this file\n")
+	} else if f, err := decl.Parse(d.Content); err == nil {
+		var siblings []ast.SiblingTool
+		if p := d.path(); p != "" {
+			siblings = ast.SiblingToolsRead(p, d.readSibling)
+		}
+		var tools, tasks []string
+		for _, name := range a.Tools {
+			t, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, name)
+			switch {
+			case err != nil:
+				tools = append(tools, "`"+name+"` (unknown)")
+			case sub != nil:
+				tasks = append(tasks, "`"+name+"`")
+			case t.Builtin:
+				tools = append(tools, "`"+name+"` (built-in)")
+			default:
+				tools = append(tools, "`"+name+"`")
+			}
+		}
+		if len(tools) > 0 {
+			fmt.Fprintf(b, "- tools: %s\n", strings.Join(tools, ", "))
+		}
+		if len(tasks) > 0 {
+			fmt.Fprintf(b, "- subagents, run as tasks: %s\n", strings.Join(tasks, ", "))
+		}
+	}
+	if a.Workspace {
+		limits := "default limits"
+		if a.WorkspaceBytes > 0 || a.WorkspaceFiles > 0 {
+			var parts []string
+			if a.WorkspaceBytes > 0 {
+				parts = append(parts, fmt.Sprintf("%d bytes", a.WorkspaceBytes))
+			}
+			if a.WorkspaceFiles > 0 {
+				parts = append(parts, fmt.Sprintf("%d files", a.WorkspaceFiles))
+			}
+			limits = strings.Join(parts, ", ")
+		}
+		fmt.Fprintf(b, "- workspace: in memory unless the host sets `Workspace` (%s); each task gets `/tasks/<n>/`\n", limits)
+	}
+	if a.MaxTasks > 0 {
+		fmt.Fprintf(b, "- at most %d tasks at once\n", a.MaxTasks)
+	}
+}
+
+// camelName is the Go name generated code gives a section's name.
+func camelName(s string) string {
+	return string(bytcase.ToCamel([]byte(strings.ReplaceAll(s, "-", "_"))))
 }

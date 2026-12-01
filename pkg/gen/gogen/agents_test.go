@@ -180,3 +180,110 @@ func TestGenAgentRuntimeDirectives(t *testing.T) {
 		}
 	}
 }
+
+func TestGenSubagentTasks(t *testing.T) {
+	src := ".title Boss\nHand work out.\n\n.title Executor\nTools you can call:\n<!tools>\n\n.tool run_code\n.param code The program.\n\nRuns code.\n\n.agent worker\n.system Executor\n.tools run_code\n\nDoes one task.\n\n.agent boss\n.system Boss\n.tools worker, read_file, list_files\n.workspace 4MiB 256\n.maxtasks 3\n\nRuns tasks.\n"
+	code, err := genAgentFile(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		// The executor prompt ends with the tools, byte for byte.
+		"b.WriteString(\"Tools you can call:\\n\")\n\tb.WriteString(input.Tools)\n\treturn b.String()",
+		"func (a *WorkerAgent) AsToolWith(build func(ctx context.Context, task string, tools []afagent.ToolSpec) (*Executor, error)) func(ctx context.Context, task string) (string, error) {",
+		"func (a *WorkerAgent) ResumeTask(ctx context.Context, ti *afagent.TaskInterrupt, messages []afagent.Message) (afagent.Message, error) {",
+		"SelectTools func(ctx context.Context, task string, available []afagent.ToolSpec) ([]afagent.ToolSpec, error)",
+		"HideSelectedTools bool",
+		"Workspace afvfs.FS",
+		"MaxTasks int",
+		"var bossTaskWorker = aftool.TaskWithInputs(WorkerAgentTool)",
+		"{Name: bossTaskWorker.Name, Description: bossTaskWorker.Description, Schema: bossTaskWorker.Schema},",
+		"ws = afvfs.NewMemory(afvfs.Limits{MaxTotalBytes: 4194304, MaxFiles: 256})",
+		"if ctx, err = afagent.WithWorkspace(ctx, ws, messages, bossTaskWorker.Name); err != nil {",
+		"ResumableTasks bool",
+		"ResumableTasks:  a.ResumableTasks,",
+		// Only a task in a caller's workspace fails on a repeated call.
+		"if t := afagent.TaskFromContext(ctx); t != nil && t.Folder != \"\" {\n\t\tagent.taskRun = true\n\t}",
+		// A nil prompt of a type with no fields still renders.
+		"system, err := build(ctx, task, tools)\n\t\t\tif err != nil {\n\t\t\t\treturn \"\", err\n\t\t\t}\n\t\t\treturn system.String(), nil",
+		"maxTasks = 3",
+		"ConcurrentLimit: maxTasks,",
+		"return afagent.DispatchTask(ctx, call, bossTaskWorker.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, a.Worker)",
+		"return afvfs.ReadTool(ctx, args.Path, args.Offset, args.Limit)",
+		"return afvfs.ListTool(ctx, args.Path)",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	// The worker has no workspace of its own, so its tool keeps the plain
+	// task schema, and it takes no MaxTasks.
+	worker := code[strings.Index(code, "type WorkerAgent struct"):strings.Index(code, "var WorkerAgentTools")]
+	if strings.Contains(worker, "MaxTasks int") || strings.Contains(worker, "Workspace afvfs.FS") {
+		t.Errorf("worker got orchestrator fields:\n%s", worker)
+	}
+	// Without a workspace, a subagent tool keeps the plain task schema.
+	plain, err := genAgentFile(t, ".title A\nHi.\n\n.agent x\n.tools y\n\nDoes x.\n\n.agent y\n\nDoes y.\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain, "TaskWithInputs") || strings.Contains(plain, "afvfs") || !strings.Contains(plain, "{Name: YAgentTool.Name,") {
+		t.Errorf("an agent without a workspace changed its subagent's tool:\n%s", plain)
+	}
+}
+
+func TestGenToolsetAndVerbatimSchema(t *testing.T) {
+	src := ".title E\nRun.\n\n.tool run_code\n.param code The program.\n.schema {\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}}, \"required\": [\"code\"]}\nRuns code.\n\n.tool other\nNot in a set.\n\n.agent code_task\n.tools run_code\n\nRuns a task.\n\n.toolset fast_code\n.tools run_code, code_task, read_file, list_files\n\nA fast turn's tools.\n\n.toolset plain\n.tools other\n"
+	code, err := genAgentFile(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		// The schema exactly as written: key order, spaces, no
+		// additionalProperties.
+		"[]byte(`{\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}}, \"required\": [\"code\"]}`),",
+		"type FastCodeToolset interface {\n\t// RunCode: Runs code.\n\tRunCode(ctx context.Context, args RunCodeArgs) (string, error)\n}",
+		"var fastCodeToolsetCodeTask = aftool.TaskWithInputs(CodeTaskAgentTool)",
+		"var FastCodeToolsetSpecs = []afagent.ToolSpec{\n\t{Name: RunCodeTool.Name, Description: RunCodeTool.Description, Schema: RunCodeTool.Schema},\n\t{Name: fastCodeToolsetCodeTask.Name,",
+		"{Name: aftool.ReadFile.Name, Description: aftool.ReadFile.Description, Schema: aftool.ReadFile.Schema},\n\t{Name: aftool.ListFiles.Name,",
+		"var FastCodeToolsetTasks = []string{fastCodeToolsetCodeTask.Name}",
+		"type FastCodeDispatcher struct {",
+		"Tools FastCodeToolset",
+		"CodeTask func(ctx context.Context, task string) (string, error)",
+		"func (d *FastCodeDispatcher) TaskCall(call afagent.ToolCall) bool {",
+		"func (d *FastCodeDispatcher) Dispatch(ctx context.Context, call afagent.ToolCall) (string, error) {",
+		"return afagent.DispatchTask(ctx, call, fastCodeToolsetCodeTask.Name, afagent.TaskRequest{Task: args.Task, Inputs: args.Inputs, Label: args.Label}, d.CodeTask)",
+		"return afvfs.ReadTool(ctx, args.Path, args.Offset, args.Limit)",
+		"return afvfs.ListTool(ctx, args.Path)",
+		"return \"\", fmt.Errorf(\"tool %s is not in the fast_code toolset\", call.Name)",
+		// A toolset of declared tools only keeps its plain dispatch func.
+		"func DispatchPlain(ctx context.Context, tools PlainToolset, call afagent.ToolCall) (string, error) {\n\treturn (&PlainDispatcher{Tools: tools}).Dispatch(ctx, call)\n}",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(code, "func DispatchFastCode(") {
+		t.Error("a toolset with subagents got the plain dispatch func")
+	}
+	// A declared tool named like a workspace built-in runs the declared
+	// implementation, not afvfs.
+	shadow, err := genAgentFile(t, ".tool read_file\n.param url\nFetches a URL.\n\n.toolset s\n.tools read_file\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(shadow, "afvfs.ReadTool") || !strings.Contains(shadow, "return d.Tools.ReadFile(ctx, args)") {
+		t.Errorf("a declared read_file is dispatched as the built-in:\n%s", shadow)
+	}
+	for _, tt := range []struct{ name, src, msg string }{
+		{"unknown tool", ".toolset s\n.tools nope\n", "toolset s: no tool or agent nope"},
+		{"messaging", ".toolset s\n.tools send_message\n", "toolset s: send_message needs an agent's Messenger"},
+		{"agent without a description", ".agent a\n\n.toolset s\n.tools a\n", "toolset s: agent a needs a description"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := genAgentFile(t, tt.src); err == nil || !strings.Contains(err.Error(), tt.msg) {
+				t.Fatalf("err = %v, want %q", err, tt.msg)
+			}
+		})
+	}
+}

@@ -213,3 +213,65 @@ func TestLintAgentSystemNone(t *testing.T) {
 		t.Fatalf(".system none with runtime directives flagged: %#v", d)
 	}
 }
+
+func TestLintSubagentTasks(t *testing.T) {
+	for _, tt := range []struct {
+		name, src string
+		want      []string
+	}{
+		{
+			"workspace, maxtasks and file tools",
+			".title A\nHi.\n\n.agent boss\n.tools worker, read_file, list_files\n.workspace 4MiB 256\n.maxtasks 4\n\nRuns tasks.\n\n.agent worker\n\nDoes one task.\n",
+			nil,
+		},
+		{
+			"maxtasks without a subagent",
+			".title A\nHi.\n\n.agent solo\n.tools read_file\n.maxtasks 2\n",
+			[]string{"6 AF013 agent solo: .maxtasks has no effect: its .tools name no agent to run as a task"},
+		},
+		{
+			"maxtasks without .tools",
+			".title A\nHi.\n\n.agent solo\n.maxtasks 2\n",
+			[]string{"5 AF013 agent solo: .maxtasks has no effect: its .tools name no agent to run as a task"},
+		},
+		{
+			"bad workspace size",
+			".title A\nHi.\n\n.agent solo\n.workspace lots\n",
+			[]string{`5 AF011 .workspace size must be a positive number of bytes, such as 4MiB or 512KiB; got "lots"`},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			for _, d := range lintString(t, tt.src) {
+				got = append(got, fmt.Sprintf("%d %s %s", d.Line, d.Code, d.Message))
+			}
+			if strings.Join(got, "\n") != strings.Join(tt.want, "\n") {
+				t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(tt.want, "\n"))
+			}
+		})
+	}
+}
+
+func TestLintToolsets(t *testing.T) {
+	for _, tt := range []struct {
+		name, src string
+		want      []string
+	}{
+		{"tools, an agent and built-ins", ".title A\nHi.\n\n.tool run_code\nRuns.\n\n.agent worker\n\nWorks.\n\n.toolset fast\n.tools run_code, worker, read_file, list_files\n", nil},
+		{"bad names", ".title A\nHi.\n\n.agent bare\n\n.toolset fast\n.tools nope, send_message, bare\n", []string{
+			"6 AF011 toolset fast: no tool or agent nope in this file or the other .af files of its directory (have bare)",
+			"6 AF011 toolset fast: send_message needs an agent's Messenger; a toolset can't list it",
+			"6 AF011 toolset fast: agent bare needs a description to be called as a tool: the model reads it to know when to call it",
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			for _, d := range lintString(t, tt.src) {
+				got = append(got, fmt.Sprintf("%d %s %s", d.Line, d.Code, d.Message))
+			}
+			if strings.Join(got, "\n") != strings.Join(tt.want, "\n") {
+				t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(tt.want, "\n"))
+			}
+		})
+	}
+}

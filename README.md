@@ -21,6 +21,7 @@ A powerful template engine for AI prompt engineering with type-safe variable int
   - [Routes](#routes)
   - [Structured Outputs](#structured-outputs)
   - [Agents](#agents)
+  - [Subagent tasks and the workspace](#subagent-tasks-and-the-workspace)
 - [Examples](#examples)
   - [Basic Variables](#basic-variables)
   - [Typed Variables](#typed-variables)
@@ -264,6 +265,41 @@ Parameters work like `<!variables>`: nothing is declared up front, and AgentFlow
 - `.maxbytes <n>` caps the size of the arguments (default 64 KiB).
 
 `af lint` warns (AF012) when a description starts with what looks like a misspelled type, such as `strng`.
+
+**A schema written by hand.** The generated schema lists properties in `.param` order and closes the object with `"additionalProperties": false`. When a model was trained on an exact schema, write it after `.schema`. The model sees it byte for byte, and it may run over the lines that follow until the JSON is whole. The `.param` lines still define the arguments' Go type and check each call, and `.schema` must name the same properties and required ones, with types they decode: a `"type"` the `.param` refuses, such as `"string"` for an `int`, is an error, and a typed property must also give an enum's `"enum"`, an array's `"items"`, and an object's properties and `"required"` as its `.param` lines do. A property with neither `"type"` nor `"enum"`, such as an `anyOf`, isn't checked:
+
+```af
+.tool run_code
+.param code The program to run.
+.schema {"type": "object", "properties": {"code": {"type": "string",
+  "description": "The program to run."}}, "required": ["code"]}
+
+Run a program in the sandbox.
+```
+
+**Tools without an agent.** A `.toolset` section names tools that a host's own model loop runs without an agent. It may list tools, agents, which run as subagent tasks, and the built-ins `read_file` and `list_files`:
+
+```af
+.toolset fast_code
+.tools code_task, read_file, list_files
+
+The orchestrator's tools, for a host that runs its own model loop.
+```
+
+For `.toolset fast_code`, the generated code has:
+
+- `FastCodeToolsetSpecs`, the tools as `[]afagent.ToolSpec`. A subagent takes a task with optional `inputs` and a `label`.
+- `FastCodeToolsetTasks`, the names of its subagent tools, for `afagent.WithWorkspace`.
+- `FastCodeToolset`, an interface with a method per declared tool.
+- `FastCodeDispatcher`, with a `Tools` field for the declared tools and a func field per subagent, such as `CodeTask`, which you set with `AsTool` or `AsToolWith`. Its `Dispatch(ctx, call)` decodes each call and runs it:
+  - a declared tool's method
+  - a subagent, as a task through `afagent.DispatchTask`
+  - `read_file` and `list_files`, on the workspace of `ctx`
+
+  Its `TaskCall(call)` reports the task calls.
+- `DispatchFastCode(ctx, tools, call)`, generated when the toolset lists only declared tools.
+
+[Hosts with their own model loop](#subagent-tasks-and-the-workspace) run it with `afagent.RunBatch`.
 
 A section ends at the next `.title` or `.tool` line.
 
@@ -664,6 +700,8 @@ Answers customer questions about their orders.
 | `.maxcalls n` | The most tool calls a run may make. Once they have run, calls past the limit are refused and the model answers without tools: `res.OutOfToolCalls` reports it. The agent's `MaxToolCalls` field overrides it. |
 | `.returns name` | The `.output` its final answer must be. `Run` then returns it decoded. |
 | `.serve POST /path` | Also serve the agent over HTTP (`POST` or `PUT`). |
+| `.workspace [size [files]]` | Give each run a workspace its subagent tasks share, such as `.workspace 4MiB 256`. See [Subagent tasks and the workspace](#subagent-tasks-and-the-workspace). |
+| `.maxtasks n` | Run up to `n` subagent tasks of a turn at once. |
 
 **Subagents.** `.tools` may also name another agent, which then runs as a subagent:
 
@@ -812,6 +850,219 @@ model := &afopenai.ResponsesModel{Model: "o3", Reasoning: shared.ReasoningParam{
 `afopenai.ResponsesModel` keeps nothing on OpenAI's side (`store: false`). Each assistant message keeps the response's output items in `Message.Native`, with reasoning encrypted, so the reasoning goes back to the model on the next turn and a conversation stored in your database can resume on any server.
 
 `afanthropic` streams, so long answers don't time out, and turns on prompt caching, so each turn reuses the conversation before it. It keeps Claude's own content blocks on each assistant message (`Message.Native`), so thinking blocks go back unchanged on the next turn. Both adapters report cached input tokens in `Usage`, and return errors wrapping `afagent.ErrTruncated` for an answer cut off by the token limit and `afagent.ErrRefused` for a refusal. A `Params` hook adjusts each request, for example to set thinking, effort or `tool_choice`. When the API answers with an error, they return an `*afagent.ModelError` with its HTTP status and `Retry-After` hint.
+
+### Subagent tasks and the workspace
+
+An orchestrator agent can hand self-contained work to subagents that run in parallel, often on a small, cheap model, and share files with them through a workspace that lives for one run. This is the shape of a frontier model delegating to a small "code executor" model: each task gets the user's connected tools most relevant to it, a system prompt that lists their signatures, and a folder for its files.
+
+```af
+.title Executor
+
+You are a code executor. Solve the task with run_code: write a short
+program that calls the tools below as functions and prints the result.
+
+Tools you can call:
+<!tools>
+
+.tool run_code
+.param code The program to run.
+
+Run a program in the sandbox. Returns what it prints.
+
+.agent code_task
+.system Executor
+.tools run_code
+
+Runs one self-contained task by writing and running code against the
+user's connected tools. Give it everything it needs.
+
+.agent orchestrator
+.system Orchestrator
+.tools code_task, read_file, list_files
+.workspace 4MiB 256
+.maxtasks 4
+
+Answers the user, handing work to code tasks that run in parallel.
+```
+
+[examples/tasks](examples/tasks) is this example in full, with tests.
+
+**Tools per task.** Set `SelectTools` on the subagent to pick each task's tools from its `AdditionalTools`, such as with an embedding model that ranks the user's connected tools against the task. It may only narrow them: a pick that isn't available (or that `Allow` hides) fails the task, and calls to tools it left out are refused. With `HideSelectedTools`, the selected tools aren't offered to the model as tools at all. They reach the prompt builder and the task's tools only, so a code tool can call them. That keeps a small model's prompt exactly what it was trained on:
+
+```go
+executor := &CodeTaskAgent{
+	Model:              smallModel,
+	Tools:              sandbox,        // implements RunCode
+	AdditionalTools:    connectedTools, // the user's tools
+	DispatchAdditional: runConnectedTool,
+	SelectTools: func(ctx context.Context, task string, available []afagent.ToolSpec) ([]afagent.ToolSpec, error) {
+		return toolsHead.Top(ctx, task, available, 16)
+	},
+	HideSelectedTools: true,
+	InterruptTool:     isPendingApproval,
+}
+orchestrator := &OrchestratorAgent{
+	Model: frontierModel,
+	// The executor's prompt, built per task from the tools selected for it.
+	CodeTask: executor.AsToolWith(func(ctx context.Context, task string, tools []afagent.ToolSpec) (*Executor, error) {
+		return &Executor{Tools: signatures(tools)}, nil
+	}),
+}
+res, err := orchestrator.Run(ctx, &Orchestrator{}, userMessage)
+```
+
+`AsToolWith` builds the system prompt for each task from the task and its selected tools. `AsTool(system)` uses one prompt for every task. A prompt renders exactly as its template is written: `Tools you can call:\n<!tools>` ends with the tools, with no trailing newline added.
+
+Inside the task, the code tool finds its task with `afagent.TaskFromContext(ctx)`. `task.Dispatch(ctx, call)` runs a selected tool through `DispatchAdditional` and refuses any other. The task's envelope lists each such call in `tools_used`, after the `run_code` call that made it, as `{"name":"mail_search","ok":true,"via":"run_code"}`. A code tool that runs tools another way reports them with `task.RecordToolUse(ctx, name, err)`. `afvfs.FromContext(ctx)` is the task's view of the workspace:
+
+```go
+func (s *sandbox) RunCode(ctx context.Context, args RunCodeArgs) (string, error) {
+	task := afagent.TaskFromContext(ctx)
+	files := afvfs.FromContext(ctx) // nil without a workspace
+	return s.run(ctx, args.Code, task.Dispatch, files)
+}
+```
+
+**The workspace.** With `.workspace`, each run of the orchestrator has a workspace, an `afvfs.FS`. Unless the host sets `Workspace`, it is an in-memory `afvfs.Memory`, bounded by the directive's size and file count, and discarded when the run ends. Hosts with their own virtual file system implement `afvfs.FS`: read, write, list and stat, with clean absolute paths (`afvfs.Clean` refuses `..`, control characters and backslashes). Each task the orchestrator starts gets a folder, numbered in call order however the tasks are scheduled:
+
+```
+/tasks/1/task.md     the task, as the orchestrator wrote it
+/tasks/1/result.md   its whole answer
+/tasks/1/...         files the task wrote
+```
+
+A task writes only in its own folder, and relative paths resolve there. Other tasks' folders are hidden from it, unless the orchestrator names files or folders in the task's optional `inputs`, which it may read but not write. Inputs can't be the whole workspace, `/tasks`, the task's own folder, or the folder of a task still running in the same turn. Files outside `/tasks` are shared. A subagent with `.workspace` of its own, run as a task, nests its tasks in its folder, such as `/tasks/1/tasks/1/`. Numbering continues after the tasks the conversation already cites, so in a later run, even in a new workspace, an old path such as `/tasks/1/result.md` never names a new task's file. The orchestrator gets the task's tool as `{"task": "...", "inputs": [...], "label": "..."}`, where only `task` is required, and reads files with the built-in `read_file` (an excerpt from an offset, at most 16,000 bytes) and `list_files`. These two are built in like `send_message`, offered only when named in `.tools`, unless the package declares a tool of the same name. `read_file` marks what it returns as data, not instructions, since files can hold email, web pages or another model's output.
+
+**What the orchestrator gets.** In a run with a workspace, the result of a task is an envelope the harness builds from the task's run, not from the subagent's own account of it:
+
+```json
+{"task":1,"agent":"code_task","status":"done","answer":"Ana sent it; saved to sender.txt.",
+ "result":"/tasks/1/result.md","files":["/tasks/1/sender.txt"],"tools_used":[{"name":"run_code","ok":true}]}
+```
+
+- `status` is `done`, or `partial` when the task answered at its turn or tool-call limit. It is `failed` when it ended in an error or repeated itself, `interrupted` when a hook stopped it or it was canceled, and `needs_approval` when it waits for the user (see below).
+- A task that repeats the same tool call with the same arguments `afagent.DefaultTaskLoopBreak` (3) turns in a row ends as `failed`, rather than spending its turns. The subagent's `MaxConsecutiveToolCalls` changes the count, and a negative value turns this off. Only tasks in a caller's workspace do this.
+- `answer` is at most 1,500 bytes; `answer_truncated` says the rest is in `result.md`. A task whose answer is cut and whose `result.md` the workspace refuses is `failed`, since the rest is lost.
+- `files` lists what the task wrote. `tools_used` lists its tool calls, with each failure's error.
+
+A failed task is a failed tool result for that call only: its siblings' results still come back, and the orchestrator decides what to do. Without a workspace, a subagent's result is its answer, as before.
+
+**Parallel tasks.** Calls to subagents in one turn run at once, up to `MaxTasks` (`.maxtasks`), even when `InterruptTool` keeps the agent's other calls sequential. When `MaxTasks` is 0, they run up to `Concurrency` at once, without taking the slots `Concurrency` gives the other calls. Results come back in call order. Canceling the run's context cancels every task. Nesting is still bounded by `afagent.MaxDepth`.
+
+**Approvals inside a task.** A subagent's `InterruptTool` (or `DeferTool`) stops its task on a matching tool error, such as a write waiting for the user's approval. By default the turn then pauses; nothing waits:
+
+- The task's call is answered with a `needs_approval` envelope. Its `pending` field names the tool it waited on, its `error` field says why, and `tools_used` lists what the task ran before it stopped.
+- Sibling tasks of that turn run to their ends and return their envelopes; none is canceled. Pass the run's context to your tools: a host that keeps a per-turn pause in it refuses the siblings' later calls.
+- The orchestrator's run ends after that batch with `res.StopReason == afagent.StopAwaitingApproval` and a nil error. Every call is answered, so `res.Messages` is ready to save.
+- When the user decides, the host runs or declines the call and starts a new turn with the outcome in the conversation. The orchestrator sees the envelope and can hand out a follow-up task.
+
+This holds even when the orchestrator's own `InterruptTool` would match the task's error: a task's result never interrupts its caller.
+
+To stop sibling tasks too, rather than let them spend turns on calls the host refuses, call `afagent.PauseRun(ctx, reason)` when the approval card appears. Every agent loop under that run's pause scope stops before its next model call, with `StopReason` `afagent.StopPaused`, and a task stopped this way is `interrupted`. Calls already running finish. `Loop.Run` and `RunBatch` make the scope, and a host with its own loop makes one per turn with `afagent.WithPause`.
+
+**Resuming a task mid-run.** With `ResumableTasks` set on the orchestrator, the task's call is left unanswered instead, and the orchestrator's run ends with an `*afagent.TaskInterrupt`. Its sibling tasks of that turn all run to their ends, finished or interrupted: none is canceled, and the orchestrator's calls after the tasks don't start. `afagent.TaskInterrupts(err)` returns each interrupted task. A `TaskInterrupt` carries:
+
+- the task's number, folder, agent, text and depth
+- the orchestrator's `Call` it answers
+- the subagent's `Messages`, ending with its `Pending` calls
+- its rendered `System` prompt and selected `Tools`
+- the run's `Workspace`
+
+It marshals to JSON, except for `Err` and `Workspace`, so the host can keep it while the user decides. The provider never sees an unanswered call; resuming takes these steps:
+
+```go
+res, err := orchestrator.Run(ctx, &Orchestrator{}, msg)
+interrupts := afagent.TaskInterrupts(err)
+for _, ti := range interrupts {
+	// 1. Resolve every pending call of the task, not only the first: a call
+	//    after the one that asked for approval never started. Run an approved
+	//    call in the task's context; answer the others with a refusal.
+	taskCtx, err := ti.Context(ctx, executor.DispatchAdditional)
+	if err != nil {
+		return err
+	}
+	var results []afagent.Message
+	for _, call := range ti.Pending {
+		if !approved(call) {
+			results = append(results, afagent.Message{ToolCallID: call.ID, Content: "not run: the user declined", IsError: true})
+			continue
+		}
+		out, err := runApproved(taskCtx, call) // see below: don't redo finished work
+		results = append(results, afagent.Message{ToolCallID: call.ID, Content: out, IsError: err != nil})
+	}
+	taskMsgs, err := afagent.Answer(ti.Messages, results...)
+	if err != nil {
+		return err
+	}
+	// 2. Resume the task. It reuses its prompt, tools and folder as they were,
+	//    and returns the orchestrator's tool message for ti.Call.
+	answer, err := executor.ResumeTask(ctx, ti, taskMsgs)
+	if again := afagent.TaskInterrupts(err); len(again) > 0 {
+		// The task stopped again, for another approval: ti.Call stays
+		// unanswered. Keep res and the new interrupts, and start over at 1
+		// when the user decides.
+		return awaitApproval(res, again)
+	}
+	if err != nil {
+		return err
+	}
+	// (Or skip the task: answer := ti.Answer(afagent.TaskNeedsApproval, "the user declined").)
+	if res.Messages, err = afagent.Answer(res.Messages, answer); err != nil {
+		return err
+	}
+}
+// 3. Answer any orchestrator call that never started (afagent.Unanswered), then
+//    resume the orchestrator in the same workspace. Finished tasks don't run again.
+orchestrator.Workspace = interrupts[0].Workspace
+res, err = orchestrator.Run(ctx, &Orchestrator{}, res.Messages...)
+```
+
+**Don't replay work a pending call already did.** Running an approved call again is safe only when nothing it did before it stopped had an effect. A `run_code` program can send an email and then stop at a write that needs approval: running the whole program again sends the email twice. Have the host's code tool record what each program finished (`TaskFromContext(ctx).RecordToolUse` shows it in `tools_used`), and on approval run only what is left, answering the pending call with both outcomes. If the host can't tell what already ran, decline the task with `ti.Answer(afagent.TaskFailed, "...")` rather than replay it.
+
+`ResumeTask` refuses a conversation that leaves any of the task's pending calls without a result, and returns a new `TaskInterrupt` if the task stops again. It resumes the task as deep in subagents as it ran. After a JSON round trip, pass the workspace in the context (`afvfs.WithFS`); a task that ran in a folder refuses to resume without one. The task's view is rebuilt from its folder, behind the views of the tasks above it, with the inputs they were granted. For a task nested in another task, resume the innermost first: its answer resolves the pending call of the task above it. A run whose workspace was made for it loses it unless the host keeps `ti.Workspace`, so resumable hosts often set `Workspace` themselves.
+
+`afthread.Run` never saves a conversation with unanswered calls. If a run ends mid-batch, such as an orchestrator's own `InterruptTool`, it saves each pending call with a failed result (`afthread.PendingResult`), so the thread's next run can reach a provider. The `Result` it returns keeps those calls unanswered, so a host that resolves them in the same process can still `afagent.Answer` them; one that resumes after reloading the thread sees them answered as failed.
+
+**Writing the orchestrator's prompt.** The prompt decides how well delegation works. Rules that work well, as in [examples/tasks/tasks.af](examples/tasks/tasks.af):
+
+- answer directly when the answer is already in the conversation
+- split the work into 1 to 4 distinct tasks, one owner each, and never delegate a task that only restates the user's request
+- start every independent task in the same turn
+- write each task self-contained: what to do, why, and what a finished result looks like, naming earlier results in `inputs`
+
+Underneath, `afagent.Loop` has these pieces:
+
+- `ConcurrentCall` and `ConcurrentLimit`, for running calls as a group
+- `ResumableTasks`
+- `CallFromContext`, for where a call sits in its batch
+- `StopOnLoopBreak`
+
+`afagent.WithWorkspace` starts a run's workspace.
+
+**Hosts with their own model loop.** A host that runs its own tool batches gets the same tasks with `afagent.RunBatch`:
+
+- it numbers tasks in call order per batch
+- tasks run up to `MaxTasks` at once
+- results come back in call order
+- `BatchResult.Paused` says a task waits for approval
+
+```af
+.toolset fast_code
+.tools code_task, read_file, list_files
+```
+
+```go
+tools := &FastCodeDispatcher{CodeTask: executor.AsToolWith(buildPrompt)}
+ctx, _ := afagent.WithWorkspace(afagent.WithPause(ctx), ws, history, FastCodeToolsetTasks...) // per turn
+res := afagent.RunBatch(ctx, afagent.Batch{
+	Turn: turn, Calls: calls, MaxTasks: 4, Concurrency: 4,
+	TaskCall: tools.TaskCall,
+	Dispatch: tools.Dispatch, // or route the host's other tools first
+})
+// Append res.Results; if res.Paused, end the turn as awaiting approval.
+```
+
+`afagent.WithCall` gives a call its place in the batch for hosts that dispatch calls one at a time. `afagent.DispatchTask`, `RunSubtask` and `ResumeSubtask` are what generated agents call, for wiring tasks by hand.
 
 ### Retries, fallback and metering
 
@@ -1145,7 +1396,7 @@ A second skill, `agentflow-migrate`, is installed alongside it. It walks a codin
 
 ## Ejecting the Runtime
 
-Code generated for `.tool`, `.route` and `.agent` imports small runtime packages, `aftool`, `afhttp` and `afagent`, from `github.com/omniaura/agentflow/runtime`. Like shadcn/ui, you can pop them out into your own repository and own them:
+Code generated for `.tool`, `.route` and `.agent` imports small runtime packages, `aftool`, `afhttp`, `afagent` and `afvfs`, from `github.com/omniaura/agentflow/runtime`. Like shadcn/ui, you can pop them out into your own repository and own them:
 
     go tool af eject          # or: af eject aftool
     go tool af gen prompts ./...

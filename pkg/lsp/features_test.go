@@ -545,7 +545,7 @@ func TestAgentToolsDefinitionAndCompletion(t *testing.T) {
 		labels[it.Label] = it.Detail
 	}
 	// Other agents are offered as subagents; the tracker itself isn't.
-	if labels["track_shipment"] != "tool in shipping.af" || labels["offer_refund"] != "tool in this file" || labels["support"] != "agent in this file" || labels["lookup_order"] != "" || labels["tracker"] != "" || labels["send_message"] != "built-in tool" || labels["list_agents"] != "built-in tool" {
+	if labels["track_shipment"] != "tool in shipping.af" || labels["offer_refund"] != "tool in this file" || labels["support"] != "agent in this file" || labels["lookup_order"] != "" || labels["tracker"] != "" || labels["send_message"] != "built-in tool" || labels["list_agents"] != "built-in tool" || labels["read_file"] != "built-in tool" || labels["list_files"] != "built-in tool" {
 		t.Fatalf("completions = %v", labels)
 	}
 }
@@ -597,5 +597,71 @@ func TestAgentToolsReadOpenBuffers(t *testing.T) {
 	dm.CloseDocument(fileURI(shipping))
 	if ds := doc.Diagnostics(); len(ds) != 1 || !strings.Contains(ds[0].Message, "no tool or agent track") || !strings.Contains(ds[0].Message, "old_name") {
 		t.Errorf("after close: %+v", ds)
+	}
+}
+
+func TestSubagentTaskDirectives(t *testing.T) {
+	src := ".title A\nHi.\n\n.agent boss\n.tools worker, read_file\n.workspace 4MiB 256\n.maxtasks 4\n\nHands work out.\n\n.agent worker\n.\n\nDoes one task.\n"
+	doc := mustOpenTestDocument(t, src)
+	var labels []string
+	for _, it := range doc.GetCompletionItems(Position{Line: 11, Character: 1}) {
+		labels = append(labels, it.Label)
+	}
+	if !slices.Contains(labels, ".workspace") || !slices.Contains(labels, ".maxtasks") {
+		t.Fatalf("agent directive completions = %v", labels)
+	}
+	hover := doc.SectionHover(at(t, doc, "boss", 0))
+	for _, want := range []string{
+		"**agent boss**",
+		"Hands work out.",
+		"- tools: `read_file` (built-in)",
+		"- subagents, run as tasks: `worker`",
+		"- workspace: in memory unless the host sets `Workspace` (4194304 bytes, 256 files); each task gets `/tasks/<n>/`",
+		"- at most 4 tasks at once",
+	} {
+		if !strings.Contains(hover, want) {
+			t.Errorf("hover lacks %q:\n%s", want, hover)
+		}
+	}
+	diags := doc.Diagnostics()
+	if len(diags) != 0 {
+		t.Fatalf("diagnostics = %+v", diags)
+	}
+	bad := mustOpenTestDocument(t, ".title A\nHi.\n\n.agent solo\n.maxtasks 2\n")
+	if d := bad.Diagnostics(); len(d) != 1 || d[0].Code == nil || !strings.Contains(d[0].Message, ".maxtasks has no effect") {
+		t.Fatalf("diagnostics = %+v", d)
+	}
+}
+
+func TestToolSchemaAndToolsetCompletions(t *testing.T) {
+	doc := mustOpenTestDocument(t, ".title A\nHi.\n\n.tool run_code\n.param code\n.\n\n.agent worker\n\nWorks.\n\n.toolset fast_code\n.tools run_code, \n.\n\nFast tools.\n")
+	labels := func(pos Position, before string) []string {
+		var out []string
+		items := doc.GetCompletionItems(pos)
+		if before != "" {
+			items = doc.directiveCompletions(pos, []byte(before))
+		}
+		for _, it := range items {
+			out = append(out, it.Label)
+		}
+		return out
+	}
+	if got := labels(Position{Line: 5, Character: 1}, ""); !slices.Contains(got, ".schema") || !slices.Contains(got, ".toolset") {
+		t.Fatalf("tool directive completions = %v", got)
+	}
+	if got := labels(Position{Line: 13, Character: 1}, ""); !slices.Contains(got, ".tools") {
+		t.Fatalf("toolset directive completions = %v", got)
+	}
+	if got := labels(Position{Line: 12, Character: len(".tools run_code, ")}, ".tools run_code, "); !slices.Contains(got, "worker") || !slices.Contains(got, "read_file") || slices.Contains(got, "run_code") {
+		t.Fatalf("toolset .tools completions = %v", got)
+	}
+	// A toolset has no Messenger: lint and af gen reject the messaging
+	// built-ins there, so they aren't offered.
+	if got := labels(Position{Line: 12, Character: len(".tools run_code, ")}, ".tools run_code, "); slices.Contains(got, "send_message") || slices.Contains(got, "list_agents") {
+		t.Fatalf("toolset .tools completions offer messaging built-ins: %v", got)
+	}
+	hover := doc.SectionHover(at(t, doc, "fast_code", 0))
+	if !strings.Contains(hover, "**toolset fast_code**") || !strings.Contains(hover, "`FastCodeToolsetSpecs` and `FastCodeDispatcher`") {
+		t.Fatalf("hover:\n%s", hover)
 	}
 }

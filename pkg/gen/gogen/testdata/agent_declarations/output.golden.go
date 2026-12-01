@@ -109,6 +109,14 @@ type SupportTools interface {
 type SupportAgent struct {
 	Model afagent.Model
 	Tools SupportTools
+	// SelectTools, when set, picks the tools of each run as another agent's
+	// task (AsTool) from AdditionalTools, such as the ones most relevant to
+	// the task. Calls to tools it left out are refused.
+	SelectTools func(ctx context.Context, task string, available []afagent.ToolSpec) ([]afagent.ToolSpec, error)
+	// HideSelectedTools keeps a task's selected tools out of the model's tool
+	// list: they reach only the prompt builder (AsToolWith) and
+	// afagent.TaskFromContext, for a code tool to call.
+	HideSelectedTools bool
 	// MaxTurns bounds the model calls of a run; 0 or less means 6.
 	MaxTurns int
 	// MaxToolCalls bounds the tool calls of a run; once they have run, the
@@ -129,6 +137,8 @@ type SupportAgent struct {
 	// ValidateToolCall checks each call before dispatch and MaxToolCalls.
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
+	// Run as a task in a caller's workspace, a loop ends the task as failed,
+	// and 0 means afagent.DefaultTaskLoopBreak; a negative value turns it off.
 	MaxConsecutiveToolCalls int
 	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
 	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
@@ -147,8 +157,8 @@ type SupportAgent struct {
 	// Names must be unique; DispatchAdditional must enforce the host's gate.
 	AdditionalTools    []afagent.ToolSpec
 	DispatchAdditional func(context.Context, afagent.ToolCall) (string, error)
-	// OnEvent, when set, sees each model response and tool call. With
-	// Concurrency above 1 it is called concurrently.
+	// OnEvent, when set, sees each model response and tool call. When calls
+	// run at once (Concurrency or MaxTasks above 1) it is called concurrently.
 	OnEvent func(afagent.Event)
 	// BeforeTurn, when set, may replace the conversation before each model
 	// call: to compact a long one, or add messages that arrived meanwhile.
@@ -165,6 +175,9 @@ type SupportAgent struct {
 	LastTurnMessage  string
 	ToolLimitMessage string
 	ToolLimitResult  string
+	// taskRun marks a run as a task in another agent's workspace: a repeated
+	// tool call ends it as failed.
+	taskRun bool
 	// Output and CheckOutput supply a run-specific output contract. The host
 	// validates the answer in CheckOutput; a schema alone is only a request.
 	Output      *afagent.OutputSpec
@@ -180,11 +193,20 @@ var SupportAgentTools = []afagent.ToolSpec{
 // Run continues the conversation in messages until the model answers
 // without calling a tool, and returns the answer and the conversation.
 func (a *SupportAgent) Run(ctx context.Context, system *Support, messages ...afagent.Message) (afagent.Result, error) {
+	return a.run(ctx, system.String(), messages)
+}
+
+// run runs the agent with a rendered system prompt.
+func (a *SupportAgent) run(ctx context.Context, system string, messages []afagent.Message) (afagent.Result, error) {
 	maxTurns := a.MaxTurns
 	if maxTurns <= 0 {
 		maxTurns = 6
 	}
 	maxToolCalls := a.MaxToolCalls
+	maxConsecutive := a.MaxConsecutiveToolCalls
+	if a.taskRun && maxConsecutive == 0 {
+		maxConsecutive = afagent.DefaultTaskLoopBreak
+	}
 	catalog, err := afagent.PrepareTools(ctx, SupportAgentTools, a.AdditionalTools, a.Allow)
 	if err != nil {
 		return afagent.Result{}, err
@@ -194,7 +216,7 @@ func (a *SupportAgent) Run(ctx context.Context, system *Support, messages ...afa
 	}
 	loop := afagent.Loop{
 		Model:                    a.Model,
-		System:                   system.String(),
+		System:                   system,
 		Tools:                    catalog.Tools,
 		MaxTurns:                 maxTurns,
 		MaxToolCalls:             maxToolCalls,
@@ -204,7 +226,7 @@ func (a *SupportAgent) Run(ctx context.Context, system *Support, messages ...afa
 		CountToolCall:            a.CountToolCall,
 		FormatToolError:          a.FormatToolError,
 		ValidateToolCall:         a.ValidateToolCall,
-		MaxConsecutiveToolCalls:  a.MaxConsecutiveToolCalls,
+		MaxConsecutiveToolCalls:  maxConsecutive,
 		LoopBreakMessage:         a.LoopBreakMessage,
 		LoopBreakResult:          a.LoopBreakResult,
 		ToolsForTurn:             a.ToolsForTurn,
@@ -222,6 +244,7 @@ func (a *SupportAgent) Run(ctx context.Context, system *Support, messages ...afa
 			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
 		},
 		AnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,
+		StopOnLoopBreak:  a.taskRun,
 		Output:           a.Output,
 		Check:            a.CheckOutput,
 	}
@@ -257,23 +280,62 @@ var SupportAgentTool = &aftool.Def[aftool.Task]{
 	}},
 }
 
-// AsTool runs the agent as another agent's tool: each call runs it
-// with the task as the user's message, and returns its answer.
+// AsTool runs the agent as another agent's tool: each call runs it as a
+// task (afagent.RunSubtask) with the task as the user's message, and
+// returns its answer. In a caller with a workspace, the task
+// gets a folder and the caller an afagent.TaskEnvelope.
 func (a *SupportAgent) AsTool(system *Support) func(ctx context.Context, task string) (string, error) {
+	return a.AsToolWith(func(context.Context, string, []afagent.ToolSpec) (*Support, error) { return system, nil })
+}
+
+// AsToolWith is AsTool with the system prompt built for each task, from
+// the task and the tools SelectTools picked for it, such as to list their
+// signatures. The prompt renders exactly as its template is written.
+func (a *SupportAgent) AsToolWith(build func(ctx context.Context, task string, tools []afagent.ToolSpec) (*Support, error)) func(ctx context.Context, task string) (string, error) {
 	return func(ctx context.Context, task string) (string, error) {
-		ctx, err := afagent.Nest(ctx)
-		if err != nil {
-			return "", err
-		}
-		res, err := a.Run(ctx, system, afagent.Message{Role: afagent.User, Content: task})
-		if err != nil {
-			return "", err
-		}
-		if res.StopReason != "" {
-			return "", fmt.Errorf("agent stopped: %s", res.StopReason)
-		}
-		return res.Final, nil
+		return afagent.RunSubtask(ctx, a.subtask(task, func(ctx context.Context, task string, tools []afagent.ToolSpec) (string, error) {
+			system, err := build(ctx, task, tools)
+			if err != nil {
+				return "", err
+			}
+			return system.String(), nil
+		}))
 	}
+}
+
+// ResumeTask continues a task of this agent that ti interrupted, such as
+// for an approval, once the host has answered its pending calls: messages
+// is ti.Messages with their results (afagent.Answer). It reuses the task's
+// system prompt, tools and folder, and returns the tool message that
+// answers ti.Call in the calling agent's conversation.
+func (a *SupportAgent) ResumeTask(ctx context.Context, ti *afagent.TaskInterrupt, messages []afagent.Message) (afagent.Message, error) {
+	return afagent.ResumeSubtask(ctx, a.subtask("", nil), ti, messages)
+}
+
+func (a *SupportAgent) subtask(task string, system func(ctx context.Context, task string, tools []afagent.ToolSpec) (string, error)) afagent.Subtask {
+	return afagent.Subtask{
+		Agent:        SupportAgentTool.Name,
+		Task:         task,
+		Available:    a.AdditionalTools,
+		Allow:        a.Allow,
+		Select:       a.SelectTools,
+		HideSelected: a.HideSelectedTools,
+		Dispatch:     a.DispatchAdditional,
+		System:       system,
+		Run:          a.runTask,
+	}
+}
+
+// runTask runs the agent as a task, offering tools besides its own.
+func (a *SupportAgent) runTask(ctx context.Context, system string, tools []afagent.ToolSpec, messages []afagent.Message) (afagent.Result, string, error) {
+	agent := *a
+	agent.AdditionalTools = tools
+	// In a caller's workspace, a task that repeats a call fails.
+	if t := afagent.TaskFromContext(ctx); t != nil && t.Folder != "" {
+		agent.taskRun = true
+	}
+	res, err := agent.run(ctx, system, messages)
+	return res, res.Final, err
 }
 
 // ForThread runs the agent as a thread's agent: it is an afthread.Agent,
@@ -311,6 +373,14 @@ type TriagerTools interface {
 type TriagerAgent struct {
 	Model afagent.Model
 	Tools TriagerTools
+	// SelectTools, when set, picks the tools of each run as another agent's
+	// task (AsTool) from AdditionalTools, such as the ones most relevant to
+	// the task. Calls to tools it left out are refused.
+	SelectTools func(ctx context.Context, task string, available []afagent.ToolSpec) ([]afagent.ToolSpec, error)
+	// HideSelectedTools keeps a task's selected tools out of the model's tool
+	// list: they reach only the prompt builder (AsToolWith) and
+	// afagent.TaskFromContext, for a code tool to call.
+	HideSelectedTools bool
 	// MaxTurns bounds the model calls of a run; 0 or less means 3.
 	MaxTurns int
 	// MaxToolCalls bounds the tool calls of a run; once they have run, the
@@ -331,6 +401,8 @@ type TriagerAgent struct {
 	// ValidateToolCall checks each call before dispatch and MaxToolCalls.
 	ValidateToolCall func(ctx context.Context, call afagent.ToolCall) error
 	// MaxConsecutiveToolCalls breaks repeated identical single-tool loops.
+	// Run as a task in a caller's workspace, a loop ends the task as failed,
+	// and 0 means afagent.DefaultTaskLoopBreak; a negative value turns it off.
 	MaxConsecutiveToolCalls int
 	// LoopBreakMessage and LoopBreakResult customize the prompt and synthetic
 	// tool error emitted when MaxConsecutiveToolCalls breaks a loop.
@@ -349,8 +421,8 @@ type TriagerAgent struct {
 	// Names must be unique; DispatchAdditional must enforce the host's gate.
 	AdditionalTools    []afagent.ToolSpec
 	DispatchAdditional func(context.Context, afagent.ToolCall) (string, error)
-	// OnEvent, when set, sees each model response and tool call. With
-	// Concurrency above 1 it is called concurrently.
+	// OnEvent, when set, sees each model response and tool call. When calls
+	// run at once (Concurrency or MaxTasks above 1) it is called concurrently.
 	OnEvent func(afagent.Event)
 	// BeforeTurn, when set, may replace the conversation before each model
 	// call: to compact a long one, or add messages that arrived meanwhile.
@@ -367,6 +439,9 @@ type TriagerAgent struct {
 	LastTurnMessage  string
 	ToolLimitMessage string
 	ToolLimitResult  string
+	// taskRun marks a run as a task in another agent's workspace: a repeated
+	// tool call ends it as failed.
+	taskRun bool
 	// Check, when set, vets a decoded answer beyond its schema, such as
 	// that it covers every input. Its error goes back to the model as
 	// written, and the model answers again within MaxTurns.
@@ -388,11 +463,20 @@ type TriagerAgentResult struct {
 // Run continues the conversation in messages until the model answers
 // without calling a tool, with a valid triage output, which it decodes.
 func (a *TriagerAgent) Run(ctx context.Context, system *Support, messages ...afagent.Message) (TriagerAgentResult, error) {
+	return a.run(ctx, system.String(), messages)
+}
+
+// run runs the agent with a rendered system prompt.
+func (a *TriagerAgent) run(ctx context.Context, system string, messages []afagent.Message) (TriagerAgentResult, error) {
 	maxTurns := a.MaxTurns
 	if maxTurns <= 0 {
 		maxTurns = 3
 	}
 	maxToolCalls := a.MaxToolCalls
+	maxConsecutive := a.MaxConsecutiveToolCalls
+	if a.taskRun && maxConsecutive == 0 {
+		maxConsecutive = afagent.DefaultTaskLoopBreak
+	}
 	catalog, err := afagent.PrepareTools(ctx, TriagerAgentTools, a.AdditionalTools, a.Allow)
 	if err != nil {
 		return TriagerAgentResult{}, err
@@ -402,7 +486,7 @@ func (a *TriagerAgent) Run(ctx context.Context, system *Support, messages ...afa
 	}
 	loop := afagent.Loop{
 		Model:                    a.Model,
-		System:                   system.String(),
+		System:                   system,
 		Tools:                    catalog.Tools,
 		MaxTurns:                 maxTurns,
 		MaxToolCalls:             maxToolCalls,
@@ -412,7 +496,7 @@ func (a *TriagerAgent) Run(ctx context.Context, system *Support, messages ...afa
 		CountToolCall:            a.CountToolCall,
 		FormatToolError:          a.FormatToolError,
 		ValidateToolCall:         a.ValidateToolCall,
-		MaxConsecutiveToolCalls:  a.MaxConsecutiveToolCalls,
+		MaxConsecutiveToolCalls:  maxConsecutive,
 		LoopBreakMessage:         a.LoopBreakMessage,
 		LoopBreakResult:          a.LoopBreakResult,
 		ToolsForTurn:             a.ToolsForTurn,
@@ -430,6 +514,7 @@ func (a *TriagerAgent) Run(ctx context.Context, system *Support, messages ...afa
 			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
 		},
 		AnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,
+		StopOnLoopBreak:  a.taskRun,
 		Output:           &afagent.OutputSpec{Name: TriageSchema.Name, Description: TriageSchema.Description, Schema: TriageSchema.Schema},
 		Check: func(answer string) error {
 			out, err := TriageSchema.Decode(answer)
@@ -474,25 +559,66 @@ var TriagerAgentTool = &aftool.Def[aftool.Task]{
 	}},
 }
 
-// AsTool runs the agent as another agent's tool: each call runs it
-// with the task as the user's message, and returns its answer, the
-// decoded output as JSON.
+// AsTool runs the agent as another agent's tool: each call runs it as a
+// task (afagent.RunSubtask) with the task as the user's message, and
+// returns its answer, the decoded output as JSON. In a caller with a workspace, the task
+// gets a folder and the caller an afagent.TaskEnvelope.
 func (a *TriagerAgent) AsTool(system *Support) func(ctx context.Context, task string) (string, error) {
+	return a.AsToolWith(func(context.Context, string, []afagent.ToolSpec) (*Support, error) { return system, nil })
+}
+
+// AsToolWith is AsTool with the system prompt built for each task, from
+// the task and the tools SelectTools picked for it, such as to list their
+// signatures. The prompt renders exactly as its template is written.
+func (a *TriagerAgent) AsToolWith(build func(ctx context.Context, task string, tools []afagent.ToolSpec) (*Support, error)) func(ctx context.Context, task string) (string, error) {
 	return func(ctx context.Context, task string) (string, error) {
-		ctx, err := afagent.Nest(ctx)
-		if err != nil {
-			return "", err
-		}
-		res, err := a.Run(ctx, system, afagent.Message{Role: afagent.User, Content: task})
-		if err != nil {
-			return "", err
-		}
-		if res.StopReason != "" {
-			return "", fmt.Errorf("agent stopped: %s", res.StopReason)
-		}
-		b, err := json.Marshal(res.Output)
-		return string(b), err
+		return afagent.RunSubtask(ctx, a.subtask(task, func(ctx context.Context, task string, tools []afagent.ToolSpec) (string, error) {
+			system, err := build(ctx, task, tools)
+			if err != nil {
+				return "", err
+			}
+			return system.String(), nil
+		}))
 	}
+}
+
+// ResumeTask continues a task of this agent that ti interrupted, such as
+// for an approval, once the host has answered its pending calls: messages
+// is ti.Messages with their results (afagent.Answer). It reuses the task's
+// system prompt, tools and folder, and returns the tool message that
+// answers ti.Call in the calling agent's conversation.
+func (a *TriagerAgent) ResumeTask(ctx context.Context, ti *afagent.TaskInterrupt, messages []afagent.Message) (afagent.Message, error) {
+	return afagent.ResumeSubtask(ctx, a.subtask("", nil), ti, messages)
+}
+
+func (a *TriagerAgent) subtask(task string, system func(ctx context.Context, task string, tools []afagent.ToolSpec) (string, error)) afagent.Subtask {
+	return afagent.Subtask{
+		Agent:        TriagerAgentTool.Name,
+		Task:         task,
+		Available:    a.AdditionalTools,
+		Allow:        a.Allow,
+		Select:       a.SelectTools,
+		HideSelected: a.HideSelectedTools,
+		Dispatch:     a.DispatchAdditional,
+		System:       system,
+		Run:          a.runTask,
+	}
+}
+
+// runTask runs the agent as a task, offering tools besides its own.
+func (a *TriagerAgent) runTask(ctx context.Context, system string, tools []afagent.ToolSpec, messages []afagent.Message) (afagent.Result, string, error) {
+	agent := *a
+	agent.AdditionalTools = tools
+	// In a caller's workspace, a task that repeats a call fails.
+	if t := afagent.TaskFromContext(ctx); t != nil && t.Folder != "" {
+		agent.taskRun = true
+	}
+	res, err := agent.run(ctx, system, messages)
+	if err != nil || res.StopReason != "" {
+		return res.Result, "", err
+	}
+	b, err := json.Marshal(res.Output)
+	return res.Result, string(b), err
 }
 
 // ForThread runs the agent as a thread's agent: it is an afthread.Agent,

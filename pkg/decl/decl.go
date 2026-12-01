@@ -19,6 +19,7 @@ package decl
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -27,10 +28,14 @@ import (
 )
 
 // SectionDirectives are the directives that start a declaration section.
-var SectionDirectives = []string{".tool", ".route", ".output", ".agent"}
+// .toolset comes before .tool, which it starts with.
+var SectionDirectives = []string{".toolset", ".tool", ".route", ".output", ".agent"}
+
+// ToolsetDirectives are the directives allowed inside a toolset section.
+var ToolsetDirectives = []string{".tools"}
 
 // ToolDirectives are the directives allowed inside a tool section.
-var ToolDirectives = []string{".param", ".maxbytes", ".auth", ".sql", ".sqlc", ".empty"}
+var ToolDirectives = []string{".param", ".maxbytes", ".auth", ".sql", ".sqlc", ".empty", ".schema"}
 
 // OutputDirectives are the directives allowed inside an output section.
 var OutputDirectives = []string{".field", ".maxbytes"}
@@ -72,11 +77,17 @@ type Param struct {
 
 // Builtins are the tools an agent's .tools may name without declaring
 // them, unless the package declares a tool or agent of the same name:
-// send_message and list_agents, for messaging the owner's other agents.
+// send_message and list_agents, for messaging the owner's other agents,
+// and read_file and list_files, for reading the run's workspace.
 var Builtins = map[string]*Tool{
 	"send_message": {Name: "send_message", Builtin: true, Description: "Send a message to another agent."},
 	"list_agents":  {Name: "list_agents", Builtin: true, Description: "List the agents you can message."},
+	"read_file":    {Name: "read_file", Builtin: true, Description: "Read part of a file in the run's workspace, such as a task's result.md."},
+	"list_files":   {Name: "list_files", Builtin: true, Description: "List the files in the run's workspace."},
 }
+
+// WorkspaceBuiltins are the built-in tools that read the run's workspace.
+var WorkspaceBuiltins = []string{"read_file", "list_files"}
 
 // Tool is a parsed .tool section.
 type Tool struct {
@@ -111,6 +122,12 @@ type Tool struct {
 	// Warnings flag likely mistakes that still parse, such as a misspelled
 	// type read as the start of a description.
 	Warnings []*Error
+	// Schema, from .schema, is the JSON Schema the model is shown, exactly
+	// as written, in place of the one generated from the .param lines,
+	// which still define and check the arguments. SchemaOffset is the
+	// offset of the .schema line.
+	Schema       string
+	SchemaOffset int
 }
 
 // File holds the declaration sections of one .af file.
@@ -121,6 +138,8 @@ type File struct {
 	// with .field for .param.
 	Outputs []*Tool
 	Agents  []*Agent
+	// Toolsets are .toolset sections.
+	Toolsets []*Toolset
 }
 
 // Error is a declaration error at a byte offset in the source.
@@ -179,6 +198,20 @@ func Parse(src []byte) (File, error) {
 			continue
 		}
 		end := SectionEnd(src, i)
+		if hasDirective(src[i:], ".toolset") {
+			ts, err := ParseToolset(src, i, end)
+			if err != nil {
+				return f, err
+			}
+			for _, prev := range f.Toolsets {
+				if prev.Name == ts.Name {
+					return f, &Error{Offset: i, Msg: fmt.Sprintf("toolset %q is declared twice", ts.Name)}
+				}
+			}
+			f.Toolsets = append(f.Toolsets, ts)
+			i = end
+			continue
+		}
 		if hasDirective(src[i:], ".agent") {
 			a, err := ParseAgent(src, i, end)
 			if err != nil {
@@ -232,6 +265,9 @@ func Parse(src []byte) (File, error) {
 // ParseSection parses the declaration section src[start:end] and returns a
 // *Tool, a *Route or an *Agent.
 func ParseSection(src []byte, start, end int) (any, error) {
+	if hasDirective(src[start:], ".toolset") {
+		return ParseToolset(src, start, end)
+	}
 	if hasDirective(src[start:], ".agent") {
 		return ParseAgent(src, start, end)
 	}
@@ -319,6 +355,23 @@ func ParseTool(src []byte, start, end int) (*Tool, error) {
 				return nil, &Error{Offset: off, Msg: ".empty needs the message the model gets when the query finds no row"}
 			}
 			t.Empty = &Empty{Msg: msg, Offset: off}
+		case !t.Output && hasDirective([]byte(l), ".schema"):
+			if t.Schema != "" {
+				return nil, &Error{Offset: off, Msg: "only one .schema"}
+			}
+			// The JSON may go on over the lines that follow, until it is
+			// whole.
+			body := strings.TrimSpace(strings.TrimPrefix(l, ".schema"))
+			for !json.Valid([]byte(body)) && i < end {
+				var next string
+				next, i = line(src, i, end)
+				body += "\n" + next
+			}
+			body = strings.TrimSpace(body)
+			if !json.Valid([]byte(body)) || !strings.HasPrefix(body, "{") {
+				return nil, &Error{Offset: off, Msg: ".schema needs a JSON object, the tool's JSON Schema exactly as the model should see it"}
+			}
+			t.Schema, t.SchemaOffset = body, off
 		case !t.Output && hasDirective([]byte(l), ".auth"):
 			for _, name := range strings.FieldsFunc(strings.TrimPrefix(l, ".auth"), func(r rune) bool { return r == ' ' || r == '\t' || r == ',' }) {
 				if !identRE.MatchString(name) {
@@ -348,6 +401,11 @@ func ParseTool(src []byte, start, end int) (*Tool, error) {
 	t.Description = strings.TrimRight(trimLeadingBlankLines(strings.Join(desc, "\n")), " \t\n")
 	for _, p := range t.Params {
 		inferOptional(p)
+	}
+	if t.Schema != "" {
+		if err := t.checkSchema(); err != nil {
+			return nil, err
+		}
 	}
 	if t.Output {
 		if err := checkStrict(t.Params, ""); err != nil {
@@ -712,4 +770,147 @@ func sqlBody(src []byte, start, end int, directives []string) (string, error) {
 
 func isIdentByte(c byte) bool {
 	return c == '_' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+// schemaTypeMismatch describes how the .schema property prop, at path,
+// lets the model send a value the .param p doesn't decode, or returns "".
+// array is whether prop stands for p's array rather than one element, and
+// nullable whether null decodes (an optional property). A property with
+// neither "type" nor "enum", such as one written with anyOf, isn't checked;
+// any other must constrain what it allows as the .param does: an enum's
+// values, an array's items, and an object's properties and required ones.
+func schemaTypeMismatch(p *Param, prop json.RawMessage, path string, array, nullable bool) string {
+	var s struct {
+		Type       json.RawMessage            `json:"type"`
+		Items      json.RawMessage            `json:"items"`
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+		Enum       []json.RawMessage          `json:"enum"`
+	}
+	if json.Unmarshal(prop, &s) != nil {
+		return path + ": a property's schema must be a JSON object"
+	}
+	if len(s.Type) == 0 && s.Enum == nil {
+		return ""
+	}
+	var types []string
+	if len(s.Type) > 0 {
+		var one string
+		if json.Unmarshal(s.Type, &one) == nil {
+			types = []string{one}
+		} else if json.Unmarshal(s.Type, &types) != nil {
+			return path + `: "type" must be a string or a list of strings`
+		}
+	}
+	want := map[Kind][]string{
+		String: {"string"}, Enum: {"string"}, Int: {"integer"}, Float: {"number", "integer"},
+		Bool: {"boolean"}, Object: {"object"},
+	}[p.Type.Kind]
+	if array {
+		want = []string{"array"}
+	}
+	for _, t := range types {
+		switch {
+		case p.Type.Kind == Any && !array:
+		case t == "null" && nullable:
+		case !slices.Contains(want, t):
+			declared := map[Kind]string{String: "string", Enum: "enum", Int: "int", Float: "float", Bool: "bool", Object: "object", Any: "any"}[p.Type.Kind]
+			if array {
+				declared = "[]" + declared
+			}
+			return fmt.Sprintf("%s is %s in .param, but its schema has type %q", path, declared, t)
+		}
+	}
+	if array {
+		if len(s.Items) == 0 {
+			return fmt.Sprintf(`%s is an array, but its schema has no "items"`, path)
+		}
+		return schemaTypeMismatch(p, s.Items, path+"[]", false, false)
+	}
+	if p.Type.Kind == Enum {
+		if len(s.Enum) == 0 {
+			return fmt.Sprintf(`%s is enum(%s) in .param, but its schema has no "enum"`, path, strings.Join(p.Type.Enum, ", "))
+		}
+		for _, v := range s.Enum {
+			var str string
+			if json.Unmarshal(v, &str) != nil || !slices.Contains(p.Type.Enum, str) {
+				return fmt.Sprintf("%s: enum value %s is not in .param's enum", path, v)
+			}
+		}
+	}
+	if p.Type.Kind != Object || len(p.Children) == 0 {
+		return ""
+	}
+	// An object with declared properties decodes those only.
+	var required []string
+	for _, c := range p.Children {
+		cp, ok := s.Properties[c.Name]
+		if !ok {
+			return fmt.Sprintf("%s.%s is not in its properties", path, c.Name)
+		}
+		if msg := schemaTypeMismatch(c, cp, path+"."+c.Name, c.Type.Array, c.Optional); msg != "" {
+			return msg
+		}
+		if !c.Optional {
+			required = append(required, c.Name)
+		}
+	}
+	for name := range s.Properties {
+		if !slices.ContainsFunc(p.Children, func(c *Param) bool { return c.Name == name }) {
+			return fmt.Sprintf("property %s.%s has no .param line", path, name)
+		}
+	}
+	got := slices.Clone(s.Required)
+	slices.Sort(got)
+	slices.Sort(required)
+	if !slices.Equal(got, required) {
+		return fmt.Sprintf("%s: required is %v, but the required .param lines are %v", path, got, required)
+	}
+	return ""
+}
+
+// checkSchema reports a .schema whose properties or required list don't
+// match the .param lines, which decode and check the arguments, or whose
+// property types let the model send what they don't decode.
+func (t *Tool) checkSchema() error {
+	var schema struct {
+		Type       string                     `json:"type"`
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+	}
+	fail := func(msg string) error {
+		return &Error{Offset: t.SchemaOffset, Msg: ".schema: " + msg}
+	}
+	if err := json.Unmarshal([]byte(t.Schema), &schema); err != nil {
+		return fail(err.Error())
+	}
+	if schema.Type != "object" {
+		return fail(`the arguments are an object: "type" must be "object"`)
+	}
+	var params, required []string
+	for _, p := range t.Params {
+		params = append(params, p.Name)
+		if !p.Optional {
+			required = append(required, p.Name)
+		}
+		prop, ok := schema.Properties[p.Name]
+		if !ok {
+			return fail(fmt.Sprintf("parameter %s is not in its properties", p.Name))
+		}
+		if msg := schemaTypeMismatch(p, prop, p.Name, p.Type.Array, p.Optional); msg != "" {
+			return fail(msg)
+		}
+	}
+	for name := range schema.Properties {
+		if !slices.Contains(params, name) {
+			return fail(fmt.Sprintf("property %s has no .param line", name))
+		}
+	}
+	got := slices.Clone(schema.Required)
+	slices.Sort(got)
+	slices.Sort(required)
+	if !slices.Equal(got, required) {
+		return fail(fmt.Sprintf("required is %v, but the required .param lines are %v", got, required))
+	}
+	return nil
 }

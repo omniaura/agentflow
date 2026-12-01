@@ -266,3 +266,35 @@ func TestRunRecordsEveryFailure(t *testing.T) {
 		}
 	}
 }
+
+// A run interrupted mid-batch leaves calls unanswered; the thread saves
+// them answered, so its next run can reach a provider.
+func TestRunAnswersCallsAnInterruptLeft(t *testing.T) {
+	ctx := context.Background()
+	s := &afthread.Memory{}
+	th, _ := s.Create(ctx, afthread.Thread{Owner: "ann"})
+	s.Send(ctx, "ann", th.ID, afthread.Incoming{Key: "m1", Content: "send it"})
+	model, _ := scripted(t, afagent.Message{ToolCalls: []afagent.ToolCall{{ID: "1", Name: "look"}, {ID: "2", Name: "look"}}})
+	approval := errors.New("approval required")
+	agent := func(ctx context.Context, msgs []afagent.Message, before afthread.BeforeTurn) (afagent.Result, error) {
+		l := afagent.Loop{Model: model, Tools: []afagent.ToolSpec{{Name: "look"}}, BeforeTurn: before,
+			InterruptTool: func(err error) bool { return errors.Is(err, approval) },
+			Dispatch:      func(ctx context.Context, call afagent.ToolCall) (string, error) { return "", approval }}
+		return l.Run(ctx, msgs)
+	}
+	res, err := afthread.Run(ctx, s, "ann", th.ID, agent)
+	if !errors.Is(err, approval) {
+		t.Fatalf("err = %v", err)
+	}
+	got, _ := s.Transcript(ctx, "ann", th.ID)
+	if len(afagent.Unanswered(got)) != 0 || len(got) != 4 || !got[2].IsError || !strings.HasPrefix(got[3].Content, afthread.PendingResult) {
+		t.Fatalf("transcript = %+v", got)
+	}
+	// The caller still gets the calls unanswered, to resolve them itself.
+	if p := afagent.Unanswered(res.Messages); len(p) != 2 {
+		t.Fatalf("returned unanswered = %+v", p)
+	}
+	if _, err := afagent.Answer(res.Messages, afagent.Message{ToolCallID: "1", Content: "approved"}); err != nil {
+		t.Fatal(err)
+	}
+}

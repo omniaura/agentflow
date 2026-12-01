@@ -99,6 +99,7 @@ type linter struct {
 	read       ast.ReadFunc
 	outputs    []string
 	agents     []*decl.Agent
+	toolsets   []*decl.Toolset
 	hasTitle   bool
 	hasContent bool
 }
@@ -136,6 +137,27 @@ func (l *linter) check(tokens token.Slice) {
 	for _, a := range l.agents {
 		l.checkAgent(a)
 	}
+	for _, ts := range l.toolsets {
+		l.checkToolset(ts)
+	}
+}
+
+// checkToolset reports a toolset whose tools are not in the package, or
+// can't run without an agent.
+func (l *linter) checkToolset(ts *decl.Toolset) {
+	siblings := ast.SiblingToolsRead(l.name, l.read)
+	off := ts.Start
+	for _, name := range ts.Tools {
+		t, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, name)
+		switch {
+		case err != nil:
+			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("toolset %s: %v", ts.Name, err))
+		case sub != nil && strings.TrimSpace(sub.Description) == "":
+			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("toolset %s: agent %s needs a description to be called as a tool: the model reads it to know when to call it", ts.Name, sub.Name))
+		case sub == nil && t.Builtin && !slices.Contains(decl.WorkspaceBuiltins, t.Name):
+			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("toolset %s: %s needs an agent's Messenger; a toolset can't list it", ts.Name, t.Name))
+		}
+	}
 }
 
 // checkAgent reports an agent whose system prompt, tools or output are not
@@ -161,15 +183,16 @@ func (l *linter) checkAgent(a *decl.Agent) {
 		off := l.directiveOffset(a, ".returns")
 		l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agent %s: no output %s in this file (%s)", a.Name, a.Returns, have))
 	}
-	if a.Tools == nil {
-		return
-	}
 	// .tools may name tools of the other .af files of the package.
-	siblings := ast.SiblingToolsRead(l.name, l.read)
-	cycled := false
+	var siblings []ast.SiblingTool
+	if a.Tools != nil {
+		siblings = ast.SiblingToolsRead(l.name, l.read)
+	}
+	cycled, subagents := false, false
 	for _, name := range a.Tools {
 		off := l.directiveOffset(a, ".tools")
 		_, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, name)
+		subagents = subagents || sub != nil
 		switch {
 		case err != nil:
 			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agent %s: %v", a.Name, err))
@@ -184,6 +207,10 @@ func (l *linter) checkAgent(a *decl.Agent) {
 				l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agents call each other in a cycle (%s), which could delegate without end", strings.Join(cycle, " → ")))
 			}
 		}
+	}
+	if a.MaxTasks > 0 && !subagents {
+		off := l.directiveOffset(a, ".maxtasks")
+		l.add(token.T{Start: off, End: off}, SeverityWarning, "AF013", fmt.Sprintf("agent %s: .maxtasks has no effect: its .tools name no agent to run as a task", a.Name))
 	}
 }
 
@@ -236,6 +263,9 @@ func (l *linter) checkSection(tok token.T) {
 		}
 	case *decl.Route:
 		key = "route " + s.Method + " " + s.Path
+	case *decl.Toolset:
+		key = fmt.Sprintf("toolset %q", s.Name)
+		l.toolsets = append(l.toolsets, s)
 	case *decl.Agent:
 		key = fmt.Sprintf("agent %q", s.Name)
 		l.agents = append(l.agents, s)

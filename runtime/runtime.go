@@ -10,13 +10,14 @@ import (
 	"strings"
 )
 
-//go:embed aftool/*.go afhttp/*.go afagent/*.go afanthropic/*.go afopenai/*.go afmodel/*.go afthread/*.go afcompact/*.go
+//go:embed aftool/*.go afhttp/*.go afagent/*.go afvfs/*.go afanthropic/*.go afopenai/*.go afmodel/*.go afthread/*.go afcompact/*.go
 var sources embed.FS
 
 // Packages are the runtime packages generated code imports, by name, as
 // ImportPrefix + name. Their only dependency outside the standard library
-// is go-kit's errs, for afhttp.
-var Packages = []string{"afagent", "afhttp", "aftool"}
+// is go-kit's errs, for afhttp. afagent imports afvfs, the workspace its
+// subagent tasks share.
+var Packages = []string{"afagent", "afhttp", "aftool", "afvfs"}
 
 // Adapters are the packages generated code doesn't import, ejected only
 // when named: afanthropic and afopenai run agents on a provider's SDK,
