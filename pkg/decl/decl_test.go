@@ -293,6 +293,11 @@ func TestParseToolSchema(t *testing.T) {
 		{"not an array", ".tool t\n.param ids []int\n.schema {\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"integer\"}},\"required\":[\"ids\"]}\n", `ids is []int in .param, but its schema has type "integer"`},
 		{"null for a required param", ".tool t\n.param a\n.schema {\"type\":\"object\",\"properties\":{\"a\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"a\"]}\n", `a is string in .param, but its schema has type "null"`},
 		{"enum value", ".tool t\n.param mode enum(a, b)\n.schema {\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"a\",\"c\"]}},\"required\":[\"mode\"]}\n", `mode: enum value "c" is not in .param's enum`},
+		{"enum without enum", ".tool t\n.param mode enum(a, b)\n.schema {\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\"}},\"required\":[\"mode\"]}\n", `mode is enum(a, b) in .param, but its schema has no "enum"`},
+		{"array without items", ".tool t\n.param ids []int\n.schema {\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\"}},\"required\":[\"ids\"]}\n", `ids is an array, but its schema has no "items"`},
+		{"nested property missing", ".tool t\n.param o object\n.param o.a int\n.schema {\"type\":\"object\",\"properties\":{\"o\":{\"type\":\"object\",\"properties\":{}}},\"required\":[\"o\"]}\n", "o.a is not in its properties"},
+		{"nested extra property", ".tool t\n.param o object\n.param o.a int\n.schema {\"type\":\"object\",\"properties\":{\"o\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{}},\"required\":[\"a\"]}},\"required\":[\"o\"]}\n", "property o.b has no .param line"},
+		{"nested required differs", ".tool t\n.param o object\n.param o.a int\n.schema {\"type\":\"object\",\"properties\":{\"o\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}},\"required\":[\"o\"]}\n", "o: required is [], but the required .param lines are [a]"},
 		{"twice", ".tool t\n.schema {\"type\":\"object\"}\n.schema {\"type\":\"object\"}\n", "only one .schema"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -308,7 +313,7 @@ func TestParseToolSchema(t *testing.T) {
 	// narrower enum.
 	ok := ".tool t\n.param n float\n.param note? string\n.param raw any\n.param opts object\n.param opts.limit int\n.param mode enum(a, b)\n" +
 		".schema {\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"},\"note\":{\"type\":[\"string\",\"null\"]},\"raw\":{\"type\":\"array\"}," +
-		"\"opts\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}},\"mode\":{\"enum\":[\"a\"]}},\"required\":[\"n\",\"raw\",\"opts\",\"mode\"]}\n"
+		"\"opts\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}},\"required\":[\"limit\"]},\"mode\":{\"enum\":[\"a\"]}},\"required\":[\"n\",\"raw\",\"opts\",\"mode\"]}\n"
 	if _, err := Parse([]byte(ok)); err != nil {
 		t.Fatalf("compatible schema: %v", err)
 	}

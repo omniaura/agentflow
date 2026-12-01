@@ -266,7 +266,7 @@ Parameters work like `<!variables>`: nothing is declared up front, and AgentFlow
 
 `af lint` warns (AF012) when a description starts with what looks like a misspelled type, such as `strng`.
 
-**A schema written by hand.** The generated schema lists properties in `.param` order and closes the object with `"additionalProperties": false`. When a model was trained on an exact schema, write it after `.schema`. The model sees it byte for byte, and it may run over the lines that follow until the JSON is whole. The `.param` lines still define the arguments' Go type and check each call, and `.schema` must name the same properties and required ones, with types they decode (a `"type"` the `.param` refuses, such as `"string"` for an `int`, is an error):
+**A schema written by hand.** The generated schema lists properties in `.param` order and closes the object with `"additionalProperties": false`. When a model was trained on an exact schema, write it after `.schema`. The model sees it byte for byte, and it may run over the lines that follow until the JSON is whole. The `.param` lines still define the arguments' Go type and check each call, and `.schema` must name the same properties and required ones, with types they decode: a `"type"` the `.param` refuses, such as `"string"` for an `int`, is an error, and a typed property must also give an enum's `"enum"`, an array's `"items"`, and an object's properties and `"required"` as its `.param` lines do. A property with neither `"type"` nor `"enum"`, such as an `anyOf`, isn't checked:
 
 ```af
 .tool run_code

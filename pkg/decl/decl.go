@@ -775,17 +775,23 @@ func isIdentByte(c byte) bool {
 // schemaTypeMismatch describes how the .schema property prop, at path,
 // lets the model send a value the .param p doesn't decode, or returns "".
 // array is whether prop stands for p's array rather than one element, and
-// nullable whether null decodes (an optional property). A property without
-// "type" isn't checked.
+// nullable whether null decodes (an optional property). A property with
+// neither "type" nor "enum", such as one written with anyOf, isn't checked;
+// any other must constrain what it allows as the .param does: an enum's
+// values, an array's items, and an object's properties and required ones.
 func schemaTypeMismatch(p *Param, prop json.RawMessage, path string, array, nullable bool) string {
 	var s struct {
 		Type       json.RawMessage            `json:"type"`
 		Items      json.RawMessage            `json:"items"`
 		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
 		Enum       []json.RawMessage          `json:"enum"`
 	}
 	if json.Unmarshal(prop, &s) != nil {
 		return path + ": a property's schema must be a JSON object"
+	}
+	if len(s.Type) == 0 && s.Enum == nil {
+		return ""
 	}
 	var types []string
 	if len(s.Type) > 0 {
@@ -817,11 +823,14 @@ func schemaTypeMismatch(p *Param, prop json.RawMessage, path string, array, null
 	}
 	if array {
 		if len(s.Items) == 0 {
-			return ""
+			return fmt.Sprintf(`%s is an array, but its schema has no "items"`, path)
 		}
 		return schemaTypeMismatch(p, s.Items, path+"[]", false, false)
 	}
 	if p.Type.Kind == Enum {
+		if len(s.Enum) == 0 {
+			return fmt.Sprintf(`%s is enum(%s) in .param, but its schema has no "enum"`, path, strings.Join(p.Type.Enum, ", "))
+		}
 		for _, v := range s.Enum {
 			var str string
 			if json.Unmarshal(v, &str) != nil || !slices.Contains(p.Type.Enum, str) {
@@ -829,12 +838,33 @@ func schemaTypeMismatch(p *Param, prop json.RawMessage, path string, array, null
 			}
 		}
 	}
+	if p.Type.Kind != Object || len(p.Children) == 0 {
+		return ""
+	}
+	// An object with declared properties decodes those only.
+	var required []string
 	for _, c := range p.Children {
-		if cp, ok := s.Properties[c.Name]; ok {
-			if msg := schemaTypeMismatch(c, cp, path+"."+c.Name, c.Type.Array, c.Optional); msg != "" {
-				return msg
-			}
+		cp, ok := s.Properties[c.Name]
+		if !ok {
+			return fmt.Sprintf("%s.%s is not in its properties", path, c.Name)
 		}
+		if msg := schemaTypeMismatch(c, cp, path+"."+c.Name, c.Type.Array, c.Optional); msg != "" {
+			return msg
+		}
+		if !c.Optional {
+			required = append(required, c.Name)
+		}
+	}
+	for name := range s.Properties {
+		if !slices.ContainsFunc(p.Children, func(c *Param) bool { return c.Name == name }) {
+			return fmt.Sprintf("property %s.%s has no .param line", path, name)
+		}
+	}
+	got := slices.Clone(s.Required)
+	slices.Sort(got)
+	slices.Sort(required)
+	if !slices.Equal(got, required) {
+		return fmt.Sprintf("%s: required is %v, but the required .param lines are %v", path, got, required)
 	}
 	return ""
 }
