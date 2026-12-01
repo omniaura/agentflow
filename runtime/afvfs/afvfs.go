@@ -304,23 +304,33 @@ func FromContext(ctx context.Context) FS {
 }
 
 // Walk calls fn for every file under dir, in path order, stopping at the
-// first error fn returns.
+// first error fn returns, which it returns as is. A subdirectory that
+// can't be listed for lack of permission, such as one a View hides, is
+// skipped.
 func Walk(ctx context.Context, fsys FS, dir string, fn func(Info) error) error {
 	entries, err := fsys.ReadDir(ctx, dir)
 	if err != nil {
 		return err
 	}
+	return walk(ctx, fsys, entries, fn)
+}
+
+func walk(ctx context.Context, fsys FS, entries []Info, fn func(Info) error) error {
 	for _, e := range entries {
-		if e.Dir {
-			if err := Walk(ctx, fsys, e.Path, fn); err != nil {
-				if errors.Is(err, fs.ErrPermission) {
-					continue // A view hides it.
-				}
+		if !e.Dir {
+			if err := fn(e); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := fn(e); err != nil {
+		sub, err := fsys.ReadDir(ctx, e.Path)
+		if errors.Is(err, fs.ErrPermission) {
+			continue // A view hides it.
+		}
+		if err != nil {
+			return err
+		}
+		if err := walk(ctx, fsys, sub, fn); err != nil {
 			return err
 		}
 	}

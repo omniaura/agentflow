@@ -30,16 +30,33 @@ type View struct {
 func (v *View) Resolve(name string) (string, error) { return v.resolve("resolve", name) }
 
 func (v *View) resolve(op, name string) (string, error) {
-	p, err := Clean(name)
+	limit := maxPathBytes(v.FS)
+	p, err := clean(name, limit)
 	if err != nil {
 		return "", &fs.PathError{Op: op, Path: name, Err: err}
 	}
 	if !strings.HasPrefix(name, "/") && v.Dir != "" {
-		if p, err = Clean(path.Join(v.Dir, p)); err != nil {
+		if p, err = clean(path.Join(v.Dir, p), limit); err != nil {
 			return "", &fs.PathError{Op: op, Path: name, Err: err}
 		}
 	}
 	return p, nil
+}
+
+// maxPathBytes is the path limit of fsys: its Limits' MaxPathBytes when it
+// has Limits, such as a Memory, that of the FS under a View, and
+// DefaultMaxPathBytes otherwise.
+func maxPathBytes(fsys FS) int {
+	for {
+		switch f := fsys.(type) {
+		case interface{ Limits() Limits }:
+			return f.Limits().withDefaults().MaxPathBytes
+		case *View:
+			fsys = f.FS
+		default:
+			return DefaultMaxPathBytes
+		}
+	}
 }
 
 func (v *View) readable(p string) bool {
