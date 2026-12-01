@@ -478,7 +478,16 @@ type CallInfo struct {
 	// ResumableTasks is the Loop's: whether a subagent task's interruption
 	// may end the run (see DispatchTask).
 	ResumableTasks bool
+	// plan identifies the batch for task numbering when a Loop or RunBatch
+	// dispatches it, so two batches never share task folders even with the
+	// same turn and call IDs. A host's WithCall leaves it nil, and its
+	// batches are told apart by turn and call IDs.
+	plan *batchPlan
 }
+
+// batchPlan identifies one dispatch of a batch. It is not zero-sized, so
+// pointers to distinct plans never compare equal.
+type batchPlan struct{ _ byte }
 
 // WithCall returns ctx with info, for a host that dispatches a batch's
 // calls itself rather than through RunBatch: DispatchTask numbers tasks
@@ -674,7 +683,8 @@ type Loop struct {
 	// together. With ConcurrentLimit above 1, consecutive calls
 	// ConcurrentCall reports run as a group, at most ConcurrentLimit at
 	// once, even when InterruptTool or DeferTool keep other calls
-	// sequential or Concurrency is 0 or 1. Every call of a group runs to its
+	// sequential or Concurrency is 0 or 1. A ConcurrentLimit of 0 takes
+	// Concurrency as the limit. Every call of a group runs to its
 	// end: an interruption or deferral of one doesn't stop its siblings, and
 	// calls after the group don't start after an interruption. Results are
 	// in call order. With Concurrency above 1 and neither InterruptTool nor
@@ -800,6 +810,11 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 				}
 				return res, err
 			}
+		}
+		if _, ok := Paused(ctx); ok {
+			// A pre-model hook paused the run: stop before the model call.
+			res.StopReason = StopPaused
+			return res, nil
 		}
 		req := Request{
 			System:         l.System,
@@ -1058,6 +1073,10 @@ func (l *Loop) Run(ctx context.Context, messages []Message) (Result, error) {
 			return res, b.err
 		}
 		if len(b.deferred) > 0 {
+			if b.paused {
+				// A task also waits for its host: say so, as below.
+				res.StopReason = StopAwaitingApproval
+			}
 			return res, ErrDeferred
 		}
 		if l.AfterTools != nil {
@@ -1168,7 +1187,10 @@ func (l *Loop) runCall(ctx context.Context, turn int, call ToolCall) outcome {
 		err = &TaskError{Envelope: ti.envelope(TaskNeedsApproval, ti.Reason), Interrupt: ti}
 		o.err, o.paused = err, true
 	}
-	o.deferred = !o.interrupted && !o.paused && err != nil && l.DeferTool != nil && l.DeferTool(err)
+	// A task's answered result (*TaskError) is never deferred: the model
+	// reads it, as it does its siblings' results.
+	answered := errors.As(err, &te)
+	o.deferred = !o.interrupted && !answered && err != nil && l.DeferTool != nil && l.DeferTool(err)
 	if err != nil && !o.deferred {
 		o.msg.Content, o.msg.IsError = l.formatToolErr(err), true
 	}
@@ -1221,8 +1243,9 @@ func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validat
 		dispatched = append(dispatched, call)
 		together[i] = l.ConcurrentCall != nil && l.ConcurrentCall(call)
 	}
+	plan := &batchPlan{}
 	callCtx := func(i int) context.Context {
-		return context.WithValue(ctx, callKey{}, CallInfo{Turn: turn, Index: index[i], Batch: dispatched, ResumableTasks: l.ResumableTasks})
+		return context.WithValue(ctx, callKey{}, CallInfo{Turn: turn, Index: index[i], Batch: dispatched, ResumableTasks: l.ResumableTasks, plan: plan})
 	}
 	var interrupts []error
 	collect := func(call ToolCall, o outcome) {
@@ -1304,7 +1327,7 @@ func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validat
 	}
 
 	for i := 0; i < len(calls); {
-		if l.ConcurrentLimit > 1 && together[i] {
+		if taskLimit > 1 && together[i] {
 			j := i + 1
 			for j < len(calls) && together[j] {
 				j++
@@ -1314,7 +1337,7 @@ func (l *Loop) runTools(ctx context.Context, turn int, calls []ToolCall, validat
 					b.err = ctx.Err()
 					return b
 				}
-				outs := runGroup(i, j, 1, l.ConcurrentLimit)
+				outs := runGroup(i, j, 1, taskLimit)
 				for k := i; k < j; k++ {
 					if counts(calls[k]) {
 						b.counted++
@@ -1402,8 +1425,8 @@ func ClientEvent(e Event) (name string, data any, ok bool) {
 // with subagent tasks numbered in call order, capped by MaxTasks, and
 // sharing the workspace of ctx (WithWorkspace).
 type Batch struct {
-	// Turn is the host's turn number. Tasks are numbered per batch; give
-	// each batch of a run its own turn.
+	// Turn is the host's turn number. Tasks are numbered per batch, in
+	// call order; each RunBatch call is a batch of its own.
 	Turn  int
 	Calls []ToolCall
 	// Dispatch runs one call. For a subagent task it calls DispatchTask.

@@ -141,6 +141,10 @@ type BeforeTurn = func(ctx context.Context, turn int, msgs []afagent.Message) ([
 // or failed with the run's error. It returns the run, or a zero Result and
 // nil when nothing was queued.
 //
+// A run that ends with calls unanswered, interrupted or deferred, is saved
+// with a failed result (PendingResult) for each, so the thread's next run
+// can reach a provider; the Result returned keeps them unanswered.
+//
 // When the Store implements Runs, Run records the run and how it ended,
 // and the events of the agent loops run with the ctx agent gets (see
 // Recorder); Record adds others.
@@ -215,10 +219,11 @@ func Run(ctx context.Context, s Store, owner, id string, agent Agent) (afagent.R
 	// A run that ended mid-batch, interrupted or deferred, leaves calls
 	// unanswered; no provider accepts such a conversation, so the thread
 	// saves each with a failed result instead of breaking every later run.
-	res.Messages = answerPending(res.Messages, runErr)
+	// The caller still gets the run's own messages, with the calls
+	// unanswered, to resolve them (afagent.Answer) in this process.
 	var saveErr error
 	if len(res.Messages) > 0 {
-		saveErr = save(context.WithoutCancel(ctx), res.Messages)
+		saveErr = save(context.WithoutCancel(ctx), answerPending(res.Messages, runErr))
 	}
 	return done(res, errors.Join(runErr, saveErr))
 }

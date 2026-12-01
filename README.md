@@ -266,7 +266,7 @@ Parameters work like `<!variables>`: nothing is declared up front, and AgentFlow
 
 `af lint` warns (AF012) when a description starts with what looks like a misspelled type, such as `strng`.
 
-**A schema written by hand.** The generated schema lists properties in `.param` order and closes the object with `"additionalProperties": false`. When a model was trained on an exact schema, write it after `.schema`. The model sees it byte for byte, and it may run over the lines that follow until the JSON is whole. The `.param` lines still define the arguments' Go type and check each call, and `.schema` must name the same properties and required ones:
+**A schema written by hand.** The generated schema lists properties in `.param` order and closes the object with `"additionalProperties": false`. When a model was trained on an exact schema, write it after `.schema`. The model sees it byte for byte, and it may run over the lines that follow until the JSON is whole. The `.param` lines still define the arguments' Go type and check each call, and `.schema` must name the same properties and required ones, with types they decode (a `"type"` the `.param` refuses, such as `"string"` for an `int`, is an error):
 
 ```af
 .tool run_code
@@ -942,7 +942,7 @@ A task writes only in its own folder, and relative paths resolve there. Other ta
 
 - `status` is `done`, or `partial` when the task answered at its turn or tool-call limit. It is `failed` when it ended in an error or repeated itself, `interrupted` when a hook stopped it or it was canceled, and `needs_approval` when it waits for the user (see below).
 - A task that repeats the same tool call with the same arguments `afagent.DefaultTaskLoopBreak` (3) turns in a row ends as `failed`, rather than spending its turns. The subagent's `MaxConsecutiveToolCalls` changes the count, and a negative value turns this off. Only tasks in a caller's workspace do this.
-- `answer` is at most 1,500 bytes; `answer_truncated` says the rest is in `result.md`.
+- `answer` is at most 1,500 bytes; `answer_truncated` says the rest is in `result.md`. A task whose answer is cut and whose `result.md` the workspace refuses is `failed`, since the rest is lost.
 - `files` lists what the task wrote. `tools_used` lists its tool calls, with each failure's error.
 
 A failed task is a failed tool result for that call only: its siblings' results still come back, and the orchestrator decides what to do. Without a workspace, a subagent's result is its answer, as before.
@@ -974,16 +974,42 @@ It marshals to JSON, except for `Err` and `Workspace`, so the host can keep it w
 res, err := orchestrator.Run(ctx, &Orchestrator{}, msg)
 interrupts := afagent.TaskInterrupts(err)
 for _, ti := range interrupts {
-	// 1. Resolve the subagent's pending calls, for example by running the
-	//    approved call in the task's context, or answering with a refusal.
-	taskCtx, _ := ti.Context(ctx, executor.DispatchAdditional)
-	out, err := runApproved(taskCtx, ti.Pending[0])
-	taskMsgs, _ := afagent.Answer(ti.Messages, afagent.Message{ToolCallID: ti.Pending[0].ID, Content: out})
+	// 1. Resolve every pending call of the task, not only the first: a call
+	//    after the one that asked for approval never started. Run an approved
+	//    call in the task's context; answer the others with a refusal.
+	taskCtx, err := ti.Context(ctx, executor.DispatchAdditional)
+	if err != nil {
+		return err
+	}
+	var results []afagent.Message
+	for _, call := range ti.Pending {
+		if !approved(call) {
+			results = append(results, afagent.Message{ToolCallID: call.ID, Content: "not run: the user declined", IsError: true})
+			continue
+		}
+		out, err := runApproved(taskCtx, call) // see below: don't redo finished work
+		results = append(results, afagent.Message{ToolCallID: call.ID, Content: out, IsError: err != nil})
+	}
+	taskMsgs, err := afagent.Answer(ti.Messages, results...)
+	if err != nil {
+		return err
+	}
 	// 2. Resume the task. It reuses its prompt, tools and folder as they were,
 	//    and returns the orchestrator's tool message for ti.Call.
 	answer, err := executor.ResumeTask(ctx, ti, taskMsgs)
+	if again := afagent.TaskInterrupts(err); len(again) > 0 {
+		// The task stopped again, for another approval: ti.Call stays
+		// unanswered. Keep res and the new interrupts, and start over at 1
+		// when the user decides.
+		return awaitApproval(res, again)
+	}
+	if err != nil {
+		return err
+	}
 	// (Or skip the task: answer := ti.Answer(afagent.TaskNeedsApproval, "the user declined").)
-	res.Messages, _ = afagent.Answer(res.Messages, answer)
+	if res.Messages, err = afagent.Answer(res.Messages, answer); err != nil {
+		return err
+	}
 }
 // 3. Answer any orchestrator call that never started (afagent.Unanswered), then
 //    resume the orchestrator in the same workspace. Finished tasks don't run again.
@@ -991,9 +1017,11 @@ orchestrator.Workspace = interrupts[0].Workspace
 res, err = orchestrator.Run(ctx, &Orchestrator{}, res.Messages...)
 ```
 
-`ResumeTask` refuses a conversation that still has a pending call, and returns a new `TaskInterrupt` if the task stops again. It resumes the task as deep in subagents as it ran. After a JSON round trip, pass the workspace in the context (`afvfs.WithFS`): the task's view is rebuilt from its folder, behind the views of the tasks above it. For a task nested in another task, resume the innermost first: its answer resolves the pending call of the task above it. A run whose workspace was made for it loses it unless the host keeps `ti.Workspace`, so resumable hosts often set `Workspace` themselves.
+**Don't replay work a pending call already did.** Running an approved call again is safe only when nothing it did before it stopped had an effect. A `run_code` program can send an email and then stop at a write that needs approval: running the whole program again sends the email twice. Have the host's code tool record what each program finished (`TaskFromContext(ctx).RecordToolUse` shows it in `tools_used`), and on approval run only what is left, answering the pending call with both outcomes. If the host can't tell what already ran, decline the task with `ti.Answer(afagent.TaskFailed, "...")` rather than replay it.
 
-`afthread.Run` never saves a conversation with unanswered calls. If a run ends mid-batch, such as an orchestrator's own `InterruptTool`, it saves each pending call with a failed result (`afthread.PendingResult`), so the thread's next run can reach a provider.
+`ResumeTask` refuses a conversation that leaves any of the task's pending calls without a result, and returns a new `TaskInterrupt` if the task stops again. It resumes the task as deep in subagents as it ran. After a JSON round trip, pass the workspace in the context (`afvfs.WithFS`); a task that ran in a folder refuses to resume without one. The task's view is rebuilt from its folder, behind the views of the tasks above it, with the inputs they were granted. For a task nested in another task, resume the innermost first: its answer resolves the pending call of the task above it. A run whose workspace was made for it loses it unless the host keeps `ti.Workspace`, so resumable hosts often set `Workspace` themselves.
+
+`afthread.Run` never saves a conversation with unanswered calls. If a run ends mid-batch, such as an orchestrator's own `InterruptTool`, it saves each pending call with a failed result (`afthread.PendingResult`), so the thread's next run can reach a provider. The `Result` it returns keeps those calls unanswered, so a host that resolves them in the same process can still `afagent.Answer` them; one that resumes after reloading the thread sees them answered as failed.
 
 **Writing the orchestrator's prompt.** The prompt decides how well delegation works. Rules that work well, as in [examples/tasks/tasks.af](examples/tasks/tasks.af):
 

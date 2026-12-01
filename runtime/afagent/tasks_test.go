@@ -643,21 +643,25 @@ func TestTaskInterruptAnswerWithoutResuming(t *testing.T) {
 }
 
 func TestTasksCancelTogether(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	var started sync.WaitGroup
-	started.Add(2)
+	// The deadline ends the test if the tasks run one at a time, when the
+	// first would wait for the second forever: it fails, as the error is
+	// then DeadlineExceeded.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var started atomic.Int32
 	w := &worker{
 		script: func(task string) []Message {
 			return []Message{{ToolCalls: []ToolCall{{ID: "r", Name: "run_code"}}}, {Content: "x"}}
 		},
 		tools: func(ctx context.Context, call ToolCall) (string, error) {
-			started.Done()
+			if started.Add(1) == 2 {
+				cancel() // both tasks are in: cancel the run
+			}
 			<-ctx.Done()
 			return "", ctx.Err()
 		},
 	}
 	model, _ := script(t, Message{ToolCalls: []ToolCall{taskCall("t1", "a"), taskCall("t2", "b")}})
-	go func() { started.Wait(); cancel() }()
 	ctx, _ = WithWorkspace(ctx, afvfs.NewMemory(afvfs.Limits{}), nil, "work")
 	res, err := orchestrator(model, w.asTool(nil), nil).Run(ctx, []Message{{Role: User, Content: "go"}})
 	if !errors.Is(err, context.Canceled) {
@@ -1044,14 +1048,22 @@ func TestPauseRunStopsSiblingTasks(t *testing.T) {
 		tools: func(ctx context.Context, call ToolCall) (string, error) {
 			switch call.Arguments {
 			case "send":
-				<-browsing // the sibling is mid-turn when the card shows
+				select {
+				case <-browsing: // the sibling is mid-turn when the card shows
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
 				PauseRun(ctx, "approval card shown")
 				close(paused)
 				return "", approval
 			case "wait":
 				siblingTurns.Add(1)
 				close(browsing)
-				<-paused
+				select {
+				case <-paused:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
 				return "refused: the turn is paused", nil
 			}
 			siblingTurns.Add(1)
@@ -1060,7 +1072,11 @@ func TestPauseRunStopsSiblingTasks(t *testing.T) {
 		interrupt: func(err error) bool { return errors.Is(err, approval) },
 	}
 	model, reqs := script(t, Message{ToolCalls: []ToolCall{taskCall("t1", "send"), taskCall("t2", "browse")}})
-	ctx, _ := WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), nil, "work")
+	// If either task never reaches its tool, the other's wait ends here and
+	// the test fails instead of stalling.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ctx, _ = WithWorkspace(ctx, afvfs.NewMemory(afvfs.Limits{}), nil, "work")
 	res, err := orchestrator(model, w.asTool(nil), nil).Run(ctx, []Message{{Role: User, Content: "go"}})
 	if err != nil || res.StopReason != StopAwaitingApproval || len(*reqs) != 1 {
 		t.Fatalf("err = %v, stop = %q", err, res.StopReason)
@@ -1090,5 +1106,308 @@ func TestPauseRunStopsALoopBeforeItsNextTurn(t *testing.T) {
 	}
 	if PauseRun(context.Background(), "x") {
 		t.Fatal("paused a context without a scope")
+	}
+}
+
+// A pre-model hook that pauses the run stops it before the model call.
+func TestPauseRunFromBeforeTurnStopsBeforeTheModel(t *testing.T) {
+	model, reqs := script(t)
+	toolsForTurn := 0
+	l := Loop{
+		Model: model, Tools: []ToolSpec{{Name: "a"}},
+		BeforeTurn: func(ctx context.Context, turn int, msgs []Message) ([]Message, error) {
+			PauseRun(ctx, "card")
+			return msgs, nil
+		},
+		ToolsForTurn: func(ctx context.Context, turn int, msgs []Message) ([]ToolSpec, error) {
+			toolsForTurn++
+			return []ToolSpec{{Name: "a"}}, nil
+		},
+	}
+	res, err := l.Run(context.Background(), []Message{{Role: User, Content: "go"}})
+	if err != nil || res.StopReason != StopPaused || len(*reqs) != 0 {
+		t.Fatalf("err = %v, stop = %q, model calls = %d", err, res.StopReason, len(*reqs))
+	}
+	// A run paused before it starts calls neither hook.
+	ctx := WithPause(context.Background())
+	PauseRun(ctx, "earlier")
+	l.BeforeTurn = func(ctx context.Context, turn int, msgs []Message) ([]Message, error) {
+		t.Error("BeforeTurn ran in a paused run")
+		return msgs, nil
+	}
+	toolsForTurn = 0
+	if res, err := l.Run(ctx, nil); err != nil || res.StopReason != StopPaused || toolsForTurn != 0 {
+		t.Fatalf("err = %v, stop = %q, ToolsForTurn calls = %d", err, res.StopReason, toolsForTurn)
+	}
+}
+
+// A failed task's result goes back to the model even when DeferTool
+// matches every error: it is answered, not deferred.
+func TestDeferToolLeavesTaskResultsAnswered(t *testing.T) {
+	w := &worker{script: func(task string) []Message {
+		if task == "bad" {
+			return nil // the model call fails
+		}
+		return []Message{{Content: "did " + task}}
+	}}
+	model, reqs := script(t, Message{ToolCalls: []ToolCall{taskCall("t1", "bad"), taskCall("t2", "good")}}, Message{Content: "recovered"})
+	l := orchestrator(model, w.asTool(nil), nil)
+	l.DeferTool = func(err error) bool { return err != nil }
+	ctx, _ := WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), nil, "work")
+	res, err := l.Run(ctx, []Message{{Role: User, Content: "go"}})
+	if err != nil || res.Final != "recovered" || len(res.Deferred) != 0 || len(*reqs) != 2 {
+		t.Fatalf("err = %v, res = %+v", err, res)
+	}
+	if env := envelope(t, res.Messages[2]); env.Status != TaskFailed || !res.Messages[2].IsError {
+		t.Fatalf("t1 = %+v", res.Messages[2])
+	}
+	// An ordinary tool error still defers.
+	model, _ = script(t, Message{ToolCalls: []ToolCall{{ID: "x", Name: "other"}}})
+	l = &Loop{Model: model, Tools: []ToolSpec{{Name: "other"}}, DeferTool: func(err error) bool { return err != nil },
+		Dispatch: func(ctx context.Context, call ToolCall) (string, error) { return "", errors.New("parked") }}
+	if res, err := l.Run(context.Background(), []Message{{Role: User, Content: "go"}}); !errors.Is(err, ErrDeferred) || len(res.Deferred) != 1 {
+		t.Fatalf("err = %v, deferred = %+v", err, res.Deferred)
+	}
+}
+
+// With InterruptTool set and no ConcurrentLimit, tasks still run as a group
+// up to Concurrency, as documented.
+func TestGatedTasksFallBackToConcurrency(t *testing.T) {
+	model, _ := script(t, Message{ToolCalls: []ToolCall{{ID: "a", Name: "task"}, {ID: "b", Name: "task"}}}, Message{Content: "done"})
+	var started sync.WaitGroup
+	started.Add(2)
+	l := Loop{
+		Model: model, Tools: []ToolSpec{{Name: "task"}},
+		InterruptTool:  func(error) bool { return false },
+		Concurrency:    2,
+		ConcurrentCall: func(c ToolCall) bool { return c.Name == "task" },
+		Dispatch: func(ctx context.Context, call ToolCall) (string, error) {
+			started.Done()
+			done := make(chan struct{})
+			go func() { started.Wait(); close(done) }()
+			select {
+			case <-done:
+				return "ok", nil
+			case <-time.After(5 * time.Second):
+				return "", errors.New("the tasks did not run at once")
+			}
+		},
+	}
+	res, err := l.Run(context.Background(), []Message{{Role: User, Content: "go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range res.Messages[2:4] {
+		if m.IsError {
+			t.Fatalf("%s: %s", m.ToolCallID, m.Content)
+		}
+	}
+}
+
+// A batch with a task waiting for approval and a deferred call ends with
+// ErrDeferred and still says a task awaits approval.
+func TestDeferredBatchKeepsTheApprovalStop(t *testing.T) {
+	approval, parked := errors.New("approval required"), errors.New("parked")
+	w := &worker{
+		script: func(task string) []Message {
+			return []Message{{ToolCalls: []ToolCall{{ID: "r", Name: "run_code"}}}, {Content: "never"}}
+		},
+		tools:     func(ctx context.Context, call ToolCall) (string, error) { return "", approval },
+		interrupt: func(err error) bool { return errors.Is(err, approval) },
+	}
+	fn := w.asTool(nil)
+	model, _ := script(t, Message{ToolCalls: []ToolCall{taskCall("t1", "send"), {ID: "p", Name: "park"}}})
+	l := orchestrator(model, fn, nil)
+	l.DeferTool = func(err error) bool { return errors.Is(err, parked) }
+	inner := l.Dispatch
+	l.Dispatch = func(ctx context.Context, call ToolCall) (string, error) {
+		if call.Name == "park" {
+			return "", parked
+		}
+		return inner(ctx, call)
+	}
+	ctx, _ := WithWorkspace(context.Background(), afvfs.NewMemory(afvfs.Limits{}), nil, "work")
+	res, err := l.Run(ctx, []Message{{Role: User, Content: "go"}})
+	if !errors.Is(err, ErrDeferred) || res.StopReason != StopAwaitingApproval || len(res.Deferred) != 1 {
+		t.Fatalf("err = %v, stop = %q, deferred = %+v", err, res.StopReason, res.Deferred)
+	}
+	if env := envelope(t, res.Messages[2]); env.Status != TaskNeedsApproval {
+		t.Fatalf("t1 = %s", env.JSON())
+	}
+}
+
+// A task that ran in a folder can't resume without its workspace: after a
+// JSON round trip the host must pass it in the context.
+func TestResumeNeedsTheWorkspaceOfATaskFolder(t *testing.T) {
+	ti := &TaskInterrupt{Task: 1, Folder: "/tasks/1", Agent: "work", Call: ToolCall{ID: "t1"}, Text: "t", Depth: 1,
+		Messages: []Message{{Role: User, Content: "t"}, {Role: Assistant, ToolCalls: []ToolCall{{ID: "r", Name: "run_code"}}}},
+		Pending:  []ToolCall{{ID: "r", Name: "run_code"}}}
+	ran := false
+	s := Subtask{Run: func(ctx context.Context, system string, tools []ToolSpec, messages []Message) (Result, string, error) {
+		ran = true
+		return Result{Messages: messages}, "ok", nil
+	}}
+	msgs, _ := Answer(ti.Messages, Message{ToolCallID: "r", Content: "ran"})
+	if _, err := ResumeSubtask(context.Background(), s, ti, msgs); err == nil || !strings.Contains(err.Error(), "afvfs.WithFS") || ran {
+		t.Fatalf("err = %v, ran = %v", err, ran)
+	}
+	if _, err := ti.Context(context.Background(), nil); err == nil {
+		t.Fatal("Context restored no workspace without an error")
+	}
+	// A task without a folder resumes as before.
+	ti.Folder, ti.Task = "", 0
+	if m, err := ResumeSubtask(context.Background(), s, ti, msgs); err != nil || m.Content != "ok" {
+		t.Fatalf("m = %+v, err = %v", m, err)
+	}
+}
+
+// Each RunBatch call is its own batch: two with the same turn and call IDs
+// get different task folders.
+func TestRunBatchesNeverShareTaskFolders(t *testing.T) {
+	w := &worker{script: func(task string) []Message { return []Message{{Content: "did " + task}} }}
+	fn := w.asTool(nil)
+	ws := afvfs.NewMemory(afvfs.Limits{})
+	ctx, _ := WithWorkspace(context.Background(), ws, nil, "work")
+	dispatch := func(ctx context.Context, call ToolCall) (string, error) {
+		var args struct{ Task string }
+		_ = json.Unmarshal([]byte(call.Arguments), &args)
+		return DispatchTask(ctx, call, "work", TaskRequest{Task: args.Task}, fn)
+	}
+	isTask := func(c ToolCall) bool { return c.Name == "work" }
+	var got []int
+	for _, task := range []string{"one", "two"} {
+		r := RunBatch(ctx, Batch{Calls: []ToolCall{taskCall("a", task)}, Dispatch: dispatch, TaskCall: isTask})
+		if r.Err != nil {
+			t.Fatal(r.Err)
+		}
+		got = append(got, envelope(t, r.Results[0]).Task)
+	}
+	if fmt.Sprint(got) != "[1 2]" {
+		t.Fatalf("tasks = %v", got)
+	}
+	if read(t, ws, "/tasks/1/result.md") != "did one" || read(t, ws, "/tasks/2/result.md") != "did two" {
+		t.Fatal("a batch overwrote another's task folder")
+	}
+}
+
+// A nested task resumes with the inputs the tasks above it were granted,
+// as in its live run; their other siblings stay hidden.
+func TestResumeRestoresAncestorInputGrants(t *testing.T) {
+	ctx := context.Background()
+	ws := afvfs.NewMemory(afvfs.Limits{})
+	for _, p := range []string{"/tasks/1/result.md", "/tasks/3/secret.md"} {
+		_ = ws.WriteFile(ctx, p, []byte("x"))
+	}
+	reads := func(ctx context.Context) string {
+		var out []string
+		for _, p := range []string{"/tasks/1/result.md", "/tasks/3/secret.md"} {
+			_, err := afvfs.FromContext(ctx).ReadFile(ctx, p)
+			out = append(out, fmt.Sprint(err == nil))
+		}
+		return strings.Join(out, " ")
+	}
+	var live string
+	inner := func(ctx context.Context, task string) (string, error) {
+		return RunSubtask(ctx, Subtask{Agent: "inner", Task: task, Run: func(ctx context.Context, system string, tools []ToolSpec, messages []Message) (Result, string, error) {
+			live = reads(ctx)
+			call := ToolCall{ID: "r", Name: "send"}
+			return Result{Messages: append(messages, Message{Role: Assistant, ToolCalls: []ToolCall{call}}), Interrupted: []ToolCall{call}}, "", errors.New("approval required")
+		}})
+	}
+	var caught *TaskInterrupt
+	outer := func(ctx context.Context, task string) (string, error) {
+		return RunSubtask(ctx, Subtask{Agent: "outer", Task: task, Run: func(ctx context.Context, system string, tools []ToolSpec, messages []Message) (Result, string, error) {
+			ctx, err := WithWorkspace(ctx, afvfs.FromContext(ctx), messages, "inner")
+			if err != nil {
+				return Result{}, "", err
+			}
+			call := ToolCall{ID: "i1", Name: "inner"}
+			_, err = DispatchTask(WithCall(ctx, CallInfo{Batch: []ToolCall{call}, ResumableTasks: true}), call, "inner",
+				TaskRequest{Task: "use it", Inputs: []string{"/tasks/1/result.md"}}, inner)
+			if !errors.As(err, &caught) {
+				return Result{}, "", fmt.Errorf("inner: %v", err)
+			}
+			return Result{}, "outer done", nil
+		}})
+	}
+	wsCtx, _ := WithWorkspace(ctx, ws, nil, "outer")
+	call := ToolCall{ID: "o1", Name: "outer"}
+	if _, err := DispatchTask(WithCall(wsCtx, CallInfo{Batch: []ToolCall{call}}), call, "outer",
+		TaskRequest{Task: "go", Inputs: []string{"/tasks/1/result.md"}}, outer); err != nil {
+		t.Fatal(err)
+	}
+	if caught == nil || caught.Folder != "/tasks/4/tasks/1" || live != "true false" {
+		t.Fatalf("interrupt folder = %q, live reads = %s", caught.Folder, live)
+	}
+	b, _ := json.Marshal(caught)
+	var ti TaskInterrupt
+	if err := json.Unmarshal(b, &ti); err != nil {
+		t.Fatal(err)
+	}
+	var resumed string
+	s := Subtask{Run: func(ctx context.Context, system string, tools []ToolSpec, messages []Message) (Result, string, error) {
+		resumed = reads(ctx)
+		return Result{Messages: messages}, "ok", nil
+	}}
+	msgs, _ := Answer(ti.Messages, Message{ToolCallID: "r", Content: "sent"})
+	if _, err := ResumeSubtask(afvfs.WithFS(ctx, ws), s, &ti, msgs); err != nil {
+		t.Fatal(err)
+	}
+	if resumed != live {
+		t.Fatalf("resumed reads = %s, live = %s", resumed, live)
+	}
+	if _, err := ti.Context(afvfs.WithFS(ctx, ws), nil); err != nil {
+		t.Fatalf("Context: %v", err)
+	}
+}
+
+// failingResults is a workspace that refuses to write result.md.
+type failingResults struct{ afvfs.FS }
+
+func (f failingResults) WriteFile(ctx context.Context, name string, data []byte) error {
+	if strings.HasSuffix(name, "/"+ResultFile) {
+		return errors.New("disk full")
+	}
+	return f.FS.WriteFile(ctx, name, data)
+}
+
+// A task whose long answer can't be saved fails: the caller would get only
+// its excerpt. A short answer needs no result.md.
+func TestTruncatedAnswerNeedsItsResultFile(t *testing.T) {
+	long := strings.Repeat("a", TaskAnswerBytes+10)
+	w := &worker{script: func(task string) []Message {
+		if task == "long" {
+			return []Message{{Content: long}}
+		}
+		return []Message{{Content: "short"}}
+	}}
+	model, _ := script(t, Message{ToolCalls: []ToolCall{taskCall("t1", "long"), taskCall("t2", "short")}}, Message{Content: "done"})
+	ctx, _ := WithWorkspace(context.Background(), failingResults{afvfs.NewMemory(afvfs.Limits{})}, nil, "work")
+	res, err := orchestrator(model, w.asTool(nil), nil).Run(ctx, []Message{{Role: User, Content: "go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env := envelope(t, res.Messages[2]); env.Status != TaskFailed || !env.AnswerTruncated || !strings.Contains(env.Error, "disk full") || !res.Messages[2].IsError {
+		t.Fatalf("long = %+v", res.Messages[2])
+	}
+	if env := envelope(t, res.Messages[3]); env.Status != TaskDone || env.Answer != "short" {
+		t.Fatalf("short = %s", env.JSON())
+	}
+}
+
+// ResumeSubtask checks the continuation against the calls the task left
+// pending, not only the conversation it is given.
+func TestResumeChecksTheSavedPendingCalls(t *testing.T) {
+	ti := &TaskInterrupt{Agent: "work", Call: ToolCall{ID: "t1"}, Text: "t",
+		Messages: []Message{{Role: User, Content: "t"}, {Role: Assistant, ToolCalls: []ToolCall{{ID: "r", Name: "run_code"}}}},
+		Pending:  []ToolCall{{ID: "r", Name: "run_code"}}}
+	s := Subtask{Run: func(ctx context.Context, system string, tools []ToolSpec, messages []Message) (Result, string, error) {
+		t.Error("the task ran with a call unanswered")
+		return Result{}, "", nil
+	}}
+	for _, msgs := range [][]Message{nil, {{Role: User, Content: "t"}}} {
+		if _, err := ResumeSubtask(context.Background(), s, ti, msgs); err == nil || !strings.Contains(err.Error(), "r (run_code) has no result") {
+			t.Fatalf("err = %v", err)
+		}
 	}
 }

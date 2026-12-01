@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -183,6 +185,10 @@ type TaskInterrupt struct {
 	// Depth is how deep in subagents the task ran (see Nest); a resumed
 	// task runs at the same depth.
 	Depth int `json:"depth"`
+	// Grants are the inputs of the tasks above this one, by their folders:
+	// what their views let them, and so this task, read in other tasks'
+	// folders. Resuming rebuilds those views with them.
+	Grants map[string][]string `json:"grants,omitempty"`
 	// Workspace is the run's workspace, for resuming in it. A run whose
 	// workspace was made for it (an in-memory .workspace) loses it
 	// otherwise.
@@ -221,13 +227,13 @@ func (e *TaskInterrupt) envelope(status, note string) TaskEnvelope {
 // Dispatch runs its selected tools with dispatch (the agent's
 // DispatchAdditional), and afvfs.FromContext its view of the workspace.
 func (e *TaskInterrupt) Context(ctx context.Context, dispatch func(context.Context, ToolCall) (string, error)) (context.Context, error) {
-	slot := &taskSlot{agent: e.Agent, call: e.Call, number: e.Task, req: TaskRequest{Task: e.Text, Inputs: e.Inputs, Label: e.Label}}
-	ws := e.Workspace
-	if ws == nil {
-		ws = afvfs.FromContext(ctx)
+	slot := &taskSlot{agent: e.Agent, call: e.Call, number: e.Task, req: TaskRequest{Task: e.Text, Inputs: e.Inputs, Label: e.Label}, grants: e.Grants}
+	ws, err := e.workspace(ctx)
+	if err != nil {
+		return ctx, err
 	}
-	if e.Folder != "" && ws != nil {
-		if err := slot.attach(ctx, ancestors(ws, e.Folder), ws, e.Folder, e.Inputs, nil); err != nil {
+	if ws != nil {
+		if err := slot.attach(ctx, ancestors(ws, e.Folder, e.Grants), ws, e.Folder, e.Inputs, nil); err != nil {
 			return ctx, err
 		}
 	}
@@ -242,6 +248,23 @@ func (e *TaskInterrupt) Context(ctx context.Context, dispatch func(context.Conte
 		ctx = WithCall(ctx, CallInfo{Batch: e.Pending})
 	}
 	return ctx, nil
+}
+
+// workspace returns the workspace the task's folder is in: e.Workspace, or
+// after a JSON round trip the one in ctx (afvfs.WithFS). A task with a
+// folder needs one, or its view and result.md would be lost; a task without
+// a folder gets nil.
+func (e *TaskInterrupt) workspace(ctx context.Context) (afvfs.FS, error) {
+	if e.Folder == "" {
+		return nil, nil
+	}
+	if e.Workspace != nil {
+		return e.Workspace, nil
+	}
+	if ws := afvfs.FromContext(ctx); ws != nil {
+		return ws, nil
+	}
+	return nil, fmt.Errorf("afagent: task %d ran in the workspace folder %s: pass the workspace in the context (afvfs.WithFS) to resume it", e.Task, e.Folder)
 }
 
 // TaskInterrupts returns the task interruptions err holds: one, or each of
@@ -287,6 +310,9 @@ type TaskInfo struct {
 	Tools    []ToolSpec
 	dispatch func(context.Context, ToolCall) (string, error)
 	used     *toolUses
+	// grants are the inputs of this task and the tasks above it, by folder:
+	// what the tasks it starts inherit (TaskInterrupt.Grants).
+	grants map[string][]string
 }
 
 // RecordToolUse records that the task's code called the tool name, which
@@ -354,9 +380,11 @@ type taskBoard struct {
 	root  string
 	names map[string]bool
 
-	mu      sync.Mutex
-	next    int
-	planKey string
+	mu   sync.Mutex
+	next int
+	// planKey identifies the batch planned: its *batchPlan, or for a host's
+	// WithCall its turn and call IDs.
+	planKey any
 	planned map[int]int
 }
 
@@ -438,11 +466,17 @@ func (b *taskBoard) number(ctx context.Context, call ToolCall) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if info, ok := CallFromContext(ctx); ok && info.Index < len(info.Batch) && info.Batch[info.Index].ID == call.ID {
-		// A batch is planned once: by its turn and its calls, so a host
-		// that numbers turns loosely still gets each batch planned.
-		key := strconv.Itoa(info.Turn)
-		for _, c := range info.Batch {
-			key += "\x00" + c.ID
+		// A batch is planned once. A Loop or RunBatch marks each batch it
+		// dispatches; a host's WithCall batch is known by its turn and its
+		// calls, so a host that numbers turns loosely still gets each batch
+		// planned.
+		var key any = info.plan
+		if info.plan == nil {
+			k := strconv.Itoa(info.Turn)
+			for _, c := range info.Batch {
+				k += "\x00" + c.ID
+			}
+			key = k
 		}
 		if b.planned == nil || b.planKey != key {
 			b.planKey, b.planned = key, map[int]int{}
@@ -489,6 +523,9 @@ type taskSlot struct {
 	// nil without a workspace.
 	ws   afvfs.FS
 	view afvfs.FS
+	// grants are the inputs of the tasks above this one, by folder
+	// (TaskInterrupt.Grants).
+	grants map[string][]string
 
 	mu  sync.Mutex
 	res Result
@@ -540,14 +577,15 @@ func (s *taskSlot) attach(ctx context.Context, parent, ws afvfs.FS, folder strin
 }
 
 // ancestors returns ws as a task in folder sees it through the tasks above
-// it, such as /tasks/1 for /tasks/1/tasks/2: each hides its siblings.
-func ancestors(ws afvfs.FS, folder string) afvfs.FS {
+// it, such as /tasks/1 for /tasks/1/tasks/2: each hides its siblings, but
+// for the inputs grants gives it.
+func ancestors(ws afvfs.FS, folder string, grants map[string][]string) afvfs.FS {
 	parts := strings.Split(strings.Trim(folder, "/"), "/")
 	cur := ""
 	for i, el := range parts[:len(parts)-1] {
 		cur += "/" + el
 		if _, err := strconv.Atoi(el); err == nil && i > 0 && parts[i-1] == strings.TrimPrefix(TasksDir, "/") {
-			ws = &afvfs.View{FS: ws, Dir: cur, Private: []string{path.Dir(cur)}}
+			ws = &afvfs.View{FS: ws, Dir: cur, Readable: grants[cur], Private: []string{path.Dir(cur)}}
 		}
 	}
 	return ws
@@ -583,6 +621,10 @@ func DispatchTask(ctx context.Context, call ToolCall, agent string, req TaskRequ
 		return "", fmt.Errorf("the %s agent is not set up", agent)
 	}
 	slot := &taskSlot{depth: depthOf(ctx), agent: agent, call: call, req: req}
+	if t := TaskFromContext(ctx); t != nil {
+		// The task inherits what the views of the tasks above it grant.
+		slot.grants = t.grants
+	}
 	b := boardAt(ctx)
 	if b == nil {
 		if len(req.Inputs) > 0 {
@@ -664,6 +706,14 @@ func (s *taskSlot) finish(ctx context.Context, answer string, err error) TaskEnv
 	}
 	excerpt, _, end := afvfs.Excerpt(answer, 0, TaskAnswerBytes)
 	env.Answer, env.AnswerTruncated = excerpt, end < len(answer)
+	if env.AnswerTruncated && env.Result == "" && !env.failed() {
+		// The rest of the answer is lost with result.md: the caller can't
+		// take the task as done.
+		env.Status = TaskFailed
+		if env.Error == "" {
+			env.Error = "result.md: the whole answer could not be saved"
+		}
+	}
 	env.Files = s.files(ctx)
 	env.ToolsUsed, env.MoreToolsUsed = toolsUsed(res.Messages, s.used.snapshot())
 	return env
@@ -851,7 +901,15 @@ func (s *taskSlot) context(ctx context.Context, sub Subtask, tools []ToolSpec) c
 			folder = t.Folder
 		}
 	}
-	info := &TaskInfo{Agent: sub.Agent, Task: s.req.Task, Label: s.req.Label, Number: s.number, Folder: folder, Inputs: s.inputs, Tools: tools, dispatch: sub.Dispatch, used: &s.used}
+	info := &TaskInfo{Agent: sub.Agent, Task: s.req.Task, Label: s.req.Label, Number: s.number, Folder: folder, Inputs: s.inputs, Tools: tools, dispatch: sub.Dispatch, used: &s.used, grants: s.grants}
+	if s.view != nil && len(s.inputs) > 0 {
+		// The task's view grants its inputs to the tasks it starts too.
+		info.grants = maps.Clone(s.grants)
+		if info.grants == nil {
+			info.grants = map[string][]string{}
+		}
+		info.grants[s.folder] = slices.Clone(s.inputs)
+	}
 	ctx = context.WithValue(ctx, taskInfoKey{}, info)
 	if s.view != nil {
 		ctx = afvfs.WithFS(ctx, s.view)
@@ -884,7 +942,7 @@ func (s *taskSlot) run(ctx context.Context, sub Subtask, system string, tools []
 			System: system, Tools: tools,
 			Messages: res.Messages, Pending: pending, Usage: res.Usage,
 			Files: s.files(ctx), Reason: err.Error(), Err: err, Workspace: s.ws, Depth: depthOf(ctx),
-			Used: s.used.snapshot(),
+			Used: s.used.snapshot(), Grants: s.grants,
 		}
 	}
 	if err != nil {
@@ -906,7 +964,21 @@ func ResumeSubtask(ctx context.Context, s Subtask, ti *TaskInterrupt, messages [
 	if ti == nil {
 		return Message{}, errors.New("afagent: no task to resume")
 	}
-	if pending := Unanswered(messages); len(pending) > 0 {
+	// messages continues ti's conversation: no call is unanswered, those
+	// ti left pending included.
+	pending := Unanswered(messages)
+	answered := map[string]bool{}
+	for _, m := range messages {
+		if m.Role == Tool {
+			answered[m.ToolCallID] = true
+		}
+	}
+	for _, c := range ti.Pending {
+		if !answered[c.ID] {
+			pending = append(pending, c)
+		}
+	}
+	if len(pending) > 0 {
 		return Message{}, fmt.Errorf("afagent: answer every pending call before resuming the task: %s (%s) has no result", pending[0].ID, pending[0].Name)
 	}
 	// The task resumes as deep as it ran, so resuming grants no nesting.
@@ -918,20 +990,20 @@ func ResumeSubtask(ctx context.Context, s Subtask, ti *TaskInterrupt, messages [
 		return Message{}, err
 	}
 	slot := &taskSlot{depth: depthOf(ctx) - 1, agent: ti.Agent, call: ti.Call, number: ti.Task,
-		req: TaskRequest{Task: ti.Text, Inputs: ti.Inputs, Label: ti.Label}}
+		req: TaskRequest{Task: ti.Text, Inputs: ti.Inputs, Label: ti.Label}, grants: ti.Grants}
 	for id, uses := range ti.Used {
 		for _, u := range uses {
 			slot.used.record(id, u)
 		}
 	}
-	ws := ti.Workspace
-	if ws == nil {
-		ws = afvfs.FromContext(ctx)
+	ws, err := ti.workspace(ctx)
+	if err != nil {
+		return Message{}, err
 	}
-	if ti.Folder != "" && ws != nil {
+	if ws != nil {
 		// Rebuilt from the folder, as after a JSON round trip: the tasks
-		// above it hide their siblings.
-		if err := slot.attach(ctx, ancestors(ws, ti.Folder), ws, ti.Folder, ti.Inputs, nil); err != nil {
+		// above it hide their siblings, but for their inputs.
+		if err := slot.attach(ctx, ancestors(ws, ti.Folder, ti.Grants), ws, ti.Folder, ti.Inputs, nil); err != nil {
 			return Message{}, err
 		}
 	}
@@ -945,7 +1017,7 @@ func ResumeSubtask(ctx context.Context, s Subtask, ti *TaskInterrupt, messages [
 	if errors.As(err, &again) {
 		return Message{}, err
 	}
-	if ti.Folder == "" || ws == nil {
+	if ws == nil {
 		if err != nil {
 			return Message{Role: Tool, ToolCallID: ti.Call.ID, Content: err.Error(), IsError: true}, nil
 		}

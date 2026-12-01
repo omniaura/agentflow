@@ -282,11 +282,19 @@ func TestRunAnswersCallsAnInterruptLeft(t *testing.T) {
 			Dispatch:      func(ctx context.Context, call afagent.ToolCall) (string, error) { return "", approval }}
 		return l.Run(ctx, msgs)
 	}
-	if _, err := afthread.Run(ctx, s, "ann", th.ID, agent); !errors.Is(err, approval) {
+	res, err := afthread.Run(ctx, s, "ann", th.ID, agent)
+	if !errors.Is(err, approval) {
 		t.Fatalf("err = %v", err)
 	}
 	got, _ := s.Transcript(ctx, "ann", th.ID)
 	if len(afagent.Unanswered(got)) != 0 || len(got) != 4 || !got[2].IsError || !strings.HasPrefix(got[3].Content, afthread.PendingResult) {
 		t.Fatalf("transcript = %+v", got)
+	}
+	// The caller still gets the calls unanswered, to resolve them itself.
+	if p := afagent.Unanswered(res.Messages); len(p) != 2 {
+		t.Fatalf("returned unanswered = %+v", p)
+	}
+	if _, err := afagent.Answer(res.Messages, afagent.Message{ToolCallID: "1", Content: "approved"}); err != nil {
+		t.Fatal(err)
 	}
 }
