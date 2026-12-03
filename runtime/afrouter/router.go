@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrNoAvailableProvider is returned when no enabled, registered provider is
@@ -180,9 +181,11 @@ type Router[T any] struct {
 	displayName      string
 	description      string
 	order            []string
+	lastRoute        []string
 	failureThreshold int
 	circuitCooldown  time.Duration
 	mu               sync.RWMutex
+	hasLastRoute     bool
 }
 
 // New creates a Router for one logical service.
@@ -248,14 +251,22 @@ func (r *Router[T]) Effective(ctx context.Context) []Entry[T] {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	healthy := make([]Entry[T], 0, len(orderedIDs))
-	tripped := make([]Entry[T], 0, len(orderedIDs))
+	var (
+		bestTripped     Entry[T]
+		bestTrippedTime time.Time
+		hasTripped      bool
+	)
 	for _, id := range orderedIDs {
 		entry, ok := r.entries[id]
 		if !ok {
 			continue
 		}
 		if h := r.health[id]; h != nil && now.Before(h.circuitOpenUntil) {
-			tripped = append(tripped, entry)
+			if !hasTripped || h.circuitOpenUntil.Before(bestTrippedTime) {
+				bestTripped = entry
+				bestTrippedTime = h.circuitOpenUntil
+				hasTripped = true
+			}
 			continue
 		}
 		healthy = append(healthy, entry)
@@ -263,7 +274,10 @@ func (r *Router[T]) Effective(ctx context.Context) []Entry[T] {
 	if len(healthy) > 0 {
 		return healthy
 	}
-	return tripped
+	if hasTripped {
+		return []Entry[T]{bestTripped}
+	}
+	return nil
 }
 
 // EffectiveIDs returns Effective(ctx) provider IDs.
@@ -312,11 +326,14 @@ func (r *Router[T]) Call(ctx context.Context, operation string, fn func(ctx cont
 			return entry.ID, nil
 		}
 		lastErr = err
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return entry.ID, err
+		}
 		r.RecordFailure(ctx, entry.ID, operation, err)
 		if firstFailed == "" {
 			firstFailed = entry.ID
 		}
-		if !r.shouldFailover(err) || i == len(candidates)-1 {
+		if !r.shouldFailover(err) || i == len(candidates)-1 || ctx.Err() != nil {
 			return entry.ID, err
 		}
 	}
@@ -326,6 +343,7 @@ func (r *Router[T]) Call(ctx context.Context, operation string, fn func(ctx cont
 // RecordSuccess updates success stats and emits EventRecovered after failures.
 func (r *Router[T]) RecordSuccess(ctx context.Context, providerID string) {
 	key := strings.ToLower(strings.TrimSpace(providerID))
+	enabled := slices.Contains(r.resolvedEnabledIDs(ctx), key)
 	now := r.now()
 	r.mu.Lock()
 	h, ok := r.health[key]
@@ -339,7 +357,7 @@ func (r *Router[T]) RecordSuccess(ctx context.Context, providerID string) {
 	h.lastSuccessAt = now
 	h.lastError = ""
 	h.circuitOpenUntil = time.Time{}
-	snap := toHealth(key, h, true, now)
+	snap := toHealth(key, h, enabled, now)
 	r.mu.Unlock()
 
 	if wasUnhealthy {
@@ -356,6 +374,7 @@ func (r *Router[T]) RecordSuccess(ctx context.Context, providerID string) {
 // RecordFailure records a failure, trips the circuit at failureThreshold, and emits events.
 func (r *Router[T]) RecordFailure(ctx context.Context, providerID, operation string, err error) {
 	key := strings.ToLower(strings.TrimSpace(providerID))
+	enabled := slices.Contains(r.resolvedEnabledIDs(ctx), key)
 	now := r.now()
 	errText := truncateErr(err)
 
@@ -375,7 +394,7 @@ func (r *Router[T]) RecordFailure(ctx context.Context, providerID, operation str
 		h.circuitOpenUntil = now.Add(r.circuitCooldown)
 		opened = !wasOpen
 	}
-	snap := toHealth(key, h, true, now)
+	snap := toHealth(key, h, enabled, now)
 	r.mu.Unlock()
 
 	r.emit(ctx, Event{
@@ -436,18 +455,37 @@ func (r *Router[T]) resolvedEnabledIDs(ctx context.Context) []string {
 	resolver := r.resolver
 	fallback := slices.Clone(r.order)
 	r.mu.RUnlock()
-	if resolver == nil {
-		return fallback
-	}
-	rules := resolver.OrderedProviders(ctx, r.serviceID)
-	if rules == nil {
-		return fallback
-	}
-	ids := make([]string, 0, len(rules))
-	for _, rule := range rules {
-		if rule.Enabled {
-			ids = append(ids, strings.ToLower(strings.TrimSpace(rule.ID)))
+
+	ids := fallback
+	if resolver != nil {
+		if rules := resolver.OrderedProviders(ctx, r.serviceID); rules != nil {
+			ids = make([]string, 0, len(rules))
+			for _, rule := range rules {
+				if rule.Enabled {
+					ids = append(ids, strings.ToLower(strings.TrimSpace(rule.ID)))
+				}
+			}
 		}
+	}
+
+	routeChanged := false
+	r.mu.Lock()
+	if !r.hasLastRoute {
+		r.hasLastRoute = true
+		r.lastRoute = slices.Clone(ids)
+	} else if !slices.Equal(r.lastRoute, ids) {
+		r.lastRoute = slices.Clone(ids)
+		routeChanged = true
+	}
+	r.mu.Unlock()
+
+	if routeChanged {
+		r.emit(ctx, Event{
+			Type:       EventRouteChanged,
+			ServiceID:  r.serviceID,
+			Reason:     "effective provider route updated",
+			OccurredAt: r.now(),
+		})
 	}
 	return ids
 }
@@ -492,8 +530,12 @@ func truncateErr(err error) string {
 		return ""
 	}
 	s := strings.TrimSpace(err.Error())
-	if len(s) > 240 {
-		return s[:240]
+	if len(s) <= 240 {
+		return s
 	}
-	return s
+	cut := 240
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
