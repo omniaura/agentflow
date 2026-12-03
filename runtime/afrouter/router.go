@@ -326,7 +326,7 @@ func (r *Router[T]) Call(ctx context.Context, operation string, fn func(ctx cont
 			return entry.ID, nil
 		}
 		lastErr = err
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		if ctx.Err() != nil {
 			return entry.ID, err
 		}
 		r.RecordFailure(ctx, entry.ID, operation, err)
@@ -460,9 +460,15 @@ func (r *Router[T]) resolvedEnabledIDs(ctx context.Context) []string {
 	if resolver != nil {
 		if rules := resolver.OrderedProviders(ctx, r.serviceID); rules != nil {
 			ids = make([]string, 0, len(rules))
+			seen := make(map[string]struct{}, len(rules))
 			for _, rule := range rules {
 				if rule.Enabled {
-					ids = append(ids, strings.ToLower(strings.TrimSpace(rule.ID)))
+					id := strings.ToLower(strings.TrimSpace(rule.ID))
+					if _, dup := seen[id]; dup {
+						continue
+					}
+					seen[id] = struct{}{}
+					ids = append(ids, id)
 				}
 			}
 		}
