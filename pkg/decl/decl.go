@@ -29,7 +29,7 @@ import (
 
 // SectionDirectives are the directives that start a declaration section.
 // .toolset comes before .tool, which it starts with.
-var SectionDirectives = []string{".toolset", ".tool", ".route", ".output", ".agent"}
+var SectionDirectives = []string{".toolset", ".tool", ".route", ".output", ".agent", ".pattern"}
 
 // ToolsetDirectives are the directives allowed inside a toolset section.
 var ToolsetDirectives = []string{".tools"}
@@ -140,6 +140,9 @@ type File struct {
 	Agents  []*Agent
 	// Toolsets are .toolset sections.
 	Toolsets []*Toolset
+	// Patterns are .pattern sections: tokenizer prompt-matching rules that
+	// invoke a tool on match.
+	Patterns []*Pattern
 }
 
 // Error is a declaration error at a byte offset in the source.
@@ -198,6 +201,20 @@ func Parse(src []byte) (File, error) {
 			continue
 		}
 		end := SectionEnd(src, i)
+		if hasDirective(src[i:], ".pattern") {
+			p, err := ParsePattern(src, i, end)
+			if err != nil {
+				return f, err
+			}
+			for _, prev := range f.Patterns {
+				if prev.Name == p.Name {
+					return f, &Error{Offset: i, Msg: fmt.Sprintf("pattern %q is declared twice", p.Name)}
+				}
+			}
+			f.Patterns = append(f.Patterns, p)
+			i = end
+			continue
+		}
 		if hasDirective(src[i:], ".toolset") {
 			ts, err := ParseToolset(src, i, end)
 			if err != nil {
@@ -263,8 +280,11 @@ func Parse(src []byte) (File, error) {
 }
 
 // ParseSection parses the declaration section src[start:end] and returns a
-// *Tool, a *Route or an *Agent.
+// *Tool, *Toolset, *Route, *Agent, or *Pattern.
 func ParseSection(src []byte, start, end int) (any, error) {
+	if hasDirective(src[start:], ".pattern") {
+		return ParsePattern(src, start, end)
+	}
 	if hasDirective(src[start:], ".toolset") {
 		return ParseToolset(src, start, end)
 	}

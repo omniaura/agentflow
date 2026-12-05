@@ -55,8 +55,20 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		if err != nil {
 			return &DeclError{Offset: a.Start, Err: err}
 		}
+		var patterns []*decl.Pattern
+		for _, pname := range a.Patterns {
+			pat, perr := ast.FindPattern(f.Patterns, siblings, pname)
+			if perr != nil {
+				return &DeclError{Offset: a.Start, Err: fmt.Errorf("agent %s: %w", a.Name, perr)}
+			}
+			patterns = append(patterns, pat)
+		}
 		imports["context"] = true
 		imports[AfagentImport] = true
+		if len(patterns) > 0 {
+			imports[AfpatternImport] = true
+			imports["strings"] = true
+		}
 		name := camel(a.Name)
 
 		var methods, subs []toolRef
@@ -147,6 +159,10 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		}
 		if a.Workspace {
 			buf.WriteString("// Workspace is the files the run's tools and subagent tasks share; each\n// task gets a folder, /tasks/<n>/. Nil means the workspace of a task this\n// run is for, or else a new in-memory one, discarded with the run.\nWorkspace afvfs.FS\n")
+		}
+		if len(patterns) > 0 {
+			buf.WriteString("// PromptParser overrides the agent's compiled .patterns parser when non-nil.\nPromptParser *afpattern.Parser\n")
+			buf.WriteString("// OnPromptMatches transforms messages using pre-turn pattern tool results.\n// When nil, matched tool calls and their results are appended before turn 0.\nOnPromptMatches func(ctx context.Context, messages []afagent.Message, results []afpattern.CallResult) ([]afagent.Message, error)\n")
 		}
 		buf.WriteString("// SelectTools, when set, picks the tools of each run as another agent's\n// task (AsTool) from AdditionalTools, such as the ones most relevant to\n// the task. Calls to tools it left out are refused.\nSelectTools func(ctx context.Context, task string, available []afagent.ToolSpec) ([]afagent.ToolSpec, error)\n")
 		buf.WriteString("// HideSelectedTools keeps a task's selected tools out of the model's tool\n// list: they reach only the prompt builder (AsToolWith) and\n// afagent.TaskFromContext, for a code tool to call.\nHideSelectedTools bool\n")
@@ -302,6 +318,22 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		declaredDispatch := "nil"
 		if len(tools) > 0 {
 			declaredDispatch = "a.dispatch"
+		}
+		if len(patterns) > 0 {
+			patRules := make([]string, len(patterns))
+			for i, pat := range patterns {
+				patRules[i] = camel(pat.Name) + "Pattern"
+			}
+			fmt.Fprintf(buf, "promptParser := a.PromptParser\nif promptParser == nil {\npromptParser = afpattern.NewParser(%s)\n}\n", strings.Join(patRules, ", "))
+			buf.WriteString("if promptText := func() string {\nfor i := len(messages) - 1; i >= 0; i-- {\nif messages[i].Role != afagent.User {\ncontinue\n}\nif len(messages[i].Parts) == 0 {\nreturn messages[i].Content\n}\nvar sb strings.Builder\nfor _, pt := range messages[i].Parts {\nif pt.Kind == afagent.PartText {\nsb.WriteString(pt.Text)\n}\n}\nreturn sb.String()\n}\nreturn \"\"\n}(); promptText != \"\" {\n")
+			fmt.Fprintf(buf, "patResults := promptParser.Run(ctx, promptText, func(ctx context.Context, toolName, argsJSON string) (string, error) {\ncall := afagent.ToolCall{Name: toolName, Arguments: argsJSON}\nreturn catalog.Dispatch(ctx, call, %s, a.DispatchAdditional)\n})\n", declaredDispatch)
+			buf.WriteString("if len(patResults) > 0 {\nif a.OnPromptMatches != nil {\nvar patErr error\nmessages, patErr = a.OnPromptMatches(ctx, messages, patResults)\nif patErr != nil {\n")
+			if returns == nil {
+				buf.WriteString("return afagent.Result{}, patErr\n")
+			} else {
+				fmt.Fprintf(buf, "return %s{}, patErr\n", result)
+			}
+			buf.WriteString("}\n} else {\nnext := make([]afagent.Message, len(messages), len(messages)+1+len(patResults))\ncopy(next, messages)\ncalls := make([]afagent.ToolCall, len(patResults))\nfor i, r := range patResults {\ncalls[i] = afagent.ToolCall{ID: r.CallID, Name: r.Match.Tool, Arguments: r.ArgsJSON}\n}\nnext = append(next, afagent.Message{Role: afagent.Assistant, ToolCalls: calls})\nfor _, r := range patResults {\ncontent := r.Output\nif r.Err != nil {\ncontent = r.Err.Error()\n}\nnext = append(next, afagent.Message{Role: afagent.Tool, ToolCallID: r.CallID, Content: content, IsError: r.Err != nil})\n}\nmessages = next\n}\n}\n}\n")
 		}
 		fmt.Fprintf(buf, "loop := afagent.Loop{\nModel: %s,\nSystem: system,\nTools: catalog.Tools,\nMaxTurns: maxTurns,\nMaxToolCalls: maxToolCalls,\nConcurrency: a.Concurrency,\nInterruptTool: a.InterruptTool,\nDeferTool: a.DeferTool,\nCountToolCall: a.CountToolCall,\nFormatToolError: a.FormatToolError,\nValidateToolCall: a.ValidateToolCall,\nMaxConsecutiveToolCalls: %s,\nLoopBreakMessage: a.LoopBreakMessage,\nLoopBreakResult: a.LoopBreakResult,\nToolsForTurn: a.ToolsForTurn,\nOmitToolsWhenNoToolCalls: %s,\nPromptCacheKey: a.PromptCacheKey,\nOnEvent: a.OnEvent,\nBeforeTurn: a.BeforeTurn,\nBeforeTools: a.BeforeTools,\nAfterTools: a.AfterTools,\nRecoverModelError: a.RecoverModelError,\nLastTurnMessage: a.LastTurnMessage,\nToolLimitMessage: a.ToolLimitMessage,\nToolLimitResult: a.ToolLimitResult,\nDispatch: func(ctx context.Context, call afagent.ToolCall) (string, error) { return catalog.Dispatch(ctx, call, %s, a.DispatchAdditional) },\nAnswerOnLastTurn: len(catalog.Tools) > 0 || a.ToolsForTurn != nil,\nStopOnLoopBreak: a.taskRun,\n", modelExpr, maxConsecutiveExpr, omitToolsExpr, declaredDispatch)
 		if len(subs) > 0 {

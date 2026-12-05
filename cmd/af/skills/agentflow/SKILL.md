@@ -282,6 +282,38 @@ Answers customer questions about their orders.
   that an `.agent` section can declare. Bad arguments and tool errors already go back
   to the model as failed tool results.
 
+### Prompt patterns: tokenizer matching & tool calls
+
+```af
+.tool unfurl_x_post
+.param url The X or Twitter status URL.
+.param username The author handle.
+.param post_id The numeric status ID.
+
+Fetches an X/Twitter post.
+
+.pattern x_status_link
+.match (i"https" | i"http") "://" [i"www." | i"mobile."] (i"x.com" | i"twitter.com") "/" <username:segment> (i"/status/" | i"/statuses/") <post_id:digits> [<url_tail>]
+.call unfurl_x_post
+.bind url $match
+.bind username username
+.bind post_id post_id
+
+Matches X and Twitter status URLs and calls unfurl_x_post.
+```
+
+- `.pattern name` declares a linear-time tokenizer pattern (`runtime/afpattern`, no regex
+  backtracking). One or more `.match` lines specify quoted literals (`"..."`, case-insensitive
+  `i"..."`), token classes (`<word>`, `<digits>`, `<alnum>`, `<host>`, `<segment>`, `<url_path>`,
+  `<url_query>`, `<url_fragment>`, `<url_tail>`, `<nonspace>`), named captures (`<name:class>`),
+  alternations `(a | b)`, and optional groups `[a]`.
+- `.call tool_name` names the `.tool` triggered by a match; `.bind param $match|capture|"const"`
+  maps matched spans and captures onto the tool's typed parameters.
+- Generated Go provides `<Name>Pattern`, `<Name>Match`, `Parse<Name>(text)`, `<File>Patterns`,
+  and `New<File>PromptParser()`. Listing `.patterns a, b` on an `.agent` runs the parser on
+  the latest user prompt before turn 0 and dispatches matched tools (customizable via
+  `OnPromptMatches`).
+
 ### HTTP routes over sqlc queries
 
 ```af

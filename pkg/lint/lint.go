@@ -100,6 +100,7 @@ type linter struct {
 	outputs    []string
 	agents     []*decl.Agent
 	toolsets   []*decl.Toolset
+	patterns   []*decl.Pattern
 	hasTitle   bool
 	hasContent bool
 }
@@ -139,6 +140,58 @@ func (l *linter) check(tokens token.Slice) {
 	}
 	for _, ts := range l.toolsets {
 		l.checkToolset(ts)
+	}
+	for _, pat := range l.patterns {
+		l.checkPattern(pat)
+	}
+}
+
+// checkPattern verifies that a .pattern's .call targets a declared .tool and
+// that every .bind maps a valid capture/$match/constant to a real parameter.
+func (l *linter) checkPattern(p *decl.Pattern) {
+	siblings := ast.SiblingToolsRead(l.name, l.read)
+	t, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, p.Tool)
+	if err != nil {
+		l.add(token.T{Start: p.ToolOffset, End: p.ToolOffset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: %v", p.Name, err))
+		return
+	}
+	if sub != nil {
+		l.add(token.T{Start: p.ToolOffset, End: p.ToolOffset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: .call %s must name a .tool, not an .agent", p.Name, p.Tool))
+		return
+	}
+	if t.Builtin {
+		l.add(token.T{Start: p.ToolOffset, End: p.ToolOffset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: .call %s cannot target builtin tool", p.Name, p.Tool))
+		return
+	}
+	paramsByName := make(map[string]*decl.Param, len(t.Params))
+	for _, param := range t.Params {
+		paramsByName[param.Name] = param
+	}
+	bound := make(map[string]decl.PatternBind, len(p.Binds))
+	for _, b := range p.Binds {
+		param, ok := paramsByName[b.Param]
+		if !ok {
+			l.add(token.T{Start: b.Offset, End: b.Offset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: .bind parameter %q is not a parameter of tool %s", p.Name, b.Param, t.Name))
+			continue
+		}
+		if param.Type.Kind != decl.String && param.Type.Kind != decl.Enum {
+			l.add(token.T{Start: b.Offset, End: b.Offset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: .bind parameter %q must be a string or enum parameter", p.Name, b.Param))
+		}
+		if !b.Const && b.Source != "$match" && !p.HasCapture(b.Source) {
+			l.add(token.T{Start: b.Offset, End: b.Offset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: .bind %s references unknown capture %q", p.Name, b.Param, b.Source))
+		}
+		if !b.Const && b.Source != "$match" && !param.Optional && !p.AllMatchesCapture(b.Source) {
+			l.add(token.T{Start: b.Offset, End: b.Offset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: required parameter %q is bound to capture %q, which is missing from at least one .match line", p.Name, b.Param, b.Source))
+		}
+		bound[b.Param] = b
+	}
+	for _, param := range t.Params {
+		if param.Optional {
+			continue
+		}
+		if _, ok := bound[param.Name]; !ok {
+			l.add(token.T{Start: p.ToolOffset, End: p.ToolOffset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: missing .bind for required parameter %q of tool %s", p.Name, param.Name, t.Name))
+		}
 	}
 }
 
@@ -183,9 +236,9 @@ func (l *linter) checkAgent(a *decl.Agent) {
 		off := l.directiveOffset(a, ".returns")
 		l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agent %s: no output %s in this file (%s)", a.Name, a.Returns, have))
 	}
-	// .tools may name tools of the other .af files of the package.
+	// .tools and .patterns may name declarations in other .af files of the package.
 	var siblings []ast.SiblingTool
-	if a.Tools != nil {
+	if a.Tools != nil || len(a.Patterns) > 0 {
 		siblings = ast.SiblingToolsRead(l.name, l.read)
 	}
 	cycled, subagents := false, false
@@ -211,6 +264,12 @@ func (l *linter) checkAgent(a *decl.Agent) {
 	if a.MaxTasks > 0 && !subagents {
 		off := l.directiveOffset(a, ".maxtasks")
 		l.add(token.T{Start: off, End: off}, SeverityWarning, "AF013", fmt.Sprintf("agent %s: .maxtasks has no effect: its .tools name no agent to run as a task", a.Name))
+	}
+	for _, pname := range a.Patterns {
+		off := l.directiveOffset(a, ".patterns")
+		if _, err := ast.FindPattern(l.patterns, siblings, pname); err != nil {
+			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agent %s: %v", a.Name, err))
+		}
 	}
 }
 
@@ -266,6 +325,9 @@ func (l *linter) checkSection(tok token.T) {
 	case *decl.Toolset:
 		key = fmt.Sprintf("toolset %q", s.Name)
 		l.toolsets = append(l.toolsets, s)
+	case *decl.Pattern:
+		key = fmt.Sprintf("pattern %q", s.Name)
+		l.patterns = append(l.patterns, s)
 	case *decl.Agent:
 		key = fmt.Sprintf("agent %q", s.Name)
 		l.agents = append(l.agents, s)

@@ -10,7 +10,7 @@ import (
 
 // AgentDirectives are the directives allowed inside an agent section.
 var AgentDirectives = []string{
-	".system", ".tools", ".maxturns", ".maxcalls", ".returns", ".serve",
+	".system", ".tools", ".patterns", ".maxturns", ".maxcalls", ".returns", ".serve",
 	".loopbreak", ".omittools", ".watchdog", ".compact", ".budget", ".proactive", ".recover",
 	".workspace", ".maxtasks",
 }
@@ -37,7 +37,10 @@ type Agent struct {
 	// string field on the generated agent struct instead of a .title prompt.
 	SystemNone bool
 	// Tools are the tool names, or nil for every tool in the file.
-	Tools    []string
+	Tools []string
+	// Patterns are the prompt-matching .pattern names evaluated before turn 0
+	// to trigger deterministic tool calls.
+	Patterns []string
 	MaxTurns int
 	// MaxToolCalls, from .maxcalls, bounds the tool calls of a run; 0 means
 	// no bound.
@@ -132,6 +135,22 @@ func ParseAgent(src []byte, start, end int) (*Agent, error) {
 					}
 				}
 				a.Tools = append(a.Tools, n)
+			}
+		case hasDirective(b, ".patterns"):
+			names := strings.FieldsFunc(strings.TrimPrefix(l, ".patterns"), func(r rune) bool { return r == ' ' || r == '\t' || r == ',' })
+			if len(names) == 0 {
+				return nil, &Error{Offset: off, Msg: ".patterns needs pattern names"}
+			}
+			for _, n := range names {
+				if !toolNameRE.MatchString(n) {
+					return nil, &Error{Offset: off, Msg: fmt.Sprintf(".patterns: %q is not a pattern name", n)}
+				}
+				for _, prev := range a.Patterns {
+					if prev == n {
+						return nil, &Error{Offset: off, Msg: fmt.Sprintf(".patterns lists %s twice", n)}
+					}
+				}
+				a.Patterns = append(a.Patterns, n)
 			}
 		case hasDirective(b, ".returns"):
 			a.Returns = strings.TrimSpace(strings.TrimPrefix(l, ".returns"))
