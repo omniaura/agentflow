@@ -141,11 +141,26 @@ func WithCircuitCooldown[T any](d time.Duration) Option[T] {
 	}
 }
 
-// WithRetryableClassifier decides whether an error triggers failover to the next provider.
+// WithRetryableClassifier decides whether an error is safe to fail over to the
+// next provider. By default Router does not fail over automatically so
+// non-idempotent operations (paid LLM calls, compute launches) are never
+// double-executed unless the caller opts in with a retryability classifier.
 func WithRetryableClassifier[T any](fn func(error) bool) Option[T] {
 	return func(r *Router[T]) {
 		if fn != nil {
 			r.shouldFailover = fn
+		}
+	}
+}
+
+// WithProviderFaultClassifier decides whether an error should be counted
+// against the provider's health and circuit breaker (return false for caller
+// errors such as HTTP 400 invalid input or context-too-long so bad requests do
+// not open the circuit for other callers).
+func WithProviderFaultClassifier[T any](fn func(error) bool) Option[T] {
+	return func(r *Router[T]) {
+		if fn != nil {
+			r.isProviderFault = fn
 		}
 	}
 }
@@ -174,6 +189,7 @@ type Router[T any] struct {
 	resolver         OrderResolver
 	emitter          EventEmitter
 	shouldFailover   func(error) bool
+	isProviderFault  func(error) bool
 	now              func() time.Time
 	entries          map[string]Entry[T]
 	health           map[string]*healthRecord
@@ -182,10 +198,12 @@ type Router[T any] struct {
 	description      string
 	order            []string
 	lastRoute        []string
+	lastLoadedIDs    []string
 	failureThreshold int
 	circuitCooldown  time.Duration
 	mu               sync.RWMutex
 	hasLastRoute     bool
+	hasLoadedRules   bool
 }
 
 // New creates a Router for one logical service.
@@ -202,7 +220,8 @@ func New[T any](serviceID, displayName string, opts ...Option[T]) *Router[T] {
 		health:           make(map[string]*healthRecord),
 		failureThreshold: defaultFailureThreshold,
 		circuitCooldown:  defaultCircuitCooldown,
-		shouldFailover: func(err error) bool {
+		shouldFailover:   func(error) bool { return false },
+		isProviderFault: func(err error) bool {
 			return err != nil && !errors.Is(err, context.Canceled)
 		},
 		now: time.Now,
@@ -307,6 +326,7 @@ func (r *Router[T]) Call(ctx context.Context, operation string, fn func(ctx cont
 		return "", fmt.Errorf("%w: %s", ErrNoAvailableProvider, r.serviceID)
 	}
 	var firstFailed string
+	var firstFailedErr error
 	var lastErr error
 	for i, entry := range candidates {
 		err := fn(ctx, entry)
@@ -319,7 +339,7 @@ func (r *Router[T]) Call(ctx context.Context, operation string, fn func(ctx cont
 					ProviderID: firstFailed,
 					FailoverTo: entry.ID,
 					Operation:  operation,
-					Error:      truncateErr(lastErr),
+					Error:      truncateErr(firstFailedErr),
 					OccurredAt: r.now(),
 				})
 			}
@@ -329,9 +349,12 @@ func (r *Router[T]) Call(ctx context.Context, operation string, fn func(ctx cont
 		if ctx.Err() != nil {
 			return entry.ID, err
 		}
-		r.RecordFailure(ctx, entry.ID, operation, err)
+		if r.isProviderFault(err) {
+			r.RecordFailure(ctx, entry.ID, operation, err)
+		}
 		if firstFailed == "" {
 			firstFailed = entry.ID
+			firstFailedErr = err
 		}
 		if !r.shouldFailover(err) || i == len(candidates)-1 || ctx.Err() != nil {
 			return entry.ID, err
@@ -454,11 +477,15 @@ func (r *Router[T]) resolvedEnabledIDs(ctx context.Context) []string {
 	r.mu.RLock()
 	resolver := r.resolver
 	fallback := slices.Clone(r.order)
+	hasLoaded := r.hasLoadedRules
+	lastLoaded := slices.Clone(r.lastLoadedIDs)
 	r.mu.RUnlock()
 
 	ids := fallback
+	loadedNow := false
 	if resolver != nil {
 		if rules := resolver.OrderedProviders(ctx, r.serviceID); rules != nil {
+			loadedNow = true
 			ids = make([]string, 0, len(rules))
 			seen := make(map[string]struct{}, len(rules))
 			for _, rule := range rules {
@@ -471,11 +498,19 @@ func (r *Router[T]) resolvedEnabledIDs(ctx context.Context) []string {
 					ids = append(ids, id)
 				}
 			}
+		} else if hasLoaded {
+			// Retain the last known good rule set during transient resolver
+			// outages so an operator kill switch is never silently undone.
+			ids = lastLoaded
 		}
 	}
 
 	routeChanged := false
 	r.mu.Lock()
+	if loadedNow {
+		r.hasLoadedRules = true
+		r.lastLoadedIDs = slices.Clone(ids)
+	}
 	if !r.hasLastRoute {
 		r.hasLastRoute = true
 		r.lastRoute = slices.Clone(ids)
