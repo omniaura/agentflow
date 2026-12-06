@@ -153,7 +153,7 @@ func (l *linter) check(tokens token.Slice) {
 	}
 	seenPatIDs := make(map[string]string, len(l.patterns))
 	for _, pat := range l.patterns {
-		norm := strings.ToLower(strings.ReplaceAll(pat.Name, "-", "_"))
+		norm := string(bytcase.ToCamel([]byte(strings.ReplaceAll(pat.Name, "-", "_"))))
 		if prev, dup := seenPatIDs[norm]; dup && prev != pat.Name {
 			l.add(token.T{Start: pat.Start, End: pat.Start}, SeverityError, "AF011", fmt.Sprintf("pattern %s collides with pattern %s (same generated Go identifier)", pat.Name, prev))
 		} else {

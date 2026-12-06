@@ -48,9 +48,11 @@ func (s SiblingTool) Start() int {
 // before the disk.
 type ReadFunc func(path string) ([]byte, error)
 
-// SiblingTools returns the tools and agents declared in the .af files next
-// to path, other than path itself, in file order. An agent's .tools may
-// name them.
+// SiblingTools returns the tools, agents, and patterns declared in the .af
+// files next to path, other than path itself, in file order. An agent's .tools
+// may name sibling tools/agents (via FindTool) and its .patterns may name
+// sibling patterns (via FindPattern). Callers inspecting entries directly must
+// check which of Tool, Agent, or Pattern is non-nil.
 // A file that can't be read or parsed is skipped: it reports its own
 // errors when it is generated or linted.
 func SiblingTools(path string) []SiblingTool {
@@ -85,6 +87,8 @@ func SiblingToolsRead(path string, read ReadFunc) []SiblingTool {
 		for _, a := range f.Agents {
 			out = append(out, SiblingTool{Path: p, Src: src, Agent: a})
 		}
+		// Patterns are resolved via FindPattern; tool/agent consumers skip
+		// entries with Pattern != nil.
 		for _, pat := range f.Patterns {
 			out = append(out, SiblingTool{Path: p, Src: src, Pattern: pat})
 		}

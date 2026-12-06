@@ -79,6 +79,15 @@ Fetches data.
 .match "b"
 .call fetch
 .bind url $match
+.pattern item2
+.match "c"
+.call fetch
+.bind url $match
+
+.pattern item_2
+.match "d"
+.call fetch
+.bind url $match
 `
 		diags, err := Lint("collide.af", []byte(src))
 		if err != nil {
@@ -88,8 +97,9 @@ Fetches data.
 		for _, d := range diags {
 			msgs = append(msgs, d.Message)
 		}
-		if !strings.Contains(strings.Join(msgs, "\n"), "collides with pattern") {
-			t.Fatalf("expected Go identifier collision diagnostic, got %+v", diags)
+		joined := strings.Join(msgs, "\n")
+		if !strings.Contains(joined, "find_item collides with pattern find-item") || !strings.Contains(joined, "item_2 collides with pattern item2") {
+			t.Fatalf("expected Go identifier collision diagnostics for both pairs, got %+v", diags)
 		}
 	})
 

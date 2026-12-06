@@ -152,3 +152,30 @@ func TestLinkAssistantRespectsValidateToolCallAndContentWithParts(t *testing.T) 
 		t.Fatalf("expected error tool result recorded for rejected pattern call, got %+v", model.seenMessages)
 	}
 }
+
+func TestLinkAssistantDeduplicatesIdenticalContentAndPartText(t *testing.T) {
+	tools := &stubXTools{}
+	model := &captureModel{}
+	agent := &patterns.LinkAssistantAgent{
+		Model: model,
+		Tools: tools,
+	}
+
+	text := "Look at https://x.com/omniaura/status/189000111222333"
+	if _, err := agent.Run(
+		context.Background(),
+		&patterns.LinkAssistant{},
+		afagent.Message{
+			Role:    afagent.User,
+			Content: text,
+			Parts: []afagent.Part{
+				{Kind: afagent.PartText, Text: text},
+			},
+		},
+	); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(tools.calls) != 1 {
+		t.Fatalf("expected 1 unfurl_x_post call when Content and PartText are identical, got %d", len(tools.calls))
+	}
+}

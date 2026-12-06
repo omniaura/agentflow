@@ -311,7 +311,7 @@ func (d *Document) agentToolDefinition(a *decl.Agent, sec token.T, off int) []pr
 	}
 	if p := d.path(); p != "" {
 		for _, sib := range ast.SiblingToolsRead(p, d.readSibling) {
-			if sib.Name() != name {
+			if sib.Pattern != nil || sib.Name() != name {
 				continue
 			}
 			pos := offsetToPosition(sib.Src, sib.Start())

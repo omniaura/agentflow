@@ -262,7 +262,7 @@ func (a *LinkAssistantAgent) run(ctx context.Context, system string, messages []
 				sb.WriteString(msg.Content)
 			}
 			for _, pt := range msg.Parts {
-				if pt.Kind == afagent.PartText && pt.Text != "" {
+				if pt.Kind == afagent.PartText && pt.Text != "" && pt.Text != msg.Content {
 					if sb.Len() > 0 {
 						sb.WriteByte('\n')
 					}
