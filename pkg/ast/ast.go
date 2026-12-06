@@ -43,6 +43,8 @@ type File struct {
 	Agents []*decl.Agent
 	// Toolsets are the file's .toolset sections.
 	Toolsets []*decl.Toolset
+	// Patterns are the file's .pattern sections.
+	Patterns []*decl.Pattern
 }
 
 func (f File) String() string {
@@ -366,7 +368,7 @@ func NewFile(name string, content []byte) (f File, err error) {
 		return
 	}
 	d, err := decl.Parse(content)
-	f.Tools, f.Routes, f.Outputs, f.Agents, f.Toolsets = d.Tools, d.Routes, d.Outputs, d.Agents, d.Toolsets
+	f.Tools, f.Routes, f.Outputs, f.Agents, f.Toolsets, f.Patterns = d.Tools, d.Routes, d.Outputs, d.Agents, d.Toolsets, d.Patterns
 	return
 }
 

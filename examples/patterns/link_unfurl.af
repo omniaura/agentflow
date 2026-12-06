@@ -1,0 +1,27 @@
+.title Link Assistant
+
+You are a helpful assistant. When pasted links have been unfurled before your turn, use their content directly.
+
+.tool unfurl_x_post
+.param url The X or Twitter status URL.
+.param username The handle from the status URL.
+.param post_id The numeric status ID.
+
+Fetches an X/Twitter post and returns its content.
+
+.pattern x_status_link
+.match (i"https" | i"http") "://" [i"www." | i"mobile."] (i"x.com" | i"twitter.com") "/" <username:segment> (i"/status/" | i"/statuses/") <post_id:digits> [<url_tail>]
+.call unfurl_x_post
+.bind url $match
+.bind username username
+.bind post_id post_id
+
+Matches X and Twitter status links using a linear-time tokenizer pattern and triggers unfurl_x_post.
+
+.agent link_assistant
+.system Link Assistant
+.tools unfurl_x_post
+.patterns x_status_link
+.maxturns 4
+
+Assistant that automatically parses pasted X/Twitter links and invokes unfurl_x_post before replying.

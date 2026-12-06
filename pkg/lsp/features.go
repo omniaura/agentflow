@@ -662,8 +662,10 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 			description := ""
 			if sib.Agent != nil {
 				kind, description = "agent", sib.Agent.Description
-			} else {
+			} else if sib.Tool != nil {
 				description = sib.Tool.Description
+			} else {
+				continue
 			}
 			add(sib.Name(), description, kind+" in "+filepath.Base(sib.Path))
 		}

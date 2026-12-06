@@ -131,7 +131,7 @@ func GenFileOptions(w io.Writer, f ast.File, dirName string, opts Options) error
 	}
 	writeImports(&buf, imports)
 
-	if len(f.Prompts) == 0 && len(f.Tools) == 0 && len(f.Routes) == 0 && len(f.Outputs) == 0 && len(f.Agents) == 0 {
+	if len(f.Prompts) == 0 && len(f.Tools) == 0 && len(f.Routes) == 0 && len(f.Outputs) == 0 && len(f.Agents) == 0 && len(f.Toolsets) == 0 && len(f.Patterns) == 0 {
 		return gen.ErrNoPrompts
 	}
 	buf.Write(decls)
@@ -801,7 +801,10 @@ func genDecls(f ast.File, opts Options, imports map[string]bool) ([]byte, error)
 	if err := genToolsets(&buf, f, opts.SiblingTools, imports); err != nil {
 		return nil, err
 	}
-	if err := genAgents(&buf, f, opts.SiblingTools, imports); err != nil {
+	if err := genPatterns(&buf, f, opts.SiblingTools, imports); err != nil {
+		return nil, err
+	}
+	if err := genAgents(&buf, f, opts.SiblingTools, opts.SiblingPatterns, imports); err != nil {
 		return nil, err
 	}
 	if len(f.Routes) > 0 {
