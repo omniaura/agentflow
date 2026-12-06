@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -235,5 +236,131 @@ func TestCompileErrors(t *testing.T) {
 		if _, err := afpattern.Compile(expr); err == nil {
 			t.Errorf("Compile(%q) succeeded, expected error", expr)
 		}
+	}
+}
+
+func TestVerticalTabAndFormFeedWhitespaceBoundary(t *testing.T) {
+	rule := afpattern.MustCompileRule(afpattern.RuleSpec{
+		Name:     "cmd",
+		Tool:     "run",
+		Patterns: []string{`"check" " " <target:word>`},
+		Binds:    []afpattern.Bind{{Param: "target", Source: "target"}},
+	})
+	for _, input := range []string{"\fcheck order", "\vcheck order"} {
+		matches := rule.Parse(input)
+		if len(matches) != 1 || matches[0].Args["target"] != "order" {
+			t.Errorf("Parse(%q) = %+v, want 1 match with target=order", input, matches)
+		}
+	}
+}
+
+func TestCompileRuleRejectsUnknownCaptureBind(t *testing.T) {
+	_, err := afpattern.CompileRule(afpattern.RuleSpec{
+		Name:     "bad_bind",
+		Tool:     "fetch",
+		Patterns: []string{`"id:" <id:digits>`},
+		Binds: []afpattern.Bind{
+			{Param: "id", Source: "missing_cap"},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected CompileRule to reject unknown capture bind")
+	}
+
+	// Valid: declared capture, $match, and constant.
+	if _, err := afpattern.CompileRule(afpattern.RuleSpec{
+		Name:     "good_bind",
+		Tool:     "fetch",
+		Patterns: []string{`"id:" <id:digits>`},
+		Binds: []afpattern.Bind{
+			{Param: "raw", Source: "$match"},
+			{Param: "id", Source: "id"},
+			{Param: "kind", Source: "ticket", Const: true},
+		},
+	}); err != nil {
+		t.Fatalf("unexpected error for valid binds: %v", err)
+	}
+}
+
+func TestParserRunBoundsDispatches(t *testing.T) {
+	rule := afpattern.MustCompileRule(afpattern.RuleSpec{
+		Name:     "hit",
+		Tool:     "echo",
+		Patterns: []string{`"hit" <n:digits>`},
+		Binds:    []afpattern.Bind{{Param: "n", Source: "n"}},
+	})
+	var sb strings.Builder
+	for i := range 150 {
+		if i > 0 {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString("hit")
+		sb.WriteString(strconv.Itoa(i))
+	}
+	p := afpattern.NewParser(rule)
+	all := p.Parse(sb.String())
+	if len(all) != 150 {
+		t.Fatalf("Parse should stay unbounded, got %d matches", len(all))
+	}
+	calls := 0
+	results := p.Run(context.Background(), sb.String(), func(_ context.Context, _, _ string) (string, error) {
+		calls++
+		return "ok", nil
+	})
+	if calls != afpattern.MaxPatternCalls || len(results) != afpattern.MaxPatternCalls {
+		t.Fatalf("Run dispatched %d calls (%d results), want cap %d", calls, len(results), afpattern.MaxPatternCalls)
+	}
+}
+
+func TestOptionalPrefixWildcardAndNonEmptyAlternatives(t *testing.T) {
+	// Optional wildcard prefix before required group must preserve wildcard first-set.
+	r1 := afpattern.MustCompileRule(afpattern.RuleSpec{
+		Name:     "bang",
+		Tool:     "t",
+		Patterns: []string{`[<w:word>] ("!" | "?")`},
+	})
+	m1 := r1.Parse("hello!")
+	if len(m1) != 1 || m1[0].Text != "hello!" {
+		t.Fatalf("expected full match hello!, got %+v", m1)
+	}
+
+	// Empty-matching first alternative must not shadow consuming second alternative.
+	r2 := afpattern.MustCompileRule(afpattern.RuleSpec{
+		Name:     "alt",
+		Tool:     "t",
+		Patterns: []string{`(["!"] | "hello")`},
+	})
+	m2 := r2.Parse("say hello now")
+	if len(m2) != 1 || m2[0].Text != "hello" {
+		t.Fatalf("expected hello match, got %+v", m2)
+	}
+
+	// Repeated optional groups must not backtrack exponentially.
+	expr := strings.Repeat(`["a" " "] `, 30) + `"z"`
+	r3 := afpattern.MustCompileRule(afpattern.RuleSpec{
+		Name:     "opt",
+		Tool:     "t",
+		Patterns: []string{expr},
+	})
+	prompt := strings.Repeat("a ", 30) + "b"
+	if got := r3.Parse(prompt); len(got) != 0 {
+		t.Fatalf("expected 0 matches, got %+v", got)
+	}
+}
+
+func TestURLTailKeepsQueryPunctBeforeFragment(t *testing.T) {
+	r := afpattern.MustCompileRule(afpattern.RuleSpec{
+		Name:     "url",
+		Tool:     "fetch",
+		Patterns: []string{`"https://" <host:host> <path:url_path> [<url_tail>]`},
+		Binds:    []afpattern.Bind{{Param: "url", Source: "$match"}},
+	})
+	m := r.Parse("See https://example.com/search?q=hi!#frag.")
+	if len(m) != 1 || m[0].Text != "https://example.com/search?q=hi!#frag" {
+		t.Fatalf("got %+v", m)
+	}
+	m2 := r.Parse("See https://example.com/search?q=hi!")
+	if len(m2) != 1 || m2[0].Text != "https://example.com/search?q=hi" {
+		t.Fatalf("got %+v", m2)
 	}
 }

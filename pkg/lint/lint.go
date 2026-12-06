@@ -93,16 +93,26 @@ type linter struct {
 	sections    map[string]bool
 	// titleTexts, tools and agents are checked against each other once
 	// the whole file is read.
-	titleTexts []string
-	tools      []string
-	toolDecls  []*decl.Tool
-	read       ast.ReadFunc
-	outputs    []string
-	agents     []*decl.Agent
-	toolsets   []*decl.Toolset
-	patterns   []*decl.Pattern
-	hasTitle   bool
-	hasContent bool
+	titleTexts     []string
+	tools          []string
+	toolDecls      []*decl.Tool
+	read           ast.ReadFunc
+	outputs        []string
+	agents         []*decl.Agent
+	toolsets       []*decl.Toolset
+	patterns       []*decl.Pattern
+	siblings       []ast.SiblingTool
+	siblingsLoaded bool
+	hasTitle       bool
+	hasContent     bool
+}
+
+func (l *linter) getSiblings() []ast.SiblingTool {
+	if !l.siblingsLoaded {
+		l.siblings = ast.SiblingToolsRead(l.name, l.read)
+		l.siblingsLoaded = true
+	}
+	return l.siblings
 }
 
 func (l *linter) check(tokens token.Slice) {
@@ -141,7 +151,14 @@ func (l *linter) check(tokens token.Slice) {
 	for _, ts := range l.toolsets {
 		l.checkToolset(ts)
 	}
+	seenPatIDs := make(map[string]string, len(l.patterns))
 	for _, pat := range l.patterns {
+		norm := strings.ToLower(strings.ReplaceAll(pat.Name, "-", "_"))
+		if prev, dup := seenPatIDs[norm]; dup && prev != pat.Name {
+			l.add(token.T{Start: pat.Start, End: pat.Start}, SeverityError, "AF011", fmt.Sprintf("pattern %s collides with pattern %s (same generated Go identifier)", pat.Name, prev))
+		} else {
+			seenPatIDs[norm] = pat.Name
+		}
 		l.checkPattern(pat)
 	}
 }
@@ -149,7 +166,7 @@ func (l *linter) check(tokens token.Slice) {
 // checkPattern verifies that a .pattern's .call targets a declared .tool and
 // that every .bind maps a valid capture/$match/constant to a real parameter.
 func (l *linter) checkPattern(p *decl.Pattern) {
-	siblings := ast.SiblingToolsRead(l.name, l.read)
+	siblings := l.getSiblings()
 	t, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, p.Tool)
 	if err != nil {
 		l.add(token.T{Start: p.ToolOffset, End: p.ToolOffset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: %v", p.Name, err))
@@ -174,7 +191,7 @@ func (l *linter) checkPattern(p *decl.Pattern) {
 			l.add(token.T{Start: b.Offset, End: b.Offset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: .bind parameter %q is not a parameter of tool %s", p.Name, b.Param, t.Name))
 			continue
 		}
-		if param.Type.Kind != decl.String && param.Type.Kind != decl.Enum {
+		if param.Type.Array || (param.Type.Kind != decl.String && param.Type.Kind != decl.Enum) {
 			l.add(token.T{Start: b.Offset, End: b.Offset}, SeverityError, "AF011", fmt.Sprintf("pattern %s: .bind parameter %q must be a string or enum parameter", p.Name, b.Param))
 		}
 		if !b.Const && b.Source != "$match" && !p.HasCapture(b.Source) {
@@ -198,7 +215,7 @@ func (l *linter) checkPattern(p *decl.Pattern) {
 // checkToolset reports a toolset whose tools are not in the package, or
 // can't run without an agent.
 func (l *linter) checkToolset(ts *decl.Toolset) {
-	siblings := ast.SiblingToolsRead(l.name, l.read)
+	siblings := l.getSiblings()
 	off := ts.Start
 	for _, name := range ts.Tools {
 		t, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, name)
@@ -239,7 +256,7 @@ func (l *linter) checkAgent(a *decl.Agent) {
 	// .tools and .patterns may name declarations in other .af files of the package.
 	var siblings []ast.SiblingTool
 	if a.Tools != nil || len(a.Patterns) > 0 {
-		siblings = ast.SiblingToolsRead(l.name, l.read)
+		siblings = l.getSiblings()
 	}
 	cycled, subagents := false, false
 	for _, name := range a.Tools {
@@ -282,8 +299,10 @@ func (l *linter) directiveOffset(a *decl.Agent, directive string) int {
 		if end < 0 {
 			end = a.End - off
 		}
-		if line := l.src[off : off+end]; bytes.HasPrefix(line, []byte(directive)) && (len(line) == len(directive) || line[len(directive)] == ' ' || line[len(directive)] == '\t') {
-			return off
+		line := l.src[off : off+end]
+		trimmed := bytes.TrimLeft(line, " \t")
+		if bytes.HasPrefix(trimmed, []byte(directive)) && (len(trimmed) == len(directive) || trimmed[len(directive)] == ' ' || trimmed[len(directive)] == '\t') {
+			return off + len(line) - len(trimmed)
 		}
 		off += end + 1
 	}

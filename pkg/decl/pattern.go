@@ -13,9 +13,10 @@ var PatternDirectives = []string{".match", ".call", ".bind"}
 
 // PatternMatch is one .match line inside a .pattern section.
 type PatternMatch struct {
-	Expr     string
-	Captures []string
-	Offset   int
+	Expr               string
+	Captures           []string
+	GuaranteedCaptures []string
+	Offset             int
 }
 
 // PatternBind is one .bind line mapping a tool parameter to a match value.
@@ -73,9 +74,10 @@ func ParsePattern(src []byte, start, end int) (*Pattern, error) {
 				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".match: %v", err)}
 			}
 			p.Matches = append(p.Matches, PatternMatch{
-				Expr:     raw,
-				Captures: compiled.Captures(),
-				Offset:   off,
+				Expr:               raw,
+				Captures:           compiled.Captures(),
+				GuaranteedCaptures: compiled.GuaranteedCaptures(),
+				Offset:             off,
 			})
 		case hasDirective(b, ".call"):
 			toolName := strings.TrimSpace(strings.TrimPrefix(l, ".call"))
@@ -152,14 +154,15 @@ func (p *Pattern) HasCapture(name string) bool {
 	return false
 }
 
-// AllMatchesCapture reports whether every .match alternative of p declares capture name.
+// AllMatchesCapture reports whether every .match alternative of p guarantees
+// capture name on every successful path.
 func (p *Pattern) AllMatchesCapture(name string) bool {
 	if len(p.Matches) == 0 {
 		return false
 	}
 	for _, m := range p.Matches {
 		found := false
-		for _, c := range m.Captures {
+		for _, c := range m.GuaranteedCaptures {
 			if c == name {
 				found = true
 				break

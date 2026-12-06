@@ -81,3 +81,74 @@ func TestParseXStatusLinkTypedMatches(t *testing.T) {
 		t.Fatalf("match[1] = %+v", matches[1])
 	}
 }
+
+func TestLinkAssistantDoesNotRedispatchPatternOnReplay(t *testing.T) {
+	tools := &stubXTools{}
+	model := &captureModel{}
+	agent := &patterns.LinkAssistantAgent{
+		Model: model,
+		Tools: tools,
+	}
+
+	// Simulate a resumed/replayed transcript that already contains pattern_1.
+	history := []afagent.Message{
+		{
+			Role:    afagent.User,
+			Content: "Check https://x.com/omniaura/status/189000111222333",
+		},
+		{
+			Role: afagent.Assistant,
+			ToolCalls: []afagent.ToolCall{
+				{ID: "pattern_1", Name: "unfurl_x_post", Arguments: `{"url":"https://x.com/omniaura/status/189000111222333","username":"omniaura","post_id":"189000111222333"}`},
+			},
+		},
+		{
+			Role:       afagent.Tool,
+			ToolCallID: "pattern_1",
+			Content:    "cached content",
+		},
+	}
+
+	if _, err := agent.Run(context.Background(), &patterns.LinkAssistant{}, history...); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(tools.calls) != 0 {
+		t.Fatalf("expected 0 redispatched calls on replay, got %d", len(tools.calls))
+	}
+}
+
+func TestLinkAssistantRespectsValidateToolCallAndContentWithParts(t *testing.T) {
+	tools := &stubXTools{}
+	model := &captureModel{}
+	agent := &patterns.LinkAssistantAgent{
+		Model: model,
+		Tools: tools,
+		ValidateToolCall: func(_ context.Context, call afagent.ToolCall) error {
+			if call.Name == "unfurl_x_post" {
+				return context.Canceled
+			}
+			return nil
+		},
+	}
+
+	_, err := agent.Run(
+		context.Background(),
+		&patterns.LinkAssistant{},
+		afagent.Message{
+			Role:    afagent.User,
+			Content: "Look at https://x.com/omniaura/status/189000111222333",
+			Parts: []afagent.Part{
+				{Kind: afagent.PartText, Text: "extra note"},
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(tools.calls) != 0 {
+		t.Fatalf("expected ValidateToolCall rejection to block tool execution, got %d calls", len(tools.calls))
+	}
+	if len(model.seenMessages) != 3 || !model.seenMessages[2].IsError {
+		t.Fatalf("expected error tool result recorded for rejected pattern call, got %+v", model.seenMessages)
+	}
+}

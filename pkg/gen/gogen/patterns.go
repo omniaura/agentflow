@@ -23,7 +23,13 @@ func genPatterns(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, impo
 	imports[AfpatternImport] = true
 	imports[AfagentImport] = true
 
+	seenIDs := make(map[string]string, len(f.Patterns))
 	for _, p := range f.Patterns {
+		goID := camel(p.Name)
+		if prev, dup := seenIDs[goID]; dup {
+			return &DeclError{Offset: p.Start, Err: fmt.Errorf("pattern %s collides with pattern %s (both generate %s)", p.Name, prev, goID)}
+		}
+		seenIDs[goID] = p.Name
 		tool, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, p.Tool)
 		if err != nil {
 			return &DeclError{Offset: p.ToolOffset, Err: fmt.Errorf("pattern %s: %w", p.Name, err)}
@@ -45,7 +51,7 @@ func genPatterns(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, impo
 			if !ok {
 				return &DeclError{Offset: b.Offset, Err: fmt.Errorf("pattern %s: .bind parameter %q is not a parameter of tool %s", p.Name, b.Param, tool.Name)}
 			}
-			if param.Type.Kind != decl.String && param.Type.Kind != decl.Enum {
+			if param.Type.Array || (param.Type.Kind != decl.String && param.Type.Kind != decl.Enum) {
 				return &DeclError{Offset: b.Offset, Err: fmt.Errorf("pattern %s: .bind parameter %q must be a string or enum parameter", p.Name, b.Param)}
 			}
 			if !b.Const && b.Source != "$match" && !p.HasCapture(b.Source) {

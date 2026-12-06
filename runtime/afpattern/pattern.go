@@ -54,9 +54,12 @@ func ValidClass(name string) bool {
 
 // Expr is a compiled tokenizer pattern expression.
 type Expr struct {
-	source   string
-	seq      []node
-	captures []string
+	source     string
+	seq        []node
+	prog       []inst
+	hasBranch  bool
+	captures   []string
+	guaranteed []string
 	// firstExact and firstFold index the exact or case-folded leading token
 	// text that every match of Expr must begin with. When wildcard is true,
 	// Expr can start with a non-literal class token.
@@ -70,6 +73,15 @@ type Expr struct {
 func (e *Expr) Captures() []string {
 	out := make([]string, len(e.captures))
 	copy(out, e.captures)
+	return out
+}
+
+// GuaranteedCaptures returns the capture names guaranteed to be populated on
+// every successful match path of e (excluding optional-only captures and
+// intersecting alternation branches).
+func (e *Expr) GuaranteedCaptures() []string {
+	out := make([]string, len(e.guaranteed))
+	copy(out, e.guaranteed)
 	return out
 }
 
@@ -125,6 +137,8 @@ func Compile(expr string) (*Expr, error) {
 	e := &Expr{source: expr, seq: seq}
 	seen := map[string]bool{}
 	collectCaptures(seq, &e.captures, seen)
+	e.guaranteed = guaranteedCapturesSeq(seq, e.captures)
+	e.compileProg()
 	e.computeFirstSet()
 	return e, nil
 }
@@ -149,6 +163,51 @@ func collectCaptures(seq []node, out *[]string, seen map[string]bool) {
 			collectCaptures(br, out, seen)
 		}
 	}
+}
+
+func guaranteedCapturesMap(seq []node) map[string]bool {
+	out := map[string]bool{}
+	for _, n := range seq {
+		switch n.kind {
+		case nodeClass:
+			if n.capture != "" {
+				out[n.capture] = true
+			}
+		case nodeGroup:
+			if len(n.branches) == 0 {
+				continue
+			}
+			inter := guaranteedCapturesMap(n.branches[0])
+			for _, br := range n.branches[1:] {
+				bm := guaranteedCapturesMap(br)
+				for k := range inter {
+					if !bm[k] {
+						delete(inter, k)
+					}
+				}
+			}
+			for k := range inter {
+				out[k] = true
+			}
+		case nodeOptional:
+			// Optional groups may be skipped, so they guarantee no captures.
+		}
+	}
+	return out
+}
+
+func guaranteedCapturesSeq(seq []node, order []string) []string {
+	m := guaranteedCapturesMap(seq)
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for _, name := range order {
+		if m[name] {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func (e *Expr) computeFirstSet() {
@@ -187,7 +246,7 @@ func firstSetSeq(seq []node) (exact, fold []string, wildcard bool) {
 					fold = appendUnique(fold, s)
 				}
 			}
-			return exact, fold, false
+			return exact, fold, wildcard
 		case nodeOptional:
 			for _, br := range n.branches {
 				be, bf, bw := firstSetSeq(br)
@@ -407,28 +466,105 @@ func isValidIdent(s string) bool {
 
 // MatchAt attempts to match e starting at token index pos in tokens.
 // It returns the next token index after the match, any captured values, and
-// whether the match succeeded.
+type instKind uint8
+
+const (
+	instLiteral instKind = iota + 1
+	instClass
+	instBranch
+	instJump
+	instMatch
+)
+
+type inst struct {
+	kind    instKind
+	lit     []litToken
+	class   TokenClass
+	capture string
+	atEnd   bool
+	targets []int
+	target  int
+}
+
+func (e *Expr) compileProg() {
+	var prog []inst
+	var emit func(seq []node, tailAtEnd bool)
+	emit = func(seq []node, tailAtEnd bool) {
+		for idx, n := range seq {
+			atEnd := tailAtEnd && idx == len(seq)-1
+			switch n.kind {
+			case nodeLiteral:
+				prog = append(prog, inst{kind: instLiteral, lit: n.lit})
+			case nodeClass:
+				prog = append(prog, inst{kind: instClass, class: n.class, capture: n.capture, atEnd: atEnd})
+			case nodeGroup, nodeOptional:
+				e.hasBranch = true
+				branchPC := len(prog)
+				prog = append(prog, inst{kind: instBranch})
+				targets := make([]int, 0, len(n.branches)+1)
+				jumpPCs := make([]int, 0, len(n.branches))
+				for _, br := range n.branches {
+					targets = append(targets, len(prog))
+					emit(br, atEnd)
+					jumpPCs = append(jumpPCs, len(prog))
+					prog = append(prog, inst{kind: instJump})
+				}
+				afterPC := len(prog)
+				if n.kind == nodeOptional {
+					targets = append(targets, afterPC)
+				}
+				prog[branchPC].targets = targets
+				for _, jpc := range jumpPCs {
+					prog[jpc].target = afterPC
+				}
+			}
+		}
+	}
+	emit(e.seq, true)
+	prog = append(prog, inst{kind: instMatch})
+	e.prog = prog
+}
+
+// MatchAt attempts to match e starting at tokens[pos]. On success it returns
+// the exclusive end token index, captured strings (nil if none), and true.
+// A successful match always consumes at least one token; when branching or
+// optional groups are present, failed (pc, pos) states are memoized so
+// worst-case time remains linear in the input length.
 func (e *Expr) MatchAt(tokens []Token, src string, pos int) (int, map[string]string, bool) {
-	endPos, caps, ok := matchSeq(e.seq, tokens, src, pos)
+	var failed map[uint64]bool
+	if e.hasBranch {
+		failed = make(map[uint64]bool)
+	}
+	endPos, caps, ok := execProg(e.prog, 0, tokens, src, pos, pos, failed)
 	if !ok {
 		return pos, nil, false
 	}
 	return endPos, caps, true
 }
 
-func matchSeq(seq []node, tokens []Token, src string, pos int) (int, map[string]string, bool) {
-	if len(seq) == 0 {
-		return pos, nil, true
-	}
-	n := seq[0]
-	rest := seq[1:]
-
-	switch n.kind {
-	case nodeLiteral:
-		if pos+len(n.lit) > len(tokens) {
+func execProg(prog []inst, pc int, tokens []Token, src string, pos, startPos int, failed map[uint64]bool) (int, map[string]string, bool) {
+	if failed != nil {
+		key := (uint64(pc) << 32) | uint64(uint32(pos))
+		if failed[key] {
 			return pos, nil, false
 		}
-		for i, want := range n.lit {
+	}
+	in := prog[pc]
+	switch in.kind {
+	case instMatch:
+		if pos <= startPos {
+			return pos, nil, false
+		}
+		return pos, nil, true
+
+	case instJump:
+		return execProg(prog, in.target, tokens, src, pos, startPos, failed)
+
+	case instLiteral:
+		if pos+len(in.lit) > len(tokens) {
+			return pos, nil, false
+		}
+		for i, want := range in.lit {
 			got := tokens[pos+i]
 			if got.Kind != want.kind {
 				return pos, nil, false
@@ -442,46 +578,45 @@ func matchSeq(seq []node, tokens []Token, src string, pos int) (int, map[string]
 				return pos, nil, false
 			}
 		}
-		return matchSeq(rest, tokens, src, pos+len(n.lit))
+		endPos, caps, ok := execProg(prog, pc+1, tokens, src, pos+len(in.lit), startPos, failed)
+		if !ok && failed != nil {
+			failed[(uint64(pc)<<32)|uint64(uint32(pos))] = true
+		}
+		return endPos, caps, ok
 
-	case nodeClass:
-		nextPos, ok := scanClass(n.class, tokens, src, pos, len(rest) == 0)
+	case instClass:
+		nextPos, ok := scanClass(in.class, tokens, src, pos, in.atEnd)
 		if !ok {
+			if failed != nil {
+				failed[(uint64(pc)<<32)|uint64(uint32(pos))] = true
+			}
 			return pos, nil, false
 		}
-		endPos, caps, ok := matchSeq(rest, tokens, src, nextPos)
+		endPos, caps, ok := execProg(prog, pc+1, tokens, src, nextPos, startPos, failed)
 		if !ok {
+			if failed != nil {
+				failed[(uint64(pc)<<32)|uint64(uint32(pos))] = true
+			}
 			return pos, nil, false
 		}
-		if n.capture != "" {
+		if in.capture != "" {
 			if caps == nil {
 				caps = make(map[string]string, 2)
 			}
-			caps[n.capture] = src[tokens[pos].Start:tokens[nextPos-1].End]
+			caps[in.capture] = src[tokens[pos].Start:tokens[nextPos-1].End]
 		}
 		return endPos, caps, true
 
-	case nodeGroup:
-		for _, br := range n.branches {
-			combined := make([]node, 0, len(br)+len(rest))
-			combined = append(combined, br...)
-			combined = append(combined, rest...)
-			if endPos, caps, ok := matchSeq(combined, tokens, src, pos); ok {
+	case instBranch:
+		for _, target := range in.targets {
+			if endPos, caps, ok := execProg(prog, target, tokens, src, pos, startPos, failed); ok {
 				return endPos, caps, true
 			}
+		}
+		if failed != nil {
+			failed[(uint64(pc)<<32)|uint64(uint32(pos))] = true
 		}
 		return pos, nil, false
-
-	case nodeOptional:
-		for _, br := range n.branches {
-			combined := make([]node, 0, len(br)+len(rest))
-			combined = append(combined, br...)
-			combined = append(combined, rest...)
-			if endPos, caps, ok := matchSeq(combined, tokens, src, pos); ok {
-				return endPos, caps, true
-			}
-		}
-		return matchSeq(rest, tokens, src, pos)
 	}
 	return pos, nil, false
 }
@@ -641,7 +776,7 @@ func scanURLPath(tokens []Token, src string, pos int) (int, bool) {
 	return i, i > pos
 }
 
-func scanURLPrefixed(tokens []Token, src string, pos int, prefix byte, stopAtHash bool) (int, bool) {
+func scanURLPrefixedRaw(tokens []Token, src string, pos int, prefix byte, stopAtHash bool) (int, bool) {
 	if tokens[pos].Kind != KindPunct || src[tokens[pos].Start] != prefix {
 		return pos, false
 	}
@@ -676,21 +811,33 @@ func scanURLPrefixed(tokens []Token, src string, pos int, prefix byte, stopAtHas
 		}
 		i++
 	}
+	return i, i > pos+1
+}
+
+func scanURLPrefixed(tokens []Token, src string, pos int, prefix byte, stopAtHash bool) (int, bool) {
+	i, ok := scanURLPrefixedRaw(tokens, src, pos, prefix, stopAtHash)
+	if !ok {
+		return pos, false
+	}
 	i = trimTrailingSentencePunct(tokens, src, pos, i)
 	return i, i > pos+1
 }
 
 func scanURLTail(tokens []Token, src string, pos int) (int, bool) {
 	i := pos
-	if next, ok := scanURLPrefixed(tokens, src, i, '?', true); ok {
+	if next, ok := scanURLPrefixedRaw(tokens, src, i, '?', true); ok {
 		i = next
 	}
 	if i < len(tokens) {
-		if next, ok := scanURLPrefixed(tokens, src, i, '#', false); ok {
+		if next, ok := scanURLPrefixedRaw(tokens, src, i, '#', false); ok {
 			i = next
 		}
 	}
-	return i, i > pos
+	if i == pos {
+		return pos, false
+	}
+	i = trimTrailingSentencePunct(tokens, src, pos, i)
+	return i, i > pos+1
 }
 
 func scanNonSpace(tokens []Token, src string, pos int) (int, bool) {
@@ -777,12 +924,21 @@ func CompileRule(spec RuleSpec) (*Rule, error) {
 		return nil, fmt.Errorf("rule %q: at least one pattern is required", spec.Name)
 	}
 	exprs := make([]*Expr, len(spec.Patterns))
+	declared := make(map[string]bool)
 	for i, raw := range spec.Patterns {
 		e, err := Compile(raw)
 		if err != nil {
 			return nil, fmt.Errorf("rule %q pattern %d: %w", spec.Name, i+1, err)
 		}
 		exprs[i] = e
+		for _, capture := range e.Captures() {
+			declared[capture] = true
+		}
+	}
+	for _, bind := range spec.Binds {
+		if !bind.Const && bind.Source != "$match" && !declared[bind.Source] {
+			return nil, fmt.Errorf("rule %q: bind for parameter %q references unknown capture %q", spec.Name, bind.Param, bind.Source)
+		}
 	}
 	binds := make([]Bind, len(spec.Binds))
 	copy(binds, spec.Binds)
@@ -855,10 +1011,15 @@ func NewParser(rules ...*Rule) *Parser {
 		if r == nil {
 			continue
 		}
+		cp := *r
+		cp.Exprs = make([]*Expr, len(r.Exprs))
+		copy(cp.Exprs, r.Exprs)
+		cp.Binds = make([]Bind, len(r.Binds))
+		copy(cp.Binds, r.Binds)
 		idx := len(p.rules)
-		p.rules = append(p.rules, r)
+		p.rules = append(p.rules, &cp)
 		isWild := false
-		for _, e := range r.Exprs {
+		for _, e := range cp.Exprs {
 			if e.wildcard {
 				isWild = true
 				continue
@@ -886,10 +1047,18 @@ func appendIntUnique(list []int, v int) []int {
 	return append(list, v)
 }
 
-// Rules returns the parser's rules in priority order.
+// Rules returns copies of the parser's registered rules in priority order.
+// Mutating the returned rules does not affect the parser.
 func (p *Parser) Rules() []*Rule {
 	out := make([]*Rule, len(p.rules))
-	copy(out, p.rules)
+	for i, r := range p.rules {
+		cp := *r
+		cp.Exprs = make([]*Expr, len(r.Exprs))
+		copy(cp.Exprs, r.Exprs)
+		cp.Binds = make([]Bind, len(r.Binds))
+		copy(cp.Binds, r.Binds)
+		out[i] = &cp
+	}
 	return out
 }
 
@@ -1005,10 +1174,18 @@ type CallResult struct {
 	Err      error
 }
 
-// Run parses text and dispatches the tool call for every match in order.
-// Failures are recorded on each CallResult.Err rather than dropped silently.
+// MaxPatternCalls is the upper bound on tool dispatches per Parser.Run call.
+// Parser.Parse itself remains unbounded.
+const MaxPatternCalls = 100
+
+// Run parses text and dispatches the tool call for up to MaxPatternCalls
+// matches in order. Failures are recorded on each CallResult.Err rather than
+// dropped silently.
 func (p *Parser) Run(ctx context.Context, text string, dispatch Dispatcher) []CallResult {
 	matches := p.Parse(text)
+	if len(matches) > MaxPatternCalls {
+		matches = matches[:MaxPatternCalls]
+	}
 	if len(matches) == 0 {
 		return nil
 	}

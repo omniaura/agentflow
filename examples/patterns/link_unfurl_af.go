@@ -231,51 +231,80 @@ func (a *LinkAssistantAgent) run(ctx context.Context, system string, messages []
 	if promptParser == nil {
 		promptParser = afpattern.NewParser(XStatusLinkPattern)
 	}
-	if promptText := func() string {
-		for i := len(messages) - 1; i >= 0; i-- {
-			if messages[i].Role != afagent.User {
-				continue
+	lastUser := -1
+	for i, msg := range messages {
+		if msg.Role == afagent.User {
+			lastUser = i
+		}
+	}
+	alreadyPatternMatched := false
+	if lastUser >= 0 {
+		for _, msg := range messages[lastUser+1:] {
+			if msg.Role == afagent.Assistant {
+				for _, call := range msg.ToolCalls {
+					if strings.HasPrefix(call.ID, "pattern_") {
+						alreadyPatternMatched = true
+						break
+					}
+				}
 			}
-			if len(messages[i].Parts) == 0 {
-				return messages[i].Content
+			if alreadyPatternMatched {
+				break
 			}
+		}
+	}
+	if lastUser >= 0 && !alreadyPatternMatched {
+		msg := messages[lastUser]
+		promptText := msg.Content
+		if len(msg.Parts) > 0 {
 			var sb strings.Builder
-			for _, pt := range messages[i].Parts {
-				if pt.Kind == afagent.PartText {
+			if msg.Content != "" {
+				sb.WriteString(msg.Content)
+			}
+			for _, pt := range msg.Parts {
+				if pt.Kind == afagent.PartText && pt.Text != "" {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
 					sb.WriteString(pt.Text)
 				}
 			}
-			return sb.String()
+			promptText = sb.String()
 		}
-		return ""
-	}(); promptText != "" {
-		patResults := promptParser.Run(ctx, promptText, func(ctx context.Context, toolName, argsJSON string) (string, error) {
-			call := afagent.ToolCall{Name: toolName, Arguments: argsJSON}
-			return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
-		})
-		if len(patResults) > 0 {
-			if a.OnPromptMatches != nil {
-				var patErr error
-				messages, patErr = a.OnPromptMatches(ctx, messages, patResults)
-				if patErr != nil {
-					return afagent.Result{}, patErr
-				}
-			} else {
-				next := make([]afagent.Message, len(messages), len(messages)+1+len(patResults))
-				copy(next, messages)
-				calls := make([]afagent.ToolCall, len(patResults))
-				for i, r := range patResults {
-					calls[i] = afagent.ToolCall{ID: r.CallID, Name: r.Match.Tool, Arguments: r.ArgsJSON}
-				}
-				next = append(next, afagent.Message{Role: afagent.Assistant, ToolCalls: calls})
-				for _, r := range patResults {
-					content := r.Output
-					if r.Err != nil {
-						content = r.Err.Error()
+		if promptText != "" {
+			patResults := promptParser.Run(ctx, promptText, func(ctx context.Context, toolName, argsJSON string) (string, error) {
+				call := afagent.ToolCall{Name: toolName, Arguments: argsJSON}
+				if a.ValidateToolCall != nil {
+					if err := a.ValidateToolCall(ctx, call); err != nil {
+						return "", err
 					}
-					next = append(next, afagent.Message{Role: afagent.Tool, ToolCallID: r.CallID, Content: content, IsError: r.Err != nil})
 				}
-				messages = next
+				return catalog.Dispatch(ctx, call, a.dispatch, a.DispatchAdditional)
+			})
+			if len(patResults) > 0 {
+				if a.OnPromptMatches != nil {
+					var patErr error
+					messages, patErr = a.OnPromptMatches(ctx, messages, patResults)
+					if patErr != nil {
+						return afagent.Result{}, patErr
+					}
+				} else {
+					next := make([]afagent.Message, len(messages), len(messages)+1+len(patResults))
+					copy(next, messages)
+					calls := make([]afagent.ToolCall, len(patResults))
+					for i, r := range patResults {
+						calls[i] = afagent.ToolCall{ID: r.CallID, Name: r.Match.Tool, Arguments: r.ArgsJSON}
+					}
+					next = append(next, afagent.Message{Role: afagent.Assistant, ToolCalls: calls})
+					for _, r := range patResults {
+						content := r.Output
+						if r.Err != nil {
+							content = r.Err.Error()
+						}
+						next = append(next, afagent.Message{Role: afagent.Tool, ToolCallID: r.CallID, Content: content, IsError: r.Err != nil})
+					}
+					messages = next
+				}
 			}
 		}
 	}

@@ -658,6 +658,9 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 	}
 	if p := d.path(); p != "" {
 		for _, sib := range ast.SiblingToolsRead(p, d.readSibling) {
+			if sib.Pattern != nil || (sib.Agent == nil && sib.Tool == nil) {
+				continue
+			}
 			kind := "tool"
 			description := ""
 			if sib.Agent != nil {

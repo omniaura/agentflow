@@ -156,7 +156,7 @@ func IsBoundary(tokens []Token, src string, i int) bool {
 }
 
 func isASCIISpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\v' || b == '\f'
 }
 
 func isASCIIIdent(b byte) bool {
