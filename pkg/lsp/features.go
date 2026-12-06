@@ -311,7 +311,7 @@ func (d *Document) agentToolDefinition(a *decl.Agent, sec token.T, off int) []pr
 	}
 	if p := d.path(); p != "" {
 		for _, sib := range ast.SiblingToolsRead(p, d.readSibling) {
-			if sib.Pattern != nil || sib.Name() != name {
+			if sib.Name() != name {
 				continue
 			}
 			pos := offsetToPosition(sib.Src, sib.Start())
@@ -658,15 +658,14 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 	}
 	if p := d.path(); p != "" {
 		for _, sib := range ast.SiblingToolsRead(p, d.readSibling) {
-			if sib.Pattern != nil || (sib.Agent == nil && sib.Tool == nil) {
-				continue
-			}
 			kind := "tool"
 			description := ""
 			if sib.Agent != nil {
 				kind, description = "agent", sib.Agent.Description
-			} else {
+			} else if sib.Tool != nil {
 				description = sib.Tool.Description
+			} else {
+				continue
 			}
 			add(sib.Name(), description, kind+" in "+filepath.Base(sib.Path))
 		}

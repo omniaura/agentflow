@@ -41,7 +41,7 @@ func promptName(f ast.File, p ast.Prompt) string {
 // method per tool, a <Name>Agent struct whose Run drives the
 // afagent.Loop, and the dispatcher that decodes each call's arguments
 // with the tool's strict decoder before calling the method.
-func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, imports map[string]bool) error {
+func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, siblingPatterns []ast.SiblingPattern, imports map[string]bool) error {
 	for _, a := range f.Agents {
 		system, err := agentSystem(f, a)
 		if err != nil {
@@ -57,7 +57,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, import
 		}
 		var patterns []*decl.Pattern
 		for _, pname := range a.Patterns {
-			pat, perr := ast.FindPattern(f.Patterns, siblings, pname)
+			pat, perr := ast.FindPattern(f.Patterns, siblingPatterns, pname)
 			if perr != nil {
 				return &DeclError{Offset: a.Start, Err: fmt.Errorf("agent %s: %w", a.Name, perr)}
 			}

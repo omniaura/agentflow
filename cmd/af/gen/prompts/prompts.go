@@ -204,8 +204,11 @@ func Render(name string, src []byte) (outPath string, code []byte, err error) {
 			return repo.Lookup(query)
 		}
 	}
-	if slices.ContainsFunc(ff.Agents, func(a *decl.Agent) bool { return a.Tools != nil }) {
+	if slices.ContainsFunc(ff.Agents, func(a *decl.Agent) bool { return a.Tools != nil }) || len(ff.Toolsets) > 0 || len(ff.Patterns) > 0 {
 		opts.SiblingTools = ast.SiblingTools(name)
+	}
+	if slices.ContainsFunc(ff.Agents, func(a *decl.Agent) bool { return len(a.Patterns) > 0 }) {
+		opts.SiblingPatterns = ast.SiblingPatterns(name)
 	}
 	var buf bytes.Buffer
 	if err := gogen.GenFileOptions(&buf, ff, packageDir(name), opts); err != nil {

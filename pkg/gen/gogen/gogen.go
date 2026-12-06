@@ -804,7 +804,7 @@ func genDecls(f ast.File, opts Options, imports map[string]bool) ([]byte, error)
 	if err := genPatterns(&buf, f, opts.SiblingTools, imports); err != nil {
 		return nil, err
 	}
-	if err := genAgents(&buf, f, opts.SiblingTools, imports); err != nil {
+	if err := genAgents(&buf, f, opts.SiblingTools, opts.SiblingPatterns, imports); err != nil {
 		return nil, err
 	}
 	if len(f.Routes) > 0 {

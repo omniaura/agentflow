@@ -41,6 +41,9 @@ type Options struct {
 	// SiblingTools are the tools of the other .af files of the package,
 	// which an agent's .tools may name.
 	SiblingTools []ast.SiblingTool
+	// SiblingPatterns are the patterns of the other .af files of the package,
+	// which an agent's .patterns may name.
+	SiblingPatterns []ast.SiblingPattern
 	// Imports replaces import paths in generated code, such as a runtime
 	// package with the copy af eject wrote into the repository.
 	Imports map[string]string

@@ -93,18 +93,20 @@ type linter struct {
 	sections    map[string]bool
 	// titleTexts, tools and agents are checked against each other once
 	// the whole file is read.
-	titleTexts     []string
-	tools          []string
-	toolDecls      []*decl.Tool
-	read           ast.ReadFunc
-	outputs        []string
-	agents         []*decl.Agent
-	toolsets       []*decl.Toolset
-	patterns       []*decl.Pattern
-	siblings       []ast.SiblingTool
-	siblingsLoaded bool
-	hasTitle       bool
-	hasContent     bool
+	titleTexts            []string
+	tools                 []string
+	toolDecls             []*decl.Tool
+	read                  ast.ReadFunc
+	outputs               []string
+	agents                []*decl.Agent
+	toolsets              []*decl.Toolset
+	patterns              []*decl.Pattern
+	siblings              []ast.SiblingTool
+	siblingsLoaded        bool
+	siblingPatterns       []ast.SiblingPattern
+	siblingPatternsLoaded bool
+	hasTitle              bool
+	hasContent            bool
 }
 
 func (l *linter) getSiblings() []ast.SiblingTool {
@@ -113,6 +115,14 @@ func (l *linter) getSiblings() []ast.SiblingTool {
 		l.siblingsLoaded = true
 	}
 	return l.siblings
+}
+
+func (l *linter) getSiblingPatterns() []ast.SiblingPattern {
+	if !l.siblingPatternsLoaded {
+		l.siblingPatterns = ast.SiblingPatternsRead(l.name, l.read)
+		l.siblingPatternsLoaded = true
+	}
+	return l.siblingPatterns
 }
 
 func (l *linter) check(tokens token.Slice) {
@@ -255,8 +265,12 @@ func (l *linter) checkAgent(a *decl.Agent) {
 	}
 	// .tools and .patterns may name declarations in other .af files of the package.
 	var siblings []ast.SiblingTool
-	if a.Tools != nil || len(a.Patterns) > 0 {
+	if a.Tools != nil {
 		siblings = l.getSiblings()
+	}
+	var siblingPatterns []ast.SiblingPattern
+	if len(a.Patterns) > 0 {
+		siblingPatterns = l.getSiblingPatterns()
 	}
 	cycled, subagents := false, false
 	for _, name := range a.Tools {
@@ -284,7 +298,7 @@ func (l *linter) checkAgent(a *decl.Agent) {
 	}
 	for _, pname := range a.Patterns {
 		off := l.directiveOffset(a, ".patterns")
-		if _, err := ast.FindPattern(l.patterns, siblings, pname); err != nil {
+		if _, err := ast.FindPattern(l.patterns, siblingPatterns, pname); err != nil {
 			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agent %s: %v", a.Name, err))
 		}
 	}
