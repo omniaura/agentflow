@@ -5,20 +5,19 @@ package afcomputer
 import (
 	"io/fs"
 	"os/exec"
-	"strconv"
 )
 
-// setProcessGroup does nothing on Windows; killProcessGroup kills the
-// process tree instead.
+// setProcessGroup does nothing on Windows.
 func setProcessGroup(cmd *exec.Cmd) {}
 
-// killProcessGroup kills cmd's process and its descendants with taskkill
-// /T, as a best effort, then the process itself.
+// killProcessGroup kills cmd's process through its handle, which can't
+// name another process: a PID (taskkill /PID) can, once the command
+// exited and Windows reused it. Its descendants are not killed, and may
+// outlive a timeout (see Local).
 func killProcessGroup(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return nil
 	}
-	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
 	return cmd.Process.Kill()
 }
 

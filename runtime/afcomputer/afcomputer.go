@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/omniaura/agentflow/runtime/afvfs"
@@ -118,9 +119,37 @@ type computerKey struct{}
 // WithComputer returns ctx carrying c, for the coding tools of a run and
 // the host tools that work on the same machine. Generated agents call it
 // at the start of a run; their subagents with .computer use it when the
-// host leaves their own Computer nil.
+// host leaves their own Computer nil. Under RecordComputer, the first
+// computer set is recorded.
 func WithComputer(ctx context.Context, c Computer) context.Context {
+	if r, _ := ctx.Value(recordKey{}).(*recorder); r != nil {
+		r.mu.Lock()
+		if r.c == nil {
+			r.c = c
+		}
+		r.mu.Unlock()
+	}
 	return context.WithValue(ctx, computerKey{}, c)
+}
+
+type recordKey struct{}
+
+type recorder struct {
+	mu sync.Mutex
+	c  Computer
+}
+
+// RecordComputer returns ctx, under which the first WithComputer is
+// recorded, and a func returning that computer, or nil. afagent uses it
+// to keep the computer a subagent task ran on, its own virtual one
+// included, for resuming the task on it.
+func RecordComputer(ctx context.Context) (context.Context, func() Computer) {
+	r := &recorder{}
+	return context.WithValue(ctx, recordKey{}, r), func() Computer {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.c
+	}
 }
 
 // FromContext returns the computer of ctx, or nil.

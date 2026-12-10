@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/omniaura/agentflow/runtime/afvfs"
 )
@@ -61,9 +62,8 @@ type LocalComputer struct {
 // HOME and LANG plus opts.Env and the request's Env.
 //
 // Killing every process a command started relies on process groups, on
-// Unix. On Windows it is a best effort (taskkill /T); on other platforms
-// only the shell is killed, and a process it started may outlive the
-// timeout.
+// Unix. Elsewhere only the shell is killed, through its process handle,
+// and a process it started may outlive the timeout.
 //
 // The jail covers the file tools and the commands' working directory, not
 // what a command does: it runs as this process's user and can reach
@@ -177,6 +177,58 @@ func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte)
 	if st, err := l.root.Stat(rel); err == nil && st.IsDir() {
 		return &fs.PathError{Op: "write", Path: p, Err: afvfs.ErrIsDir}
 	}
+	perm := fs.FileMode(0o644)
+	st, err := l.root.Lstat(rel)
+	switch {
+	case err == nil && st.Mode()&fs.ModeSymlink != 0:
+		// A link inside the root is written through, in place.
+		return l.writeInPlace(p, rel, data)
+	case err == nil && !st.Mode().IsRegular():
+		return &fs.PathError{Op: "write", Path: p, Err: ErrNotRegular}
+	case err == nil:
+		perm = st.Mode().Perm()
+	}
+	// Write a temporary file beside it and rename it over the file, so a
+	// write that fails leaves the old content as it was.
+	tmp := path.Join(path.Dir(rel), fmt.Sprintf(".%s.af-%d.tmp", path.Base(rel), tmpSeq.Add(1)))
+	f, err := l.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return l.pathErr("write", p, err)
+	}
+	done := false
+	defer func() {
+		if !done {
+			f.Close()
+			l.root.Remove(tmp)
+		}
+	}()
+	if err := writeData(f, data); err != nil {
+		return l.pathErr("write", p, err)
+	}
+	if err := f.Sync(); err != nil {
+		return l.pathErr("write", p, err)
+	}
+	if err := f.Close(); err != nil {
+		return l.pathErr("write", p, err)
+	}
+	if err := l.root.Rename(tmp, rel); err != nil {
+		return l.pathErr("write", p, err)
+	}
+	done = true
+	return nil
+}
+
+// tmpSeq names WriteFile's temporary files apart.
+var tmpSeq atomic.Int64
+
+// writeData writes data to f; tests make it fail.
+var writeData = func(f *os.File, data []byte) error {
+	_, err := f.Write(data)
+	return err
+}
+
+// writeInPlace writes data over the file rel names, through a link.
+func (l *LocalComputer) writeInPlace(p, rel string, data []byte) error {
 	f, st, err := l.open("write", p, rel, os.O_WRONLY|os.O_CREATE)
 	if err != nil {
 		return err
@@ -188,7 +240,7 @@ func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte)
 	if err := f.Truncate(0); err != nil {
 		return l.pathErr("write", p, err)
 	}
-	if _, err := f.Write(data); err != nil {
+	if err := writeData(f, data); err != nil {
 		return l.pathErr("write", p, err)
 	}
 	if err := f.Close(); err != nil {
@@ -376,36 +428,46 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 	res := ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), StdoutCut: stdout.cut(), StderrCut: stderr.cut(), Duration: time.Since(start)}
 	// Kill what the command left running in its group.
 	_ = killProcessGroup(cmd)
-	deadline := runCtx.Err() != nil && ctx.Err() == nil && canceled.Load()
+	if err != nil && ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	deadline := runCtx.Err() != nil && canceled.Load()
+	if res.ExitCode, res.TimedOut, err = outcome(err, deadline, cmd.ProcessState, runtime.GOOS); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// outcome classifies how a command run ended: its exit code, whether the
+// deadline's kill (deadline) ended it, or an error when it didn't run.
+func outcome(err error, deadline bool, state *os.ProcessState, goos string) (int, bool, error) {
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
 		// It finished as the deadline passed: not timed out.
-		res.ExitCode = 0
-	case ctx.Err() != nil:
-		return res, ctx.Err()
+		return 0, false, nil
 	case errors.As(err, &exitErr):
 		// A shell that exited by itself, even while what it left behind
 		// was killed at the deadline, has its own exit code; one the
 		// deadline killed has none (-1).
-		res.ExitCode = exitErr.ExitCode()
-		if res.ExitCode < 0 {
-			res.ExitCode = -1
-			res.TimedOut = deadline
-		} else if deadline && runtime.GOOS == "windows" {
+		code := exitErr.ExitCode()
+		if code < 0 {
+			return -1, deadline, nil
+		}
+		if deadline && goos == "windows" {
 			// A killed Windows process exits 1, not by a signal: the
 			// deadline's kill is all there is to go on.
-			res.ExitCode, res.TimedOut = -1, true
+			return -1, true, nil
 		}
-	case deadline:
-		res.ExitCode, res.TimedOut = -1, true
+		return code, false, nil
 	case errors.Is(err, exec.ErrWaitDelay):
-		// The command exited; only a process it left behind held the pipes.
-		res.ExitCode = cmd.ProcessState.ExitCode()
-	default:
-		return res, err
+		// The command exited; only a process it left behind held the
+		// pipes, even past the deadline: its exit code stands.
+		return state.ExitCode(), false, nil
+	case deadline:
+		return -1, true, nil
 	}
-	return res, nil
+	return 0, false, err
 }
 
 // env is the allowlisted environment of a command.
@@ -463,8 +525,10 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.buf.Write(p)
 	// Trim once the buffer holds twice the cap, to amortize the copy.
 	if t.buf.Len()-t.max > t.max {
+		// Keep a rune's worth more than max, so String can start the tail
+		// on a rune boundary.
 		b := t.buf.Bytes()
-		keep := append([]byte(nil), b[len(b)-t.max:]...)
+		keep := append([]byte(nil), b[max(0, len(b)-t.max-utf8.UTFMax):]...)
 		t.buf.Reset()
 		t.buf.Write(keep)
 	}

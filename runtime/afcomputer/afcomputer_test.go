@@ -544,6 +544,9 @@ func TestLocalRootMoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.(*afcomputer.LocalComputer).Close()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows doesn't rename a directory Local holds open")
+	}
 	if err := os.Rename(dir, filepath.Join(parent, "moved")); err != nil {
 		t.Fatal(err)
 	}
@@ -554,10 +557,8 @@ func TestLocalRootMoved(t *testing.T) {
 	if _, err := c.(afcomputer.Shell).Exec(ctx, afcomputer.ExecRequest{Command: "true"}); err == nil {
 		t.Error("Exec ran in a directory that replaced the root")
 	}
-	if runtime.GOOS != "windows" {
-		if out, err := afcomputer.GrepTool(ctx, "needle", "/", "", false); err != nil || out != framed("/sub/f.txt:1:needle") {
-			t.Errorf("grep after the root moved = %q, %v", out, err)
-		}
+	if out, err := afcomputer.GrepTool(ctx, "needle", "/", "", false); err != nil || out != framed("/sub/f.txt:1:needle") {
+		t.Errorf("grep after the root moved = %q, %v", out, err)
 	}
 }
 

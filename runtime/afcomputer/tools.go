@@ -34,6 +34,9 @@ const (
 	MaxGrepLineBytes = 500
 	// MaxWalkFiles bounds the files grep and glob look at in one call.
 	MaxWalkFiles = 20000
+	// MaxWalkDirs bounds the directories grep and glob visit in one call,
+	// however many links lead to them.
+	MaxWalkDirs = 20000
 	// MaxGrepFileBytes skips larger files in grep.
 	MaxGrepFileBytes = 1 << 20
 	// MaxTimeoutSeconds is the largest timeout_seconds bash accepts: a
@@ -412,8 +415,12 @@ func GlobTool(ctx context.Context, pattern, path string) (string, error) {
 	return strings.TrimSuffix(b.String(), "\n"), nil
 }
 
-// walkLimit is MaxWalkFiles; tests lower it.
-var walkLimit = MaxWalkFiles
+// walkLimit is MaxWalkFiles, and walkDirLimit MaxWalkDirs; tests lower
+// them.
+var (
+	walkLimit    = MaxWalkFiles
+	walkDirLimit = MaxWalkDirs
+)
 
 var (
 	errStop     = errors.New("afcomputer: stop")
@@ -435,7 +442,7 @@ func walkFiles(ctx context.Context, c Computer, base string, match *globMatcher,
 		}
 		return nil
 	}
-	seen := 0
+	seen, dirs := 0, 0
 	ids, _ := c.(DirIdentifier)
 	visited := map[string]bool{}
 	var walk func(dir string) error
@@ -443,6 +450,10 @@ func walkFiles(ctx context.Context, c Computer, base string, match *globMatcher,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if dirs == walkDirLimit {
+			return errWalkFull
+		}
+		dirs++
 		if ids != nil {
 			// A directory reached again, such as through a symbolic link
 			// back up the tree, is walked once.
