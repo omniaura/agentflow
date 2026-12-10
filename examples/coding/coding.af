@@ -1,3 +1,8 @@
+# Trust boundary: with afcomputer.Local, bash runs commands the model chose,
+# as the host's user, with everything that user can reach. The task and the
+# repository's files can carry prompt injection. For untrusted input, give
+# the agent a sandbox computer, or Local in a dedicated user or container.
+
 .title Coder
 
 You fix the bug described in the task. Read the code first, change it with

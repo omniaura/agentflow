@@ -1095,8 +1095,10 @@ A tool the package declares with one of these names wins over the built-in, as w
 
 **The computer.** The generated agent gets a `Computer afcomputer.Computer` field. A `Computer` is an `afvfs.FS`: read, write, list and stat, with clean absolute paths under the computer's root. A computer that also implements `afcomputer.Shell` runs commands, and `bash` is offered only on one that does: on any other, it is left out of the model's tools, and a call to it anyway is refused as a failed tool result. The `afcomputer` package has two:
 
-- `afcomputer.Local(dir, afcomputer.LocalOptions{})` is a real directory. Its paths are jailed to `dir`: `..` and symbolic links that lead out of it are refused. grep and glob walk each directory once, however many links lead to it. It runs `bash -lc` in a process group of its own, killed whole on timeout (on Windows, a best-effort `taskkill /T`; elsewhere off Unix, only the shell), with only `PATH`, `HOME`, `LANG` and `LocalOptions.Env` in the environment. The jail holds for the file tools and the command's directory, not for what a command does, so give it a model only where you would give that model a shell.
+- `afcomputer.Local(dir, afcomputer.LocalOptions{})` is a real directory. Its paths are jailed to `dir`: `..` and symbolic links that lead out of it are refused. grep and glob walk each directory once, however many links lead to it. It runs `bash -lc` in a process group of its own, killed whole on timeout (on Windows, a best-effort `taskkill /T`; elsewhere off Unix, only the shell), with only `PATH`, `HOME`, `LANG` and `LocalOptions.Env` in the environment. The jail holds for the file tools and the command's directory, not for what a command does.
 - `afcomputer.Virtual(afvfs.Limits{...})` is in memory, bounded, with no shell.
+
+> **Warning:** on `Local`, `bash` runs commands the model chose as the host's user, with everything that user can reach: files, credentials, the network. The task and the files the agent reads can carry prompt injection. For untrusted input, give the agent a sandbox computer (implement `afcomputer.Computer` over it), or run `Local` as a dedicated user or in a container.
 
 ```go
 computer, err := afcomputer.Local(repoDir, afcomputer.LocalOptions{MaxExecTimeout: 5 * time.Minute})
