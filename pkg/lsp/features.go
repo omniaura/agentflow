@@ -645,12 +645,17 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 		listed[name] = true
 		items = append(items, CompletionItem{Label: name, Kind: protocol.CompletionItemKindFunction, Detail: detail, Documentation: strings.TrimSpace(description)})
 	}
+	// A declaration named coding, even the agent being edited, takes the
+	// name from the shorthand.
+	declaredCoding := false
 	if f, err := decl.Parse(d.Content); err == nil {
 		for _, t := range f.Tools {
 			add(t.Name, t.Description, "tool in this file")
+			declaredCoding = declaredCoding || t.Name == decl.CodingShorthand
 		}
 		// Other agents run as subagents; an agent can't call itself.
 		for _, a := range f.Agents {
+			declaredCoding = declaredCoding || a.Name == decl.CodingShorthand
 			if off < a.Start || off > a.End {
 				add(a.Name, a.Description, "agent in this file")
 			}
@@ -668,6 +673,7 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 				continue
 			}
 			add(sib.Name(), description, kind+" in "+filepath.Base(sib.Path))
+			declaredCoding = declaredCoding || sib.Name() == decl.CodingShorthand
 		}
 	}
 	// The built-ins, unless the package names something so. A toolset has
@@ -685,7 +691,9 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 		}
 		add(name, decl.Builtins[name].Description, detail)
 	}
-	add(decl.CodingShorthand, codingHover, "every coding built-in ("+needs+")")
+	if !declaredCoding {
+		add(decl.CodingShorthand, codingHover, "every coding built-in ("+needs+")")
+	}
 	return items
 }
 
@@ -1031,7 +1039,7 @@ func computerSummary(a *decl.Agent) string {
 	if len(parts) > 0 {
 		limits = strings.Join(parts, ", ")
 	}
-	return fmt.Sprintf("computer: in memory (`afcomputer.Virtual`, %s, no shell) unless the host sets `Computer`", limits)
+	return fmt.Sprintf("computer: the host's `Computer`, or a virtual caller's, or else in memory (`afcomputer.Virtual`, %s, no shell); never a caller's real computer", limits)
 }
 
 // DirectiveHover describes what is at pos on an agent's or toolset's
@@ -1064,7 +1072,7 @@ func (d *Document) DirectiveHover(pos Position) string {
 	}()
 	switch {
 	case word == ".computer" && sec == ".agent" && strings.HasPrefix(line, ".computer"):
-		return "**.computer**\n\nGives the agent a `Computer afcomputer.Computer` field, the machine its coding tools (`read`, `write`, `edit`, `bash`, `ls`, `grep`, `glob`) run on.\n\n- `.computer`: the host sets `Computer`, such as `afcomputer.Local(dir, opts)` or its own sandbox; a subagent uses its caller's when the host leaves it nil, and `Run` fails without one.\n- `.computer virtual [size [files]]`: an in-memory computer with no shell (`afcomputer.Virtual`) when the host sets none.\n\n`bash` is offered only when the computer is an `afcomputer.Shell`."
+		return "**.computer**\n\nGives the agent a `Computer afcomputer.Computer` field, the machine its coding tools (`read`, `write`, `edit`, `bash`, `ls`, `grep`, `glob`) run on.\n\n- `.computer`: the host sets `Computer`, such as `afcomputer.Local(dir, opts)` or its own sandbox; a subagent uses its caller's when the host leaves it nil, and `Run` fails without one.\n- `.computer virtual [size [files]]`: the host's `Computer`, or a caller's when that is virtual too, or else an in-memory computer with no shell (`afcomputer.Virtual`); never a caller's real computer.\n\n`bash` is offered only when the computer is an `afcomputer.Shell`."
 	case !hasToolsDirective(line) || strings.HasPrefix(word, "."):
 		return ""
 	}

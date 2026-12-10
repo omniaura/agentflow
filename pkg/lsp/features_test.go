@@ -688,7 +688,7 @@ func TestComputerDirectiveAndCodingBuiltins(t *testing.T) {
 		}
 	}
 	hover := doc.SectionHover(at(t, doc, "coder", 0))
-	if !strings.Contains(hover, "- computer: in memory (`afcomputer.Virtual`, 8388608 bytes, 64 files, no shell) unless the host sets `Computer`") || !strings.Contains(hover, "`bash` (built-in)") {
+	if !strings.Contains(hover, "- computer: the host's `Computer`, or a virtual caller's, or else in memory (`afcomputer.Virtual`, 8388608 bytes, 64 files, no shell); never a caller's real computer") || !strings.Contains(hover, "`bash` (built-in)") {
 		t.Fatalf("agent hover:\n%s", hover)
 	}
 	if h := doc.DirectiveHover(at(t, doc, "computer", 0)); !strings.Contains(h, "**.computer**") {
@@ -726,5 +726,15 @@ func TestComputerDirectiveAndCodingBuiltins(t *testing.T) {
 	bad := mustOpenTestDocument(t, ".title A\nHi.\n\n.agent coder\n.tools bash\n")
 	if d := bad.Diagnostics(); len(d) != 1 || d[0].Code == nil || d[0].Code.Value != "AF014" {
 		t.Fatalf("diagnostics without .computer = %+v", d)
+	}
+}
+
+func TestNoShorthandCompletionForADeclaredCoding(t *testing.T) {
+	line := ".tools "
+	doc := mustOpenTestDocument(t, ".title A\nHi.\n\n.agent coding\n.computer\n"+line+"read\n\nCodes.\n")
+	for _, it := range doc.GetCompletionItems(Position{Line: 5, Character: len(line)}) {
+		if it.Label == "coding" {
+			t.Fatalf("the agent named coding is offered the coding shorthand: %+v", it)
+		}
 	}
 }

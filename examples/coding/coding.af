@@ -30,6 +30,13 @@ Fixes the bug described in the task on the host's computer.
 
 Reviews a change on the coder's computer and says what is wrong with it.
 
+.agent scratch
+.system Reviewer
+.computer virtual
+.tools read, write, ls
+
+Drafts notes in a scratch space of its own, never on the caller's machine.
+
 .toolset code_tools
 .tools coding
 

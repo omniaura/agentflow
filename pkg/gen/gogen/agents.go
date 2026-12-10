@@ -197,7 +197,7 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, siblin
 		if a.Computer {
 			buf.WriteString("// Computer is the machine the agent's coding tools run on, such as\n// afcomputer.Local or a host's sandbox; bash is offered only when it is an\n// afcomputer.Shell. Nil means the computer of the run this agent is a task\n// of (afcomputer.FromContext)")
 			if a.ComputerVirtual {
-				buf.WriteString(", or else a new in-memory one\n// (afcomputer.Virtual), discarded with the run.\n")
+				buf.WriteString(" when that is\n// virtual too, or else a new in-memory one (afcomputer.Virtual),\n// discarded with the run. A caller's real computer is never used.\n")
 			} else {
 				buf.WriteString("; without one, Run fails.\n")
 			}
@@ -326,7 +326,13 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, siblin
 		}
 		allowExpr := "a.Allow"
 		if a.Computer {
-			fmt.Fprintf(buf, "computer := a.Computer\nif computer == nil {\ncomputer = afcomputer.FromContext(ctx)\n}\n")
+			if a.ComputerVirtual {
+				// Asked for isolation: share a caller's computer only when
+				// it is virtual too, never a real machine.
+				buf.WriteString("computer := a.Computer\nif c := afcomputer.FromContext(ctx); computer == nil && afcomputer.IsVirtual(c) {\ncomputer = c\n}\n")
+			} else {
+				buf.WriteString("computer := a.Computer\nif computer == nil {\ncomputer = afcomputer.FromContext(ctx)\n}\n")
+			}
 			if a.ComputerVirtual {
 				limits := ""
 				if a.ComputerBytes > 0 {

@@ -21,8 +21,9 @@ type PageWriterAgent struct {
 	// Computer is the machine the agent's coding tools run on, such as
 	// afcomputer.Local or a host's sandbox; bash is offered only when it is an
 	// afcomputer.Shell. Nil means the computer of the run this agent is a task
-	// of (afcomputer.FromContext), or else a new in-memory one
-	// (afcomputer.Virtual), discarded with the run.
+	// of (afcomputer.FromContext) when that is
+	// virtual too, or else a new in-memory one (afcomputer.Virtual),
+	// discarded with the run. A caller's real computer is never used.
 	Computer afcomputer.Computer
 	// SelectTools, when set, picks the tools of each run as another agent's
 	// task (AsTool) from AdditionalTools, such as the ones most relevant to
@@ -122,8 +123,8 @@ func (a *PageWriterAgent) run(ctx context.Context, system string, messages []afa
 		maxConsecutive = afagent.DefaultTaskLoopBreak
 	}
 	computer := a.Computer
-	if computer == nil {
-		computer = afcomputer.FromContext(ctx)
+	if c := afcomputer.FromContext(ctx); computer == nil && afcomputer.IsVirtual(c) {
+		computer = c
 	}
 	if computer == nil {
 		computer = afcomputer.Virtual(afvfs.Limits{})
