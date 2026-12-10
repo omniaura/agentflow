@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/omniaura/agentflow/runtime/afvfs"
@@ -53,10 +52,14 @@ type ExecRequest struct {
 // ExecResult is a finished command. A non-zero ExitCode is a result, not
 // an error: Exec errors only when the command could not run.
 type ExecResult struct {
-	// Stdout and Stderr are each capped at MaxOutputBytes: the tail is
-	// kept, after a note saying how much was cut (CapOutput).
-	Stdout, Stderr string
-	ExitCode       int
+	// Stdout and Stderr are the tails of the command's output, each at
+	// most MaxOutputBytes (or the host's cap), and StdoutCut and StderrCut
+	// how many bytes were cut before them. The counts travel apart from
+	// the text, so nothing a command prints is taken for a truncation
+	// note; FormatExecResult writes the note.
+	Stdout, Stderr       string
+	StdoutCut, StderrCut int
+	ExitCode             int
 	// TimedOut reports that the command ran past its timeout and was
 	// killed, with every process it started.
 	TimedOut bool
@@ -142,22 +145,24 @@ func CapOutput(s string, max int) string {
 	if max <= 0 {
 		max = MaxOutputBytes
 	}
-	if len(s) <= max {
-		return s
+	return capAfter(s, 0, max)
+}
+
+// capAfter is CapOutput for s, the tail left after cut bytes were already
+// cut from the front: its note counts both cuts.
+func capAfter(s string, cut, max int) string {
+	if max <= 0 {
+		max = MaxOutputBytes
 	}
-	// Output a Shell already cut keeps its note, counting from the whole.
-	total := len(s)
-	if note, body, ok := strings.Cut(s, "\n"); ok {
-		var cut, all int
-		if n, _ := fmt.Sscanf(note, "[output truncated: the first %d of %d bytes", &cut, &all); n == 2 && all >= len(body) {
-			if len(body) <= max {
-				return s
-			}
-			s, total = body, all
-		}
+	kept := s
+	if len(s) > max {
+		kept = tail(s, max)
 	}
-	kept := tail(s, max)
-	return truncNote(total-len(kept), total) + kept
+	total := cut + len(s)
+	if n := total - len(kept); n > 0 {
+		return truncNote(n, total) + kept
+	}
+	return kept
 }
 
 func truncNote(cut, total int) string {

@@ -156,6 +156,14 @@ func EditTool(ctx context.Context, path, oldString, newString string, replaceAll
 		return "", err
 	}
 	s := string(b)
+	if strings.Contains(s, "\r\n") {
+		// read shows lines without their \r: match and write in the
+		// file's CRLF endings.
+		crlf := func(t string) string {
+			return strings.ReplaceAll(strings.ReplaceAll(t, "\r\n", "\n"), "\n", "\r\n")
+		}
+		oldString, newString = crlf(oldString), crlf(newString)
+	}
 	n := strings.Count(s, oldString)
 	switch {
 	case n == 0:
@@ -216,12 +224,12 @@ func FormatExecResult(res ExecResult) string {
 		fmt.Fprintf(&b, "timed_out: true (killed after %s)\n", res.Duration.Round(time.Millisecond))
 	}
 	b.WriteString("stdout:\n")
-	b.WriteString(CapOutput(res.Stdout, 0))
+	b.WriteString(capAfter(res.Stdout, res.StdoutCut, 0))
 	if res.Stdout != "" && !strings.HasSuffix(res.Stdout, "\n") {
 		b.WriteByte('\n')
 	}
 	b.WriteString("stderr:\n")
-	b.WriteString(CapOutput(res.Stderr, 0))
+	b.WriteString(capAfter(res.Stderr, res.StderrCut, 0))
 	return strings.TrimSuffix(b.String(), "\n")
 }
 

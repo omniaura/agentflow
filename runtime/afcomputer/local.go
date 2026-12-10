@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -279,8 +280,22 @@ func (l *LocalComputer) DirID(ctx context.Context, name string) (string, error) 
 	if _, err := l.root.Stat(rel); err != nil {
 		return "", l.pathErr("dirid", p, err)
 	}
-	return filepath.EvalSymlinks(filepath.Join(l.dir, filepath.FromSlash(rel)))
+	afterDirIDStat()
+	id, err := filepath.EvalSymlinks(filepath.Join(l.dir, filepath.FromSlash(rel)))
+	if err != nil {
+		return "", l.pathErr("dirid", p, err)
+	}
+	// A link swapped since the Stat may lead out: never name a directory
+	// outside the root.
+	if r, err := filepath.Rel(l.dir, id); err != nil || !filepath.IsLocal(r) && r != "." {
+		return "", &fs.PathError{Op: "dirid", Path: p, Err: fs.ErrPermission}
+	}
+	return id, nil
 }
+
+// afterDirIDStat runs between DirID's check and its resolution; tests use
+// it to swap a link in that window.
+var afterDirIDStat = func() {}
 
 // pathErr reports err on the computer's path p rather than the host's.
 func (l *LocalComputer) pathErr(op, p string, err error) error {
@@ -335,7 +350,7 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 
 	start := time.Now()
 	err = cmd.Run()
-	res := ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), Duration: time.Since(start)}
+	res := ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), StdoutCut: stdout.cut(), StderrCut: stderr.cut(), Duration: time.Since(start)}
 	// Kill what the command left running in its group.
 	_ = killProcessGroup(cmd)
 	deadline := runCtx.Err() != nil && ctx.Err() == nil
@@ -369,7 +384,7 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 // env is the allowlisted environment of a command.
 func (l *LocalComputer) env(extra map[string]string) []string {
 	vars := map[string]string{}
-	for _, k := range []string{"PATH", "HOME", "LANG"} {
+	for _, k := range envAllowlist(runtime.GOOS) {
 		if v, ok := os.LookupEnv(k); ok {
 			vars[k] = v
 		}
@@ -390,6 +405,17 @@ func (l *LocalComputer) env(extra map[string]string) []string {
 		out[i] = k + "=" + vars[k]
 	}
 	return out
+}
+
+// envAllowlist names the variables of this process a command gets: PATH,
+// HOME and LANG, and on Windows those its programs need to find the
+// system and a temp folder.
+func envAllowlist(goos string) []string {
+	keys := []string{"PATH", "HOME", "LANG"}
+	if goos == "windows" {
+		keys = append(keys, "SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
+	}
+	return keys
 }
 
 // tailBuffer keeps the last max bytes written to it, and counts them all.
@@ -418,12 +444,14 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	s := t.buf.String()
-	if t.total <= t.max {
-		return s
-	}
-	kept := tail(s, t.max)
-	return truncNote(t.total-len(kept), t.total) + kept
+	return tail(t.buf.String(), t.max)
+}
+
+// cut is how many bytes String leaves out.
+func (t *tailBuffer) cut() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.total - len(tail(t.buf.String(), t.max))
 }
 
 var _ Shell = (*LocalComputer)(nil)

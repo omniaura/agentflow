@@ -299,11 +299,16 @@ func Run(t *testing.T, newComputer func(t *testing.T) afcomputer.Computer) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(res.Stdout, "[output truncated") || !strings.HasSuffix(res.Stdout, "aEND\n") {
-			t.Fatalf("truncated stdout lacks the note or the tail: %q...", res.Stdout[:min(len(res.Stdout), 120)])
+		// The tail is kept, and how much was cut is counted apart from it.
+		if !strings.HasSuffix(res.Stdout, "aEND\n") || len(res.Stdout) > afcomputer.MaxOutputBytes {
+			t.Fatalf("truncated stdout is %d bytes ending %q", len(res.Stdout), res.Stdout[max(0, len(res.Stdout)-20):])
 		}
-		if len(res.Stdout) > afcomputer.MaxOutputBytes+200 {
-			t.Fatalf("stdout is %d bytes, over the cap", len(res.Stdout))
+		if res.StdoutCut != n+len("END\n")-len(res.Stdout) {
+			t.Fatalf("StdoutCut = %d, want %d", res.StdoutCut, n+len("END\n")-len(res.Stdout))
+		}
+		out := afcomputer.FormatExecResult(res)
+		if strings.Count(out, "[output truncated") != 1 || !strings.Contains(out, fmt.Sprintf("the first %d of %d bytes were cut", res.StdoutCut, n+len("END\n"))) {
+			t.Fatalf("bash result starts %q", out[:min(len(out), 140)])
 		}
 	})
 }

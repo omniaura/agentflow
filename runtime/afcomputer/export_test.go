@@ -9,3 +9,14 @@ func SetWalkLimit(n int) (restore func()) {
 
 // KillProcessGroup is killProcessGroup, for a test.
 var KillProcessGroup = killProcessGroup
+
+// EnvAllowlist is envAllowlist, for a test.
+var EnvAllowlist = envAllowlist
+
+// SetAfterDirIDStat sets the hook DirID runs between its check and its
+// resolution, for a test.
+func SetAfterDirIDStat(f func()) (restore func()) {
+	old := afterDirIDStat
+	afterDirIDStat = f
+	return func() { afterDirIDStat = old }
+}
