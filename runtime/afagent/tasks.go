@@ -997,8 +997,11 @@ func ResumeSubtask(ctx context.Context, s Subtask, ti *TaskInterrupt, messages [
 	if len(pending) > 0 {
 		return Message{}, fmt.Errorf("afagent: answer every pending call before resuming the task: %s (%s) has no result", pending[0].ID, pending[0].Name)
 	}
-	// The task resumes on the computer it ran on.
+	// The task resumes on the computer it ran on. A recorder scope of its
+	// own keeps that from reaching the recorder of a task this resume
+	// runs inside.
 	if ti.Computer != nil {
+		ctx, _ = afcomputer.RecordComputer(ctx)
 		ctx = afcomputer.WithComputer(ctx, ti.Computer)
 	}
 	// The task resumes as deep as it ran, so resuming grants no nesting.
