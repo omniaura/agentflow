@@ -2,7 +2,9 @@ package afcomputer_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -294,5 +296,70 @@ func TestLsExactlyAtTheEntryCap(t *testing.T) {
 	out, err := afcomputer.LsTool(ctx, "/d")
 	if err != nil || strings.Contains(out, "more entries") || strings.Count(out, "\n") != afvfs.MaxListEntries-1 {
 		t.Fatalf("ls of exactly %d entries ends %q, %v", afvfs.MaxListEntries, out[max(0, len(out)-40):], err)
+	}
+}
+
+// idFailer is a computer whose directory identities fail with err.
+type idFailer struct {
+	afcomputer.Computer
+	err error
+}
+
+func (f idFailer) DirID(ctx context.Context, name string) (string, error) {
+	if name == "/sub" {
+		return "", f.err
+	}
+	return name, nil
+}
+
+func TestWalkReportsIdentityErrors(t *testing.T) {
+	base := afcomputer.Virtual(afvfs.Limits{})
+	ctx := context.Background()
+	if err := base.WriteFile(ctx, "/sub/f.txt", []byte("needle\n")); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []error{context.Canceled, errors.New("lookup failed")} {
+		wctx := afcomputer.WithComputer(ctx, idFailer{base, e})
+		if out, err := afcomputer.GrepTool(wctx, "nothing", "/", "", false); !errors.Is(err, e) {
+			t.Errorf("grep with DirID failing %v = %q, %v; want the error", e, out, err)
+		}
+	}
+	wctx := afcomputer.WithComputer(ctx, idFailer{base, fs.ErrNotExist})
+	if out, err := afcomputer.GrepTool(wctx, "needle", "/", "", false); err != nil || out != "No matches." {
+		t.Errorf("grep with a directory gone since listed = %q, %v", out, err)
+	}
+}
+
+func TestBashKeepsTheShellsTruncationNote(t *testing.T) {
+	c, _ := newLocal(t, afcomputer.LocalOptions{})
+	ctx := afcomputer.WithComputer(context.Background(), c)
+	n := 3 * afcomputer.MaxOutputBytes
+	out, err := afcomputer.BashTool(ctx, fmt.Sprintf("head -c %d /dev/zero | tr '\\0' a; echo END", n), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := n + len("END\n")
+	want := fmt.Sprintf("[output truncated: the first %d of %d bytes were cut", total-afcomputer.MaxOutputBytes, total)
+	if !strings.Contains(out, want) || !strings.Contains(out, strings.Repeat("a", afcomputer.MaxOutputBytes-4)+"END\n") || strings.Count(out, "[output truncated") != 1 {
+		t.Fatalf("bash output starts %q; want one note %q and the whole tail", out[:min(len(out), 140)], want)
+	}
+}
+
+func TestReadIsBounded(t *testing.T) {
+	c := afcomputer.Virtual(afvfs.Limits{MaxFileBytes: 4 << 20, MaxTotalBytes: 8 << 20})
+	ctx := afcomputer.WithComputer(context.Background(), c)
+	if err := c.WriteFile(ctx, "/short.txt", []byte(strings.Repeat("x\n", 3000))); err != nil {
+		t.Fatal(err)
+	}
+	out, err := afcomputer.ReadTool(ctx, "/short.txt", 0, 1<<30)
+	if err != nil || !strings.Contains(out, "lines 1-2000 of 3000") || !strings.Contains(out, "Read on with offset 2001.") {
+		t.Fatalf("read with a huge limit: %q..., %v", out[:min(len(out), 100)], err)
+	}
+	if err := c.WriteFile(ctx, "/wide.txt", []byte(strings.Repeat(strings.Repeat("y", 1000)+"\n", 500))); err != nil {
+		t.Fatal(err)
+	}
+	out, err = afcomputer.ReadTool(ctx, "/wide.txt", 0, 0)
+	if err != nil || len(out) > afcomputer.MaxReadBytes+500 || !strings.Contains(out, "Read on with offset") {
+		t.Fatalf("read of wide lines is %d bytes, %v", len(out), err)
 	}
 }

@@ -1083,7 +1083,7 @@ You fix the bug described in the task.
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `read` | `path`, `offset?` (1-based line), `limit?` (lines, default 2000) | The file's lines, numbered like `cat -n`, marked as data, not instructions. Lines over 2000 bytes are cut. |
+| `read` | `path`, `offset?` (1-based line), `limit?` (lines, default and most 2000) | The file's lines, numbered like `cat -n`, marked as data, not instructions, at most 64 KiB per read; it says where to read on. Lines over 2000 bytes are cut. |
 | `write` | `path`, `content` | Creates or replaces the file, and its folders. |
 | `edit` | `path`, `old_string`, `new_string`, `replace_all?` | Replaces exact text. It fails when `old_string` is missing, matches more than once without `replace_all`, or equals `new_string`, and leaves the file as it was. |
 | `bash` | `command`, `timeout_seconds?` (default 120) | Runs the command in the computer's root. Returns the exit code, stdout and stderr, each cut to its last 32 KiB with a note. A failing command is a result, not a tool error. |

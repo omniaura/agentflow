@@ -269,6 +269,9 @@ func (l *LocalComputer) Stat(ctx context.Context, name string) (afvfs.Info, erro
 // DirID returns the directory name resolves to on the host, the same for
 // every path naming it.
 func (l *LocalComputer) DirID(ctx context.Context, name string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	p, rel, err := l.rel("dirid", name)
 	if err != nil {
 		return "", err
@@ -335,23 +338,25 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 	res := ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), Duration: time.Since(start)}
 	// Kill what the command left running in its group.
 	_ = killProcessGroup(cmd)
-	// A command that finished as the deadline passed did not time out.
-	if err != nil && runCtx.Err() != nil && ctx.Err() == nil {
-		res.TimedOut = true
-	}
+	deadline := runCtx.Err() != nil && ctx.Err() == nil
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
+		// It finished as the deadline passed: not timed out.
 		res.ExitCode = 0
 	case ctx.Err() != nil:
 		return res, ctx.Err()
 	case errors.As(err, &exitErr):
+		// A shell that exited by itself, even while what it left behind
+		// was killed at the deadline, has its own exit code; one the
+		// deadline killed has none (-1).
 		res.ExitCode = exitErr.ExitCode()
 		if res.ExitCode < 0 {
 			res.ExitCode = -1
+			res.TimedOut = deadline
 		}
-	case res.TimedOut:
-		res.ExitCode = -1
+	case deadline:
+		res.ExitCode, res.TimedOut = -1, true
 	case errors.Is(err, exec.ErrWaitDelay):
 		// The command exited; only a process it left behind held the pipes.
 		res.ExitCode = cmd.ProcessState.ExitCode()

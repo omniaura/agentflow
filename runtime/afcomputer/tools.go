@@ -21,6 +21,10 @@ const (
 	// DefaultReadLines is how many lines read returns when the call sets
 	// no limit.
 	DefaultReadLines = 2000
+	// MaxReadLines caps a read's limit, and MaxReadBytes the text one read
+	// returns; read says where to read on.
+	MaxReadLines = 2000
+	MaxReadBytes = 64 << 10
 	// MaxLineBytes cuts a long line in read's output.
 	MaxLineBytes = 2000
 	// MaxGrepMatches caps grep's matches, and MaxGlobMatches glob's paths.
@@ -68,6 +72,7 @@ func ReadTool(ctx context.Context, path string, offset, limit int) (string, erro
 	if limit == 0 {
 		limit = DefaultReadLines
 	}
+	limit = min(limit, MaxReadLines)
 	p, err := afvfs.Clean(path)
 	if err != nil {
 		return "", err
@@ -97,10 +102,15 @@ func ReadTool(ctx context.Context, path string, offset, limit int) (string, erro
 		if len(line) > MaxLineBytes {
 			line = cut(line, MaxLineBytes) + " [line truncated]"
 		}
-		fmt.Fprintf(&out, "%6d\t%s", i, line)
-		if i < last {
+		if i > offset && out.Len()+len(line)+8 > MaxReadBytes {
+			// Full: stop at the line before, and say where to read on.
+			last = i - 1
+			break
+		}
+		if i > offset {
 			out.WriteByte('\n')
 		}
+		fmt.Fprintf(&out, "%6d\t%s", i, line)
 	}
 	return afvfs.UntrustedLines(p, out.String(), offset, last, total), nil
 }
@@ -417,7 +427,12 @@ func walkFiles(ctx context.Context, c Computer, base string, match *globMatcher,
 			// A directory reached again, such as through a symbolic link
 			// back up the tree, is walked once.
 			id, err := ids.DirID(ctx, dir)
-			if err != nil || visited[id] {
+			switch {
+			case errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission):
+				return nil // Gone since it was listed, or hidden.
+			case err != nil:
+				return err
+			case visited[id]:
 				return nil
 			}
 			visited[id] = true

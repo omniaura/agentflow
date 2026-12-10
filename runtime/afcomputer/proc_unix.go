@@ -3,6 +3,8 @@
 package afcomputer
 
 import (
+	"errors"
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -18,7 +20,15 @@ func killProcessGroup(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return nil
 	}
-	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	// A group already gone finished on its own: os/exec then keeps the
+	// command's own result.
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	return nil
 }
 
 // openNonblock opens a FIFO or device without waiting for its other end.

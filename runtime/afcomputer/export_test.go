@@ -6,3 +6,6 @@ func SetWalkLimit(n int) (restore func()) {
 	walkLimit = n
 	return func() { walkLimit = old }
 }
+
+// KillProcessGroup is killProcessGroup, for a test.
+var KillProcessGroup = killProcessGroup

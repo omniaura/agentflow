@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/omniaura/agentflow/runtime/afvfs"
@@ -144,8 +145,19 @@ func CapOutput(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
+	// Output a Shell already cut keeps its note, counting from the whole.
+	total := len(s)
+	if note, body, ok := strings.Cut(s, "\n"); ok {
+		var cut, all int
+		if n, _ := fmt.Sscanf(note, "[output truncated: the first %d of %d bytes", &cut, &all); n == 2 && all >= len(body) {
+			if len(body) <= max {
+				return s
+			}
+			s, total = body, all
+		}
+	}
 	kept := tail(s, max)
-	return truncNote(len(s)-len(kept), len(s)) + kept
+	return truncNote(total-len(kept), total) + kept
 }
 
 func truncNote(cut, total int) string {
