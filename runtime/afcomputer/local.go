@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/omniaura/agentflow/runtime/afvfs"
@@ -44,9 +45,10 @@ const (
 
 // LocalComputer is a real directory as a Computer and Shell; see Local.
 type LocalComputer struct {
-	dir  string
-	root *os.Root
-	opts LocalOptions
+	dir      string
+	root     *os.Root
+	rootInfo fs.FileInfo
+	opts     LocalOptions
 	// shell is bash, or sh when bash isn't installed.
 	shell string
 }
@@ -94,7 +96,12 @@ func Local(root string, opts LocalOptions) (Computer, error) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		shell = "sh"
 	}
-	return &LocalComputer{dir: dir, root: r, opts: opts, shell: shell}, nil
+	info, err := r.Stat(".")
+	if err != nil {
+		r.Close()
+		return nil, err
+	}
+	return &LocalComputer{dir: dir, root: r, rootInfo: info, opts: opts, shell: shell}, nil
 }
 
 // Dir returns the computer's root directory on the host.
@@ -277,10 +284,17 @@ func (l *LocalComputer) DirID(ctx context.Context, name string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if _, err := l.root.Stat(rel); err != nil {
-		return "", l.pathErr("dirid", p, err)
-	}
 	afterDirIDStat()
+	// Identify the directory through the jailed root, by the file it is,
+	// where the platform says: never by a path that may lead elsewhere.
+	f, st, err := l.open("dirid", p, rel, os.O_RDONLY)
+	if err != nil {
+		return "", err
+	}
+	f.Close()
+	if id, ok := fileID(st); ok {
+		return id, nil
+	}
 	id, err := filepath.EvalSymlinks(filepath.Join(l.dir, filepath.FromSlash(rel)))
 	if err != nil {
 		return "", l.pathErr("dirid", p, err)
@@ -331,16 +345,25 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	flag := "-lc"
-	if l.shell == "sh" {
-		flag = "-c"
+	// The root may have been moved since Local opened it: run commands
+	// only where the file tools work.
+	if here, err := os.Stat(l.dir); err != nil || !os.SameFile(here, l.rootInfo) {
+		return ExecResult{}, &fs.PathError{Op: "exec", Path: l.dir, Err: errors.New("the computer's root directory was moved or replaced")}
 	}
-	cmd := exec.CommandContext(runCtx, l.shell, flag, req.Command)
+	args := []string{"--noprofile", "--norc", "-c", req.Command}
+	if l.shell == "sh" {
+		args = []string{"-c", req.Command}
+	}
+	cmd := exec.CommandContext(runCtx, l.shell, args...)
 	cmd.Dir = filepath.Join(l.dir, filepath.FromSlash(rel))
 	cmd.Env = l.env(req.Env)
 	cmd.Stdin = nil
 	setProcessGroup(cmd)
-	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+	var canceled atomic.Bool
+	cmd.Cancel = func() error {
+		canceled.Store(true)
+		return killProcessGroup(cmd)
+	}
 	// A background process that keeps the pipes open doesn't hold the
 	// result past this.
 	cmd.WaitDelay = 2 * time.Second
@@ -353,7 +376,7 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 	res := ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), StdoutCut: stdout.cut(), StderrCut: stderr.cut(), Duration: time.Since(start)}
 	// Kill what the command left running in its group.
 	_ = killProcessGroup(cmd)
-	deadline := runCtx.Err() != nil && ctx.Err() == nil
+	deadline := runCtx.Err() != nil && ctx.Err() == nil && canceled.Load()
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
@@ -369,6 +392,10 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 		if res.ExitCode < 0 {
 			res.ExitCode = -1
 			res.TimedOut = deadline
+		} else if deadline && runtime.GOOS == "windows" {
+			// A killed Windows process exits 1, not by a signal: the
+			// deadline's kill is all there is to go on.
+			res.ExitCode, res.TimedOut = -1, true
 		}
 	case deadline:
 		res.ExitCode, res.TimedOut = -1, true
@@ -389,6 +416,9 @@ func (l *LocalComputer) env(extra map[string]string) []string {
 			vars[k] = v
 		}
 	}
+	// HOME is the root, not the host user's, unless LocalOptions.Env sets
+	// it: tools that read ~/ config read the computer's.
+	vars["HOME"] = l.dir
 	for k, v := range l.opts.Env {
 		vars[k] = v
 	}
@@ -407,11 +437,11 @@ func (l *LocalComputer) env(extra map[string]string) []string {
 	return out
 }
 
-// envAllowlist names the variables of this process a command gets: PATH,
-// HOME and LANG, and on Windows those its programs need to find the
-// system and a temp folder.
+// envAllowlist names the variables of this process a command gets: PATH
+// and LANG, and on Windows those its programs need to find the system and
+// a temp folder.
 func envAllowlist(goos string) []string {
-	keys := []string{"PATH", "HOME", "LANG"}
+	keys := []string{"PATH", "LANG"}
 	if goos == "windows" {
 		keys = append(keys, "SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
 	}
@@ -432,7 +462,7 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.total += len(p)
 	t.buf.Write(p)
 	// Trim once the buffer holds twice the cap, to amortize the copy.
-	if t.buf.Len() > 2*t.max {
+	if t.buf.Len()-t.max > t.max {
 		b := t.buf.Bytes()
 		keep := append([]byte(nil), b[len(b)-t.max:]...)
 		t.buf.Reset()
@@ -444,14 +474,14 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return tail(t.buf.String(), t.max)
+	return tailOf(t.buf.String(), t.max)
 }
 
 // cut is how many bytes String leaves out.
 func (t *tailBuffer) cut() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.total - len(tail(t.buf.String(), t.max))
+	return t.total - len(tailOf(t.buf.String(), t.max))
 }
 
 var _ Shell = (*LocalComputer)(nil)

@@ -4,6 +4,8 @@ package afcomputer
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"syscall"
@@ -33,3 +35,12 @@ func killProcessGroup(cmd *exec.Cmd) error {
 
 // openNonblock opens a FIFO or device without waiting for its other end.
 const openNonblock = syscall.O_NONBLOCK
+
+// fileID identifies the file st describes by its device and inode.
+func fileID(st fs.FileInfo) (string, bool) {
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", false
+	}
+	return fmt.Sprintf("%d:%d", sys.Dev, sys.Ino), true
+}

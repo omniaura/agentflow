@@ -38,7 +38,9 @@ type Shell interface {
 
 // ExecRequest is a command to run.
 type ExecRequest struct {
-	// Command runs with bash -lc (or sh -c) in Dir.
+	// Command runs with bash -c (or sh -c) in Dir. Local runs a
+	// non-login, non-interactive bash (--noprofile --norc), so no profile
+	// of the host's adds to its environment.
 	Command string
 	// Dir is absolute and clean; "" means the root.
 	Dir string
@@ -56,7 +58,8 @@ type ExecResult struct {
 	// most MaxOutputBytes (or the host's cap), and StdoutCut and StderrCut
 	// how many bytes were cut before them. The counts travel apart from
 	// the text, so nothing a command prints is taken for a truncation
-	// note; FormatExecResult writes the note.
+	// note; FormatExecResult writes the note. A Shell fills both pairs
+	// with CutOutput.
 	Stdout, Stderr       string
 	StdoutCut, StderrCut int
 	ExitCode             int
@@ -88,6 +91,13 @@ var ErrNoShell = errors.New("this computer has no shell; bash is not available")
 // take afvfs's defaults). It has no shell.
 func Virtual(limits afvfs.Limits) Computer {
 	return &virtual{afvfs.NewMemory(limits)}
+}
+
+// IsVirtual reports whether c is a Virtual computer: in memory, with
+// nothing of the host's.
+func IsVirtual(c Computer) bool {
+	_, ok := c.(*virtual)
+	return ok
 }
 
 // virtual hides the Memory's other methods, so a Virtual is only a
@@ -138,9 +148,24 @@ func Allow(c Computer, allow func(context.Context, string) bool) func(context.Co
 	}
 }
 
+// CutOutput is how a Shell fills ExecResult: the last max bytes of s (at
+// a UTF-8 boundary; MaxOutputBytes when max is 0 or less), and how many
+// bytes it cut before them, for StdoutCut or StderrCut.
+func CutOutput(s string, max int) (tail string, cut int) {
+	if max <= 0 {
+		max = MaxOutputBytes
+	}
+	kept := s
+	if len(s) > max {
+		kept = tailOf(s, max)
+	}
+	return kept, len(s) - len(kept)
+}
+
 // CapOutput returns s cut to its last max bytes, at a UTF-8 boundary,
 // after a line saying how many bytes were cut. max of 0 or less means
-// MaxOutputBytes. Shell implementations use it for Stdout and Stderr.
+// MaxOutputBytes. It is for display: a Shell fills ExecResult with
+// CutOutput, keeping the count apart from the text.
 func CapOutput(s string, max int) string {
 	if max <= 0 {
 		max = MaxOutputBytes
@@ -156,7 +181,7 @@ func capAfter(s string, cut, max int) string {
 	}
 	kept := s
 	if len(s) > max {
-		kept = tail(s, max)
+		kept = tailOf(s, max)
 	}
 	total := cut + len(s)
 	if n := total - len(kept); n > 0 {
@@ -170,7 +195,7 @@ func truncNote(cut, total int) string {
 }
 
 // tail returns the last n bytes of s, starting at a rune boundary.
-func tail(s string, n int) string {
+func tailOf(s string, n int) string {
 	if n >= len(s) {
 		return s
 	}

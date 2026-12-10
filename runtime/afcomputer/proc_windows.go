@@ -3,6 +3,7 @@
 package afcomputer
 
 import (
+	"io/fs"
 	"os/exec"
 	"strconv"
 )
@@ -23,3 +24,7 @@ func killProcessGroup(cmd *exec.Cmd) error {
 
 // openNonblock opens a FIFO or device without waiting for its other end.
 const openNonblock = 0
+
+// fileID has no identity to offer here; DirID falls back to the resolved
+// path, checked to be inside the root.
+func fileID(st fs.FileInfo) (string, bool) { return "", false }

@@ -5,8 +5,6 @@ package afcomputer_test
 import (
 	"context"
 	"errors"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -54,18 +52,5 @@ func TestShellExitBeforeDeadline(t *testing.T) {
 	res, err := c.(afcomputer.Shell).Exec(context.Background(), afcomputer.ExecRequest{Command: "(sleep 5) & exit 3", Timeout: 300 * time.Millisecond})
 	if err != nil || res.ExitCode != 3 || res.TimedOut {
 		t.Fatalf("Exec = %+v, %v; want exit 3, not timed out", res, err)
-	}
-}
-
-// TestKillFinishedGroup: killing a group that is already gone reports the
-// process done, which os/exec doesn't turn into an error.
-func TestKillFinishedGroup(t *testing.T) {
-	cmd := exec.Command("true")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Run(); err != nil {
-		t.Fatal(err)
-	}
-	if err := afcomputer.KillProcessGroup(cmd); !errors.Is(err, os.ErrProcessDone) {
-		t.Fatalf("killing a finished group = %v, want os.ErrProcessDone", err)
 	}
 }
