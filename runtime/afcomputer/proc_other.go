@@ -15,3 +15,6 @@ func killProcessGroup(cmd *exec.Cmd) error {
 	}
 	return cmd.Process.Kill()
 }
+
+// openNonblock opens a FIFO or device without waiting for its other end.
+const openNonblock = 0

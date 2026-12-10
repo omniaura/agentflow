@@ -20,3 +20,6 @@ func killProcessGroup(cmd *exec.Cmd) error {
 	}
 	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }
+
+// openNonblock opens a FIFO or device without waiting for its other end.
+const openNonblock = syscall.O_NONBLOCK

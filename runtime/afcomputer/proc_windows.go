@@ -20,3 +20,6 @@ func killProcessGroup(cmd *exec.Cmd) error {
 	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
 	return cmd.Process.Kill()
 }
+
+// openNonblock opens a FIFO or device without waiting for its other end.
+const openNonblock = 0

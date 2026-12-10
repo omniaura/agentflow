@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -86,6 +87,8 @@ func Local(root string, opts LocalOptions) (Computer, error) {
 	if opts.MaxFileBytes <= 0 {
 		opts.MaxFileBytes = DefaultLocalFileBytes
 	}
+	// ReadFile reads one byte past the limit to tell a file grew.
+	opts.MaxFileBytes = min(opts.MaxFileBytes, math.MaxInt64-1)
 	shell := "bash"
 	if _, err := exec.LookPath("bash"); err != nil {
 		shell = "sh"
@@ -120,17 +123,16 @@ func (l *LocalComputer) ReadFile(ctx context.Context, name string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	f, err := l.root.Open(rel)
+	f, st, err := l.open("read", p, rel, os.O_RDONLY)
 	if err != nil {
-		return nil, l.pathErr("read", p, err)
+		return nil, err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, l.pathErr("read", p, err)
-	}
 	if st.IsDir() {
 		return nil, &fs.PathError{Op: "read", Path: p, Err: afvfs.ErrIsDir}
+	}
+	if !st.Mode().IsRegular() {
+		return nil, &fs.PathError{Op: "read", Path: p, Err: ErrNotRegular}
 	}
 	if st.Size() > l.opts.MaxFileBytes {
 		return nil, &fs.PathError{Op: "read", Path: p, Err: fmt.Errorf("%w: %d bytes, the limit is %d", afvfs.ErrTooLarge, st.Size(), l.opts.MaxFileBytes)}
@@ -167,10 +169,39 @@ func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte)
 	if st, err := l.root.Stat(rel); err == nil && st.IsDir() {
 		return &fs.PathError{Op: "write", Path: p, Err: afvfs.ErrIsDir}
 	}
-	if err := l.root.WriteFile(rel, data, 0o644); err != nil {
+	f, st, err := l.open("write", p, rel, os.O_WRONLY|os.O_CREATE)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if !st.Mode().IsRegular() {
+		return &fs.PathError{Op: "write", Path: p, Err: ErrNotRegular}
+	}
+	if err := f.Truncate(0); err != nil {
+		return l.pathErr("write", p, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return l.pathErr("write", p, err)
+	}
+	if err := f.Close(); err != nil {
 		return l.pathErr("write", p, err)
 	}
 	return nil
+}
+
+// open opens rel without blocking on a FIFO or device, so the caller can
+// refuse anything but a regular file or directory, and stats it.
+func (l *LocalComputer) open(op, p, rel string, flag int) (*os.File, fs.FileInfo, error) {
+	f, err := l.root.OpenFile(rel, flag|openNonblock, 0o644)
+	if err != nil {
+		return nil, nil, l.pathErr(op, p, err)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, l.pathErr(op, p, err)
+	}
+	return f, st, nil
 }
 
 func (l *LocalComputer) ReadDir(ctx context.Context, name string) ([]afvfs.Info, error) {
@@ -181,15 +212,11 @@ func (l *LocalComputer) ReadDir(ctx context.Context, name string) ([]afvfs.Info,
 	if err != nil {
 		return nil, err
 	}
-	f, err := l.root.Open(rel)
+	f, st, err := l.open("readdir", p, rel, os.O_RDONLY)
 	if err != nil {
-		return nil, l.pathErr("readdir", p, err)
+		return nil, err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, l.pathErr("readdir", p, err)
-	}
 	if !st.IsDir() {
 		return nil, &fs.PathError{Op: "readdir", Path: p, Err: afvfs.ErrNotDir}
 	}
@@ -390,7 +417,8 @@ func (t *tailBuffer) String() string {
 	if t.total <= t.max {
 		return s
 	}
-	return truncNote(t.total-t.max, t.total) + tail(s, t.max)
+	kept := tail(s, t.max)
+	return truncNote(t.total-len(kept), t.total) + kept
 }
 
 var _ Shell = (*LocalComputer)(nil)

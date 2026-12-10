@@ -73,6 +73,10 @@ const (
 // ErrNoComputer means a coding tool ran without a computer in its context.
 var ErrNoComputer = errors.New("there is no computer in this run")
 
+// ErrNotRegular means a file operation on something that is neither a
+// regular file nor a directory, such as a FIFO or a device.
+var ErrNotRegular = errors.New("not a regular file")
+
 // ErrNoShell means bash ran on a computer that has no shell.
 var ErrNoShell = errors.New("this computer has no shell; bash is not available")
 
@@ -140,7 +144,8 @@ func CapOutput(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return truncNote(len(s)-max, len(s)) + tail(s, max)
+	kept := tail(s, max)
+	return truncNote(len(s)-len(kept), len(s)) + kept
 }
 
 func truncNote(cut, total int) string {

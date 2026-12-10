@@ -87,7 +87,10 @@ func ReadTool(ctx context.Context, path string, offset, limit int) (string, erro
 	if offset > total {
 		return "", fmt.Errorf("offset %d is past the end: %s has %d lines", offset, p, total)
 	}
-	last := min(total, offset-1+limit)
+	last := total
+	if limit < total-offset+1 {
+		last = offset - 1 + limit
+	}
 	var out strings.Builder
 	for i := offset; i <= last; i++ {
 		line := strings.TrimSuffix(lines[i-1], "\r")
@@ -288,7 +291,10 @@ func GrepTool(ctx context.Context, pattern, path, glob string, ignoreCase bool) 
 		if err != nil || isBinary(data) {
 			return nil // Unreadable or binary: not text to search.
 		}
-		for i, line := range strings.Split(string(data), "\n") {
+		if len(data) == 0 {
+			return nil
+		}
+		for i, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
 			if !re.MatchString(line) {
 				continue
 			}

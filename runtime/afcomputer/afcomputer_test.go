@@ -2,6 +2,8 @@ package afcomputer_test
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -140,7 +142,7 @@ func TestLocalCanceledContext(t *testing.T) {
 func TestCapOutput(t *testing.T) {
 	s := strings.Repeat("é", 100) // 200 bytes
 	got := afcomputer.CapOutput(s, 51)
-	if !strings.HasPrefix(got, "[output truncated: the first 149 of 200 bytes were cut") || !strings.HasSuffix(got, strings.Repeat("é", 25)) {
+	if !strings.HasPrefix(got, "[output truncated: the first 150 of 200 bytes were cut") || !strings.HasSuffix(got, strings.Repeat("é", 25)) {
 		t.Fatalf("CapOutput = %q", got)
 	}
 	if afcomputer.CapOutput("short", 0) != "short" {
@@ -234,5 +236,63 @@ func TestBashTimeoutOverflow(t *testing.T) {
 	ctx := afcomputer.WithComputer(context.Background(), c)
 	if _, err := afcomputer.BashTool(ctx, "true", 1<<40); err == nil || !strings.Contains(err.Error(), "timeout_seconds must be at most") {
 		t.Fatalf("bash with an overflowing timeout = %v", err)
+	}
+}
+
+func TestReadLargeLimit(t *testing.T) {
+	c := afcomputer.Virtual(afvfs.Limits{})
+	ctx := afcomputer.WithComputer(context.Background(), c)
+	if err := c.WriteFile(ctx, "/f.txt", []byte("one\ntwo\nthree\n")); err != nil {
+		t.Fatal(err)
+	}
+	out, err := afcomputer.ReadTool(ctx, "/f.txt", 2, math.MaxInt)
+	if err != nil || !strings.Contains(out, "lines 2-3 of 3") || !strings.Contains(out, "     3\tthree") {
+		t.Fatalf("read with a huge limit = %q, %v", out, err)
+	}
+}
+
+func TestGrepNoPhantomLastLine(t *testing.T) {
+	c := afcomputer.Virtual(afvfs.Limits{})
+	ctx := afcomputer.WithComputer(context.Background(), c)
+	if err := c.WriteFile(ctx, "/f.txt", []byte("a\nb\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteFile(ctx, "/empty.txt", nil); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := afcomputer.GrepTool(ctx, "^$", "/", "", false); err != nil || out != "No matches." {
+		t.Fatalf("grep ^$ = %q, %v; want no line past the last", out, err)
+	}
+}
+
+func TestCapOutputCountsWhatItCut(t *testing.T) {
+	s := strings.Repeat("é", 100) // 200 bytes; a cap of 51 keeps 50
+	got := afcomputer.CapOutput(s, 51)
+	if !strings.HasPrefix(got, "[output truncated: the first 150 of 200 bytes were cut") {
+		t.Fatalf("CapOutput note = %q", got[:60])
+	}
+}
+
+func TestLocalMaxFileBytesAtTheLimit(t *testing.T) {
+	c, dir := newLocal(t, afcomputer.LocalOptions{MaxFileBytes: math.MaxInt64})
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := c.ReadFile(context.Background(), "/f.txt"); err != nil || string(b) != "content" {
+		t.Fatalf("ReadFile = %q, %v", b, err)
+	}
+}
+
+func TestLsExactlyAtTheEntryCap(t *testing.T) {
+	c := afcomputer.Virtual(afvfs.Limits{})
+	ctx := afcomputer.WithComputer(context.Background(), c)
+	for i := range afvfs.MaxListEntries {
+		if err := c.WriteFile(ctx, fmt.Sprintf("/d/f%03d", i), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := afcomputer.LsTool(ctx, "/d")
+	if err != nil || strings.Contains(out, "more entries") || strings.Count(out, "\n") != afvfs.MaxListEntries-1 {
+		t.Fatalf("ls of exactly %d entries ends %q, %v", afvfs.MaxListEntries, out[max(0, len(out)-40):], err)
 	}
 }
