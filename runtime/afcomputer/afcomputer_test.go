@@ -162,3 +162,77 @@ func TestAllowKeepsHostFilter(t *testing.T) {
 		t.Fatal("Allow didn't keep the host's filter")
 	}
 }
+
+func TestLocalWalkSurvivesSymlinkCycles(t *testing.T) {
+	c, dir := newLocal(t, afcomputer.LocalOptions{})
+	if err := os.MkdirAll(filepath.Join(dir, "a", "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a", "f.txt"), []byte("needle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{"self": ".", "a/up": "..", "a/empty/loop": "."} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := afcomputer.WithComputer(context.Background(), c)
+	done := make(chan struct{})
+	var grep, glob string
+	var gerr, berr error
+	go func() {
+		defer close(done)
+		grep, gerr = afcomputer.GrepTool(ctx, "needle", "/", "", false)
+		glob, berr = afcomputer.GlobTool(ctx, "**/*.txt", "/")
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the walk didn't end on a symlink cycle")
+	}
+	if gerr != nil || grep != "/a/f.txt:1:needle" {
+		t.Errorf("grep = %q, %v; want the file once", grep, gerr)
+	}
+	if berr != nil || glob != "/a/f.txt" {
+		t.Errorf("glob = %q, %v; want the file once", glob, berr)
+	}
+}
+
+func TestWalkLimitIsReported(t *testing.T) {
+	defer afcomputer.SetWalkLimit(3)()
+	c := afcomputer.Virtual(afvfs.Limits{})
+	ctx := afcomputer.WithComputer(context.Background(), c)
+	for _, name := range []string{"/a.txt", "/b.txt", "/c.txt", "/d.txt", "/e.go"} {
+		if err := c.WriteFile(ctx, name, []byte("x\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := afcomputer.GrepTool(ctx, "needle", "/", "", false); err != nil || !strings.Contains(out, "No matches in the first 3 files; the search stopped there") {
+		t.Errorf("grep past the walk limit = %q, %v", out, err)
+	}
+	if out, err := afcomputer.GlobTool(ctx, "*.go", "/"); err != nil || !strings.Contains(out, "No files match in the first 3 files; the search stopped there") {
+		t.Errorf("glob past the walk limit = %q, %v", out, err)
+	}
+}
+
+func TestGlobAndGrepOnAFilePath(t *testing.T) {
+	c := afcomputer.Virtual(afvfs.Limits{})
+	ctx := afcomputer.WithComputer(context.Background(), c)
+	if err := c.WriteFile(ctx, "/src/a.go", []byte("hello\n")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := afcomputer.GlobTool(ctx, "*.go", "/src/a.go"); err != nil || out != "/src/a.go" {
+		t.Errorf("glob on a file path = %q, %v", out, err)
+	}
+	if out, err := afcomputer.GrepTool(ctx, "hello", "/src/a.go", "**/*.go", false); err != nil || out != "/src/a.go:1:hello" {
+		t.Errorf("grep on a file path with a glob = %q, %v", out, err)
+	}
+}
+
+func TestBashTimeoutOverflow(t *testing.T) {
+	c, _ := newLocal(t, afcomputer.LocalOptions{})
+	ctx := afcomputer.WithComputer(context.Background(), c)
+	if _, err := afcomputer.BashTool(ctx, "true", 1<<40); err == nil || !strings.Contains(err.Error(), "timeout_seconds must be at most") {
+		t.Fatalf("bash with an overflowing timeout = %v", err)
+	}
+}

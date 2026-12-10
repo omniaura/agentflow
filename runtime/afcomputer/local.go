@@ -56,6 +56,11 @@ type LocalComputer struct {
 // own process group, killed whole on timeout, with an environment of PATH,
 // HOME and LANG plus opts.Env and the request's Env.
 //
+// Killing every process a command started relies on process groups, on
+// Unix. On Windows it is a best effort (taskkill /T); on other platforms
+// only the shell is killed, and a process it started may outlive the
+// timeout.
+//
 // The jail covers the file tools and the commands' working directory, not
 // what a command does: it runs as this process's user and can reach
 // anything that user can. Give a Local computer to a model only on a
@@ -234,6 +239,19 @@ func (l *LocalComputer) Stat(ctx context.Context, name string) (afvfs.Info, erro
 	return afvfs.Info{Path: p, Size: st.Size()}, nil
 }
 
+// DirID returns the directory name resolves to on the host, the same for
+// every path naming it.
+func (l *LocalComputer) DirID(ctx context.Context, name string) (string, error) {
+	p, rel, err := l.rel("dirid", name)
+	if err != nil {
+		return "", err
+	}
+	if _, err := l.root.Stat(rel); err != nil {
+		return "", l.pathErr("dirid", p, err)
+	}
+	return filepath.EvalSymlinks(filepath.Join(l.dir, filepath.FromSlash(rel)))
+}
+
 // pathErr reports err on the computer's path p rather than the host's.
 func (l *LocalComputer) pathErr(op, p string, err error) error {
 	var pe *fs.PathError
@@ -290,7 +308,8 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 	res := ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), Duration: time.Since(start)}
 	// Kill what the command left running in its group.
 	_ = killProcessGroup(cmd)
-	if runCtx.Err() != nil && ctx.Err() == nil {
+	// A command that finished as the deadline passed did not time out.
+	if err != nil && runCtx.Err() != nil && ctx.Err() == nil {
 		res.TimedOut = true
 	}
 	var exitErr *exec.ExitError

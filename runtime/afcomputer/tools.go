@@ -32,6 +32,9 @@ const (
 	MaxWalkFiles = 20000
 	// MaxGrepFileBytes skips larger files in grep.
 	MaxGrepFileBytes = 1 << 20
+	// MaxTimeoutSeconds is the largest timeout_seconds bash accepts: a
+	// day, well within time.Duration. A host's Shell may cap it lower.
+	MaxTimeoutSeconds = 24 * 60 * 60
 )
 
 // SkipDirs are the directories grep and glob don't walk into unless the
@@ -181,6 +184,9 @@ func BashTool(ctx context.Context, command string, timeoutSeconds int) (string, 
 	if timeoutSeconds < 0 {
 		return "", errors.New("timeout_seconds must not be negative")
 	}
+	if int64(timeoutSeconds) > MaxTimeoutSeconds {
+		return "", fmt.Errorf("timeout_seconds must be at most %d", MaxTimeoutSeconds)
+	}
 	res, err := sh.Exec(ctx, ExecRequest{Command: command, Timeout: time.Duration(timeoutSeconds) * time.Second})
 	if err != nil {
 		return "", err
@@ -302,13 +308,16 @@ func GrepTool(ctx context.Context, pattern, path, glob string, ignoreCase bool) 
 	if err != nil && !errors.Is(err, errStop) && !errors.Is(err, errWalkFull) {
 		return "", err
 	}
+	if n == 0 && errors.Is(err, errWalkFull) {
+		return fmt.Sprintf("No matches in the first %d files; the search stopped there. Narrow the path or glob.", walkLimit), nil
+	}
 	if n == 0 {
 		return "No matches.", nil
 	}
 	if more {
 		fmt.Fprintf(&b, "... more matches; showing the first %d. Narrow the pattern, path or glob.", MaxGrepMatches)
 	} else if errors.Is(err, errWalkFull) {
-		fmt.Fprintf(&b, "... stopped after %d files. Narrow the path or glob.", MaxWalkFiles)
+		fmt.Fprintf(&b, "... stopped after %d files. Narrow the path or glob.", walkLimit)
 	}
 	return strings.TrimSuffix(b.String(), "\n"), nil
 }
@@ -346,6 +355,9 @@ func GlobTool(ctx context.Context, pattern, path string) (string, error) {
 	if err != nil && !errors.Is(err, errWalkFull) {
 		return "", err
 	}
+	if len(paths) == 0 && errors.Is(err, errWalkFull) {
+		return fmt.Sprintf("No files match in the first %d files; the search stopped there. Narrow the path or pattern.", walkLimit), nil
+	}
 	if len(paths) == 0 {
 		return "No files match.", nil
 	}
@@ -359,10 +371,13 @@ func GlobTool(ctx context.Context, pattern, path string) (string, error) {
 		b.WriteString(p + "\n")
 	}
 	if errors.Is(err, errWalkFull) {
-		fmt.Fprintf(&b, "... stopped after %d files. Narrow the path or pattern.", MaxWalkFiles)
+		fmt.Fprintf(&b, "... stopped after %d files. Narrow the path or pattern.", walkLimit)
 	}
 	return strings.TrimSuffix(b.String(), "\n"), nil
 }
+
+// walkLimit is MaxWalkFiles; tests lower it.
+var walkLimit = MaxWalkFiles
 
 var (
 	errStop     = errors.New("afcomputer: stop")
@@ -378,20 +393,32 @@ func walkFiles(ctx context.Context, c Computer, base string, match *globMatcher,
 		return err
 	}
 	if !st.Dir {
-		if match == nil || match.match(base, path.Base(base)) {
+		// A file matches as it would in its folder.
+		if match == nil || match.match(path.Base(base), path.Base(base)) {
 			return fn(st)
 		}
 		return nil
 	}
 	seen := 0
+	ids, _ := c.(DirIdentifier)
+	visited := map[string]bool{}
 	var walk func(dir string) error
 	walk = func(dir string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if ids != nil {
+			// A directory reached again, such as through a symbolic link
+			// back up the tree, is walked once.
+			id, err := ids.DirID(ctx, dir)
+			if err != nil || visited[id] {
+				return nil
+			}
+			visited[id] = true
+		}
 		entries, err := c.ReadDir(ctx, dir)
-		if errors.Is(err, fs.ErrPermission) {
-			return nil
+		if errors.Is(err, fs.ErrPermission) || errors.Is(err, afvfs.ErrInvalidPath) {
+			return nil // Hidden, or nested past the path limit.
 		}
 		if err != nil {
 			return err
@@ -407,7 +434,7 @@ func walkFiles(ctx context.Context, c Computer, base string, match *globMatcher,
 				}
 				continue
 			}
-			if seen == MaxWalkFiles {
+			if seen == walkLimit {
 				return errWalkFull
 			}
 			seen++

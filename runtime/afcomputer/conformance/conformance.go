@@ -221,7 +221,13 @@ func Run(t *testing.T, newComputer func(t *testing.T) afcomputer.Computer) {
 		}
 	})
 
-	if _, ok := newComputer(t).(afcomputer.Shell); !ok {
+	// Whether the computer has a shell decides the checks below; the
+	// computer made to tell is made in a subtest, so its cleanup runs.
+	hasShell := false
+	t.Run("capabilities", func(t *testing.T) {
+		_, hasShell = newComputer(t).(afcomputer.Shell)
+	})
+	if !hasShell {
 		t.Run("no shell", func(t *testing.T) {
 			ctx, c := setup(t, nil)
 			if _, err := afcomputer.BashTool(ctx, "echo hi", 0); !errors.Is(err, afcomputer.ErrNoShell) {

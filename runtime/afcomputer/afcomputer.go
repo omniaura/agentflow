@@ -86,6 +86,15 @@ func Virtual(limits afvfs.Limits) Computer {
 // Computer.
 type virtual struct{ *afvfs.Memory }
 
+// DirIdentifier is implemented by a computer whose directories can be
+// reached by more than one path, such as through symbolic links: DirID
+// returns the same key for every path naming one directory. grep and glob
+// use it to walk each directory once, so a link back up the tree is not a
+// loop. Local implements it.
+type DirIdentifier interface {
+	DirID(ctx context.Context, name string) (string, error)
+}
+
 type computerKey struct{}
 
 // WithComputer returns ctx carrying c, for the coding tools of a run and
