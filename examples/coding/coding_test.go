@@ -231,3 +231,34 @@ func TestComputerRequired(t *testing.T) {
 		t.Fatalf("Run without a computer = %v", err)
 	}
 }
+
+// TestToolsetOffersBashOnlyOnAShell: a host's own loop gets the toolset's
+// tools for its computer, and bash on one without a shell is refused.
+func TestToolsetOffersBashOnlyOnAShell(t *testing.T) {
+	names := func(specs []afagent.ToolSpec) []string {
+		var out []string
+		for _, s := range specs {
+			out = append(out, s.Name)
+		}
+		return out
+	}
+	virtual := afcomputer.Virtual(afvfs.Limits{})
+	if got := names(CodeToolsToolsetSpecsFor(virtual)); slices.Contains(got, "bash") || len(got) != 6 {
+		t.Fatalf("specs on a virtual computer = %v", got)
+	}
+	local, err := afcomputer.Local(t.TempDir(), afcomputer.LocalOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := names(CodeToolsToolsetSpecsFor(local)); !slices.Contains(got, "bash") {
+		t.Fatalf("specs on a local computer = %v", got)
+	}
+	ctx := afcomputer.WithComputer(context.Background(), virtual)
+	d := &CodeToolsDispatcher{}
+	if _, err := d.Dispatch(ctx, call("t1", "bash", map[string]any{"command": "echo hi"})); err != afcomputer.ErrNoShell {
+		t.Fatalf("bash on a virtual computer = %v, want ErrNoShell", err)
+	}
+	if out, err := d.Dispatch(ctx, call("t2", "write", map[string]any{"path": "/a.txt", "content": "hi"})); err != nil || out != "Wrote 2 bytes to /a.txt." {
+		t.Fatalf("write = %q, %v", out, err)
+	}
+}

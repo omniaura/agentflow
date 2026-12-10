@@ -12,6 +12,94 @@ import (
 	"github.com/omniaura/agentflow/runtime/aftool"
 )
 
+// CodeToolsToolsetSpecs describes the tools of the code_tools toolset to a model.
+var CodeToolsToolsetSpecs = []afagent.ToolSpec{
+	{Name: aftool.Read.Name, Description: aftool.Read.Description, Schema: aftool.Read.Schema},
+	{Name: aftool.Write.Name, Description: aftool.Write.Description, Schema: aftool.Write.Schema},
+	{Name: aftool.Edit.Name, Description: aftool.Edit.Description, Schema: aftool.Edit.Schema},
+	{Name: aftool.Bash.Name, Description: aftool.Bash.Description, Schema: aftool.Bash.Schema},
+	{Name: aftool.Ls.Name, Description: aftool.Ls.Description, Schema: aftool.Ls.Schema},
+	{Name: aftool.Grep.Name, Description: aftool.Grep.Description, Schema: aftool.Grep.Schema},
+	{Name: aftool.Glob.Name, Description: aftool.Glob.Description, Schema: aftool.Glob.Schema},
+}
+
+// CodeToolsToolsetSpecsFor is CodeToolsToolsetSpecs for the computer c: without bash
+// when c is not an afcomputer.Shell, since bash can't run there.
+func CodeToolsToolsetSpecsFor(c afcomputer.Computer) []afagent.ToolSpec {
+	if afcomputer.HasShell(c) {
+		return CodeToolsToolsetSpecs
+	}
+	out := make([]afagent.ToolSpec, 0, len(CodeToolsToolsetSpecs))
+	for _, t := range CodeToolsToolsetSpecs {
+		if t.Name != aftool.Bash.Name {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// CodeToolsToolsetTasks names the tools of the code_tools toolset that run subagent
+// tasks, for afagent.WithWorkspace.
+var CodeToolsToolsetTasks = []string{}
+
+// CodeToolsDispatcher runs the calls of the code_tools toolset:
+//
+// The coding tools, for a host that runs its own model loop on a computer.
+type CodeToolsDispatcher struct {
+}
+
+// Dispatch runs call if it calls a tool of the code_tools toolset: it decodes
+// the arguments with the tool's decoder and runs the tool. Run it from
+// afagent.RunBatch so subagent tasks are numbered and capped as in an
+// agent's loop.
+func (d *CodeToolsDispatcher) Dispatch(ctx context.Context, call afagent.ToolCall) (string, error) {
+	switch call.Name {
+	case aftool.Read.Name:
+		args, err := aftool.Read.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return afcomputer.ReadTool(ctx, args.Path, args.Offset, args.Limit)
+	case aftool.Write.Name:
+		args, err := aftool.Write.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return afcomputer.WriteTool(ctx, args.Path, args.Content)
+	case aftool.Edit.Name:
+		args, err := aftool.Edit.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return afcomputer.EditTool(ctx, args.Path, args.OldString, args.NewString, args.ReplaceAll)
+	case aftool.Bash.Name:
+		args, err := aftool.Bash.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return afcomputer.BashTool(ctx, args.Command, args.TimeoutSeconds)
+	case aftool.Ls.Name:
+		args, err := aftool.Ls.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return afcomputer.LsTool(ctx, args.Path)
+	case aftool.Grep.Name:
+		args, err := aftool.Grep.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return afcomputer.GrepTool(ctx, args.Pattern, args.Path, args.Glob, args.IgnoreCase)
+	case aftool.Glob.Name:
+		args, err := aftool.Glob.Decode(call.Arguments)
+		if err != nil {
+			return "", err
+		}
+		return afcomputer.GlobTool(ctx, args.Pattern, args.Path)
+	}
+	return "", fmt.Errorf("tool %s is not in the code_tools toolset", call.Name)
+}
+
 // CoderAgent is the coder agent.
 //
 // Fixes the bug described in the task on the host's computer.

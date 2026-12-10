@@ -227,7 +227,7 @@ func (l *linter) checkPattern(p *decl.Pattern) {
 func (l *linter) checkToolset(ts *decl.Toolset) {
 	siblings := l.getSiblings()
 	off := ts.Start
-	for _, name := range ts.Tools {
+	for _, name := range ast.ToolNames(l.toolDecls, l.agents, siblings, ts.Tools) {
 		t, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, name)
 		switch {
 		case err != nil:
@@ -273,7 +273,7 @@ func (l *linter) checkAgent(a *decl.Agent) {
 		siblingPatterns = l.getSiblingPatterns()
 	}
 	cycled, subagents := false, false
-	for _, name := range a.Tools {
+	for _, name := range ast.ToolNames(l.toolDecls, l.agents, siblings, a.Tools) {
 		off := l.directiveOffset(a, ".tools")
 		t, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, name)
 		subagents = subagents || sub != nil

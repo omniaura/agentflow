@@ -968,7 +968,7 @@ func (d *Document) agentHover(b *strings.Builder, a *decl.Agent) {
 			siblings = ast.SiblingToolsRead(p, d.readSibling)
 		}
 		var tools, tasks []string
-		for _, name := range a.Tools {
+		for _, name := range ast.ToolNames(f.Tools, f.Agents, siblings, a.Tools) {
 			t, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, name)
 			switch {
 			case err != nil:
@@ -1061,7 +1061,7 @@ func (d *Document) DirectiveHover(pos Position) string {
 		return line[i:j]
 	}()
 	switch {
-	case word == ".computer" && sec == ".agent":
+	case word == ".computer" && sec == ".agent" && strings.HasPrefix(line, ".computer"):
 		return "**.computer**\n\nGives the agent a `Computer afcomputer.Computer` field, the machine its coding tools (`read`, `write`, `edit`, `bash`, `ls`, `grep`, `glob`) run on.\n\n- `.computer`: the host sets `Computer`, such as `afcomputer.Local(dir, opts)` or its own sandbox; a subagent uses its caller's when the host leaves it nil, and `Run` fails without one.\n- `.computer virtual [size [files]]`: an in-memory computer with no shell (`afcomputer.Virtual`) when the host sets none.\n\n`bash` is offered only when the computer is an `afcomputer.Shell`."
 	case !strings.HasPrefix(strings.TrimSpace(line), ".tools") || strings.HasPrefix(word, "."):
 		return ""

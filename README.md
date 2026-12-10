@@ -1091,11 +1091,11 @@ You fix the bug described in the task.
 | `grep` | `pattern` (RE2), `path?`, `glob?`, `ignore_case?` | Matches as `path:line:text`, at most 200. Skips `node_modules`, `.git` and `dist`. |
 | `glob` | `pattern` (`**` works), `path?` | Matching paths, sorted, at most 500. |
 
-A tool the package declares with one of these names wins over the built-in, as with `read_file`. Naming a coding built-in on an agent without `.computer` is lint error AF014.
+A tool the package declares with one of these names wins over the built-in, as with `read_file`, and a tool or agent the package declares as `coding` wins over the shorthand. Naming a coding built-in on an agent without `.computer` is lint error AF014.
 
 **The computer.** The generated agent gets a `Computer afcomputer.Computer` field. A `Computer` is an `afvfs.FS`: read, write, list and stat, with clean absolute paths under the computer's root. A computer that also implements `afcomputer.Shell` runs commands, and `bash` is offered only on one that does: on any other, it is left out of the model's tools, and a call to it anyway is refused as a failed tool result. The `afcomputer` package has two:
 
-- `afcomputer.Local(dir, afcomputer.LocalOptions{})` is a real directory. Its paths are jailed to `dir`: `..` and symbolic links that lead out of it are refused. It runs `bash -lc` in a process group of its own, killed whole on timeout, with only `PATH`, `HOME`, `LANG` and `LocalOptions.Env` in the environment. The jail holds for the file tools and the command's directory, not for what a command does, so give it a model only where you would give that model a shell.
+- `afcomputer.Local(dir, afcomputer.LocalOptions{})` is a real directory. Its paths are jailed to `dir`: `..` and symbolic links that lead out of it are refused. grep and glob walk each directory once, however many links lead to it. It runs `bash -lc` in a process group of its own, killed whole on timeout (on Windows, a best-effort `taskkill /T`; elsewhere off Unix, only the shell), with only `PATH`, `HOME`, `LANG` and `LocalOptions.Env` in the environment. The jail holds for the file tools and the command's directory, not for what a command does, so give it a model only where you would give that model a shell.
 - `afcomputer.Virtual(afvfs.Limits{...})` is in memory, bounded, with no shell.
 
 ```go
@@ -1109,7 +1109,7 @@ res, err := coder.Run(ctx, &Coder{}, afagent.Message{Role: afagent.User, Content
 
 With `.computer`, `Run` fails with a clear error when `Computer` is nil and the run isn't a task of an agent with one. With `.computer virtual [size [files]]`, such as `.computer virtual 16MiB 2048`, the agent makes an `afcomputer.Virtual` with those limits instead, discarded with the run. Any other argument is an error.
 
-**Subagents share the computer.** A subagent that also has `.computer` and whose `Computer` the host leaves nil runs on its caller's, so a reviewer reads what the coder wrote. The run's computer is in its context: `afcomputer.FromContext(ctx)` gives it to a host tool, such as one that builds or deploys what the agent made, and `afcomputer.WithComputer` puts one there for a `.toolset`'s coding tools, which run on the context's computer.
+**Subagents share the computer.** A subagent that also has `.computer` and whose `Computer` the host leaves nil runs on its caller's, so a reviewer reads what the coder wrote. The run's computer is in its context: `afcomputer.FromContext(ctx)` gives it to a host tool, such as one that builds or deploys what the agent made, and `afcomputer.WithComputer` puts one there for a `.toolset`'s coding tools, which run on the context's computer. A toolset with `bash` also gets `<Name>ToolsetSpecsFor(computer)`, its specs without `bash` when the computer has no shell.
 
 **Your own sandbox.** Implement `afcomputer.Computer`, and `afcomputer.Shell` for `bash`, over the host's sandbox API, and run the conformance suite against it, as `Local` and `Virtual` do:
 

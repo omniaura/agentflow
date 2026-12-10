@@ -208,6 +208,19 @@ func FindTool(tools []*decl.Tool, agents []*decl.Agent, siblings []SiblingTool, 
 	return nil, nil, fmt.Errorf("no tool or agent %s in this file or the other .af files of its directory (%s)", name, list)
 }
 
+// ToolNames returns the names an agent's or toolset's .tools lists, with
+// the shorthand coding expanded to the coding built-ins unless the file or
+// its package declares a tool or agent named coding, which wins.
+func ToolNames(tools []*decl.Tool, agents []*decl.Agent, siblings []SiblingTool, names []string) []string {
+	if names == nil {
+		return nil
+	}
+	declared := slices.ContainsFunc(tools, func(t *decl.Tool) bool { return t.Name == decl.CodingShorthand }) ||
+		slices.ContainsFunc(agents, func(a *decl.Agent) bool { return a.Name == decl.CodingShorthand }) ||
+		slices.ContainsFunc(siblings, func(s SiblingTool) bool { return s.Name() == decl.CodingShorthand })
+	return decl.ExpandCoding(names, declared)
+}
+
 // SubagentCycle returns the chain by which agent name calls itself through
 // subagents named in .tools, such as [a b a], or nil. agents are the
 // agents of the package by name: a cycle could delegate without end.

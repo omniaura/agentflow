@@ -664,7 +664,7 @@ func agentTools(f ast.File, a *decl.Agent, siblings []ast.SiblingTool) ([]toolRe
 		return refs, nil
 	}
 	var out []toolRef
-	for _, name := range a.Tools {
+	for _, name := range ast.ToolNames(f.Tools, f.Agents, siblings, a.Tools) {
 		t, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, name)
 		switch {
 		case err != nil:
@@ -797,7 +797,7 @@ func genToolsets(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, impo
 		var refs []toolRef
 		var methods, subs, files, coding []toolRef
 		set := camel(ts.Name)
-		for _, name := range ts.Tools {
+		for _, name := range ast.ToolNames(f.Tools, f.Agents, siblings, ts.Tools) {
 			t, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, name)
 			switch {
 			case err != nil:
@@ -853,6 +853,9 @@ func genToolsets(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, impo
 			fmt.Fprintf(buf, "{Name: %s.Name, Description: %s.Description, Schema: %s.Schema},\n", d, d, d)
 		}
 		buf.WriteString("}\n\n")
+		if slices.ContainsFunc(coding, func(r toolRef) bool { return r.tool.Name == "bash" }) {
+			fmt.Fprintf(buf, "// %sToolsetSpecsFor is %sToolsetSpecs for the computer c: without bash\n// when c is not an afcomputer.Shell, since bash can't run there.\nfunc %sToolsetSpecsFor(c afcomputer.Computer) []afagent.ToolSpec {\nif afcomputer.HasShell(c) {\nreturn %sToolsetSpecs\n}\nout := make([]afagent.ToolSpec, 0, len(%sToolsetSpecs))\nfor _, t := range %sToolsetSpecs {\nif t.Name != aftool.Bash.Name {\nout = append(out, t)\n}\n}\nreturn out\n}\n\n", set, set, set, set, set, set)
+		}
 		fmt.Fprintf(buf, "// %sToolsetTasks names the tools of the %s toolset that run subagent\n// tasks, for afagent.WithWorkspace.\nvar %sToolsetTasks = []string{", set, ts.Name, set)
 		for i, r := range subs {
 			if i > 0 {

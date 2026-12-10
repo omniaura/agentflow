@@ -213,20 +213,35 @@ func TestParseAgentComputer(t *testing.T) {
 }
 
 func TestCodingShorthand(t *testing.T) {
-	src := ".agent a\n.computer\n.tools edit, coding, stage_site\n"
-	a, err := ParseAgent([]byte(src), 0, len(src))
-	if err != nil {
-		t.Fatal(err)
+	for _, tt := range []struct {
+		name, src, want, err string
+		declared             bool
+	}{
+		{"in place", ".agent a\n.tools edit, coding, stage_site\n", "edit,read,write,bash,ls,grep,glob,stage_site", "", false},
+		{"declared coding wins", ".agent a\n.tools coding, read\n", "coding,read", "", true},
+		{"repeat beside the shorthand", ".agent a\n.tools coding, edit, edit\n", "", ".tools lists edit twice", false},
+		{"shorthand twice", ".agent a\n.tools coding, coding\n", "", ".tools lists coding twice", false},
+		{"a later line names a coding built-in", ".agent a\n.tools coding\n.tools read_file, read\n", "write,edit,bash,ls,grep,glob,read_file,read", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, err := ParseAgent([]byte(tt.src), 0, len(tt.src))
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) {
+					t.Fatalf("err = %v, want %q", err, tt.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(ExpandCoding(a.Tools, tt.declared), ","); got != tt.want {
+				t.Fatalf("tools = %s, want %s", got, tt.want)
+			}
+		})
 	}
-	if got := strings.Join(a.Tools, ","); got != "edit,read,write,bash,ls,grep,glob,stage_site" {
-		t.Fatalf("tools = %s", got)
-	}
-	src = ".agent a\n.tools coding, coding\n"
-	if _, err := ParseAgent([]byte(src), 0, len(src)); err == nil || !strings.Contains(err.Error(), "lists coding twice") {
-		t.Fatalf("coding twice: %v", err)
-	}
-	ts, err := ParseToolset([]byte(".toolset t\n.tools coding\n"), 0, len(".toolset t\n.tools coding\n"))
-	if err != nil || len(ts.Tools) != len(CodingBuiltins) {
+	src := ".toolset t\n.tools coding\n.tools read\n"
+	ts, err := ParseToolset([]byte(src), 0, len(src))
+	if err != nil || len(ExpandCoding(ts.Tools, false)) != len(CodingBuiltins) {
 		t.Fatalf("toolset coding = %+v, %v", ts, err)
 	}
 }

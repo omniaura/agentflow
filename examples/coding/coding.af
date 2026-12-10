@@ -24,3 +24,8 @@ Fixes the bug described in the task on the host's computer.
 .maxturns 6
 
 Reviews a change on the coder's computer and says what is wrong with it.
+
+.toolset code_tools
+.tools coding
+
+The coding tools, for a host that runs its own model loop on a computer.

@@ -37,6 +37,21 @@ var CodeToolsToolsetSpecs = []afagent.ToolSpec{
 	{Name: aftool.Bash.Name, Description: aftool.Bash.Description, Schema: aftool.Bash.Schema},
 }
 
+// CodeToolsToolsetSpecsFor is CodeToolsToolsetSpecs for the computer c: without bash
+// when c is not an afcomputer.Shell, since bash can't run there.
+func CodeToolsToolsetSpecsFor(c afcomputer.Computer) []afagent.ToolSpec {
+	if afcomputer.HasShell(c) {
+		return CodeToolsToolsetSpecs
+	}
+	out := make([]afagent.ToolSpec, 0, len(CodeToolsToolsetSpecs))
+	for _, t := range CodeToolsToolsetSpecs {
+		if t.Name != aftool.Bash.Name {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // CodeToolsToolsetTasks names the tools of the code_tools toolset that run subagent
 // tasks, for afagent.WithWorkspace.
 var CodeToolsToolsetTasks = []string{}

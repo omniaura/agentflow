@@ -288,6 +288,7 @@ func TestCodingBuiltinsNeedComputer(t *testing.T) {
 		{"declared tool wins", ".title A\nHi.\n\n.tool read\n.param path The file.\nRead it the host's way.\n\n.agent coder\n.tools read\n", nil},
 		{"unknown computer argument", ".title A\nHi.\n\n.agent coder\n.computer local\n.tools read\n", []string{"AF011"}},
 		{"toolset may list coding tools", ".title A\nHi.\n\n.toolset code\n.tools coding\n", nil},
+		{"declared coding tool wins over the shorthand", ".title A\nHi.\n\n.tool coding\n.param task The task.\nCodes the host's way.\n\n.agent coder\n.tools coding\n", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			diags, err := Lint("coder.af", []byte(tc.src))

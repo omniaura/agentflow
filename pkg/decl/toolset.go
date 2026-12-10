@@ -56,38 +56,39 @@ func ParseToolset(src []byte, start, end int) (*Toolset, error) {
 }
 
 // parseToolNames parses a .tools line's names onto have. The shorthand
-// coding stands, in its place, for every coding built-in; a coding
-// built-in listed besides it is not a repeat.
+// coding stays a name here: ExpandCoding expands it once the package's
+// declarations are known, since a declared tool or agent named coding wins.
 func parseToolNames(list string, have []string, off int) ([]string, error) {
 	names := strings.FieldsFunc(list, func(r rune) bool { return r == ' ' || r == '\t' || r == ',' })
 	if len(names) == 0 {
 		return nil, &Error{Offset: off, Msg: ".tools needs tool names"}
 	}
-	coding := slices.Contains(names, CodingShorthand)
-	seen := false
 	for _, n := range names {
 		if !toolNameRE.MatchString(n) {
 			return nil, &Error{Offset: off, Msg: fmt.Sprintf(".tools: %q is not a tool name", n)}
 		}
-		if n == CodingShorthand {
-			if seen {
-				return nil, &Error{Offset: off, Msg: fmt.Sprintf(".tools lists %s twice", n)}
-			}
-			seen = true
-			for _, c := range CodingBuiltins {
-				if !slices.Contains(have, c) {
-					have = append(have, c)
-				}
-			}
-			continue
-		}
 		if slices.Contains(have, n) {
-			if coding && slices.Contains(CodingBuiltins, n) {
-				continue
-			}
 			return nil, &Error{Offset: off, Msg: fmt.Sprintf(".tools lists %s twice", n)}
 		}
 		have = append(have, n)
 	}
 	return have, nil
+}
+
+// ExpandCoding returns names with the shorthand coding replaced, in its
+// place, by the coding built-ins that names doesn't list itself. When the
+// package declares a tool or agent named coding (declared), the name is
+// that declaration's and is left as it is.
+func ExpandCoding(names []string, declared bool) []string {
+	i := slices.Index(names, CodingShorthand)
+	if i < 0 || declared {
+		return names
+	}
+	out := slices.Clone(names[:i])
+	for _, c := range CodingBuiltins {
+		if !slices.Contains(names, c) {
+			out = append(out, c)
+		}
+	}
+	return append(out, names[i+1:]...)
 }

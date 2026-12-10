@@ -694,6 +694,13 @@ func TestComputerDirectiveAndCodingBuiltins(t *testing.T) {
 	if h := doc.DirectiveHover(at(t, doc, "computer", 0)); !strings.Contains(h, "**.computer**") {
 		t.Fatalf(".computer hover = %q", h)
 	}
+	prose := mustOpenTestDocument(t, ".title A\nHi.\n\n.agent coder\n.computer\nUses .computer to code.\n")
+	if h := prose.DirectiveHover(at(t, prose, ".computer", 1)); h != "" {
+		t.Fatalf(".computer in prose has a hover: %q", h)
+	}
+	for _, pos := range []Position{{Line: 5, Character: 999}, {Line: 99, Character: 0}} {
+		_ = prose.DirectiveHover(pos) // past the end of a line or the document: no panic
+	}
 	if h := doc.DirectiveHover(at(t, doc, "coding", 0)); !strings.Contains(h, "Every coding built-in") {
 		t.Fatalf("coding hover = %q", h)
 	}
