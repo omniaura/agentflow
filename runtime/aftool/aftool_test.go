@@ -204,3 +204,48 @@ func TestBuiltinWorkspaceTools(t *testing.T) {
 		t.Fatalf("Decode = %+v, %v", args, err)
 	}
 }
+
+func TestCodingBuiltins(t *testing.T) {
+	type def struct {
+		name   string
+		schema json.RawMessage
+		shape  aftool.Shape
+	}
+	defs := []def{
+		{aftool.Read.Name, aftool.Read.Schema, aftool.Read.Shape},
+		{aftool.Write.Name, aftool.Write.Schema, aftool.Write.Shape},
+		{aftool.Edit.Name, aftool.Edit.Schema, aftool.Edit.Shape},
+		{aftool.Bash.Name, aftool.Bash.Schema, aftool.Bash.Shape},
+		{aftool.Ls.Name, aftool.Ls.Schema, aftool.Ls.Shape},
+		{aftool.Grep.Name, aftool.Grep.Schema, aftool.Grep.Shape},
+		{aftool.Glob.Name, aftool.Glob.Schema, aftool.Glob.Shape},
+	}
+	for _, d := range defs {
+		var s struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+			Required   []string                   `json:"required"`
+		}
+		if err := json.Unmarshal(d.schema, &s); err != nil {
+			t.Fatalf("%s: invalid schema: %v", d.name, err)
+		}
+		var required []string
+		for _, f := range d.shape.Fields {
+			if _, ok := s.Properties[f.Name]; !ok {
+				t.Errorf("%s: field %s is not in the schema", d.name, f.Name)
+			}
+			if f.Required {
+				required = append(required, f.Name)
+			}
+		}
+		if len(s.Properties) != len(d.shape.Fields) || strings.Join(required, ",") != strings.Join(s.Required, ",") {
+			t.Errorf("%s: schema and shape disagree: %s", d.name, d.schema)
+		}
+	}
+	args, err := aftool.Edit.Decode(`{"path":"a","old_string":"x","new_string":"y","replace_all":true}`)
+	if err != nil || !args.ReplaceAll || args.OldString != "x" {
+		t.Fatalf("Edit.Decode = %+v, %v", args, err)
+	}
+	if _, err := aftool.Bash.Decode(`{"command":"ls","timeout_seconds":"5"}`); err == nil {
+		t.Fatal("Bash.Decode accepted a string timeout")
+	}
+}

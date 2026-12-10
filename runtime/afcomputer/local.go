@@ -1,0 +1,377 @@
+package afcomputer
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/omniaura/agentflow/runtime/afvfs"
+)
+
+// LocalOptions configure a Local computer. Zero fields take the defaults.
+type LocalOptions struct {
+	// Env are environment variables commands get besides the allowlisted
+	// PATH, HOME and LANG of this process. No other variable of this
+	// process reaches them.
+	Env map[string]string
+	// MaxExecTimeout caps a command's timeout; default 10 minutes.
+	MaxExecTimeout time.Duration
+	// MaxOutputBytes caps each of a command's stdout and stderr; default
+	// MaxOutputBytes.
+	MaxOutputBytes int
+	// MaxFileBytes caps a file read or written through the file system;
+	// default 16 MiB.
+	MaxFileBytes int64
+}
+
+// Defaults of a Local computer.
+const (
+	DefaultMaxExecTimeout = 10 * time.Minute
+	DefaultLocalFileBytes = 16 << 20
+)
+
+// LocalComputer is a real directory as a Computer and Shell; see Local.
+type LocalComputer struct {
+	dir  string
+	root *os.Root
+	opts LocalOptions
+	// shell is bash, or sh when bash isn't installed.
+	shell string
+}
+
+// Local returns the directory root as a computer. Its file system is
+// jailed to root: paths climbing with "..", and symbolic links that lead
+// out of root or are absolute, are refused (os.Root). Its shell runs
+// commands with bash -lc (or sh -c) in a directory under root, in their
+// own process group, killed whole on timeout, with an environment of PATH,
+// HOME and LANG plus opts.Env and the request's Env.
+//
+// The jail covers the file tools and the commands' working directory, not
+// what a command does: it runs as this process's user and can reach
+// anything that user can. Give a Local computer to a model only on a
+// machine or container you would give it a shell on.
+func Local(root string, opts LocalOptions) (Computer, error) {
+	dir, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return nil, err
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	if opts.MaxExecTimeout <= 0 {
+		opts.MaxExecTimeout = DefaultMaxExecTimeout
+	}
+	if opts.MaxOutputBytes <= 0 {
+		opts.MaxOutputBytes = MaxOutputBytes
+	}
+	if opts.MaxFileBytes <= 0 {
+		opts.MaxFileBytes = DefaultLocalFileBytes
+	}
+	shell := "bash"
+	if _, err := exec.LookPath("bash"); err != nil {
+		shell = "sh"
+	}
+	return &LocalComputer{dir: dir, root: r, opts: opts, shell: shell}, nil
+}
+
+// Dir returns the computer's root directory on the host.
+func (l *LocalComputer) Dir() string { return l.dir }
+
+// Close releases the root directory.
+func (l *LocalComputer) Close() error { return l.root.Close() }
+
+// rel returns name as a clean absolute path, and as a path relative to the
+// root for os.Root ("." for the root).
+func (l *LocalComputer) rel(op, name string) (string, string, error) {
+	p, err := afvfs.Clean(name)
+	if err != nil {
+		return "", "", &fs.PathError{Op: op, Path: name, Err: err}
+	}
+	if p == "/" {
+		return p, ".", nil
+	}
+	return p, p[1:], nil
+}
+
+func (l *LocalComputer) ReadFile(ctx context.Context, name string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p, rel, err := l.rel("read", name)
+	if err != nil {
+		return nil, err
+	}
+	f, err := l.root.Open(rel)
+	if err != nil {
+		return nil, l.pathErr("read", p, err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, l.pathErr("read", p, err)
+	}
+	if st.IsDir() {
+		return nil, &fs.PathError{Op: "read", Path: p, Err: afvfs.ErrIsDir}
+	}
+	if st.Size() > l.opts.MaxFileBytes {
+		return nil, &fs.PathError{Op: "read", Path: p, Err: fmt.Errorf("%w: %d bytes, the limit is %d", afvfs.ErrTooLarge, st.Size(), l.opts.MaxFileBytes)}
+	}
+	b, err := io.ReadAll(io.LimitReader(f, l.opts.MaxFileBytes+1))
+	if err != nil {
+		return nil, l.pathErr("read", p, err)
+	}
+	if int64(len(b)) > l.opts.MaxFileBytes {
+		return nil, &fs.PathError{Op: "read", Path: p, Err: fmt.Errorf("%w: the limit is %d bytes", afvfs.ErrTooLarge, l.opts.MaxFileBytes)}
+	}
+	return b, nil
+}
+
+func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p, rel, err := l.rel("write", name)
+	if err != nil {
+		return err
+	}
+	if p == "/" {
+		return &fs.PathError{Op: "write", Path: p, Err: afvfs.ErrIsDir}
+	}
+	if int64(len(data)) > l.opts.MaxFileBytes {
+		return &fs.PathError{Op: "write", Path: p, Err: fmt.Errorf("%w: %d bytes, the limit is %d", afvfs.ErrTooLarge, len(data), l.opts.MaxFileBytes)}
+	}
+	if dir := path.Dir(rel); dir != "." {
+		if err := l.root.MkdirAll(dir, 0o755); err != nil {
+			return l.pathErr("write", p, err)
+		}
+	}
+	if st, err := l.root.Stat(rel); err == nil && st.IsDir() {
+		return &fs.PathError{Op: "write", Path: p, Err: afvfs.ErrIsDir}
+	}
+	if err := l.root.WriteFile(rel, data, 0o644); err != nil {
+		return l.pathErr("write", p, err)
+	}
+	return nil
+}
+
+func (l *LocalComputer) ReadDir(ctx context.Context, name string) ([]afvfs.Info, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p, rel, err := l.rel("readdir", name)
+	if err != nil {
+		return nil, err
+	}
+	f, err := l.root.Open(rel)
+	if err != nil {
+		return nil, l.pathErr("readdir", p, err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, l.pathErr("readdir", p, err)
+	}
+	if !st.IsDir() {
+		return nil, &fs.PathError{Op: "readdir", Path: p, Err: afvfs.ErrNotDir}
+	}
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, l.pathErr("readdir", p, err)
+	}
+	out := make([]afvfs.Info, 0, len(entries))
+	for _, e := range entries {
+		cp := path.Join(p, e.Name())
+		info := afvfs.Info{Path: cp}
+		if e.Type()&fs.ModeSymlink != 0 {
+			// Follow it inside the root; one that leads out is listed as
+			// an empty file, which reading refuses.
+			if st, err := l.root.Stat(cp[1:]); err == nil {
+				info.Dir, info.Size = st.IsDir(), st.Size()
+			}
+		} else if e.IsDir() {
+			info.Dir = true
+		} else if fi, err := e.Info(); err == nil {
+			info.Size = fi.Size()
+		}
+		if info.Dir {
+			info.Size = 0
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+func (l *LocalComputer) Stat(ctx context.Context, name string) (afvfs.Info, error) {
+	if err := ctx.Err(); err != nil {
+		return afvfs.Info{}, err
+	}
+	p, rel, err := l.rel("stat", name)
+	if err != nil {
+		return afvfs.Info{}, err
+	}
+	st, err := l.root.Stat(rel)
+	if err != nil {
+		return afvfs.Info{}, l.pathErr("stat", p, err)
+	}
+	if st.IsDir() {
+		return afvfs.Info{Path: p, Dir: true}, nil
+	}
+	return afvfs.Info{Path: p, Size: st.Size()}, nil
+}
+
+// pathErr reports err on the computer's path p rather than the host's.
+func (l *LocalComputer) pathErr(op, p string, err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return &fs.PathError{Op: op, Path: p, Err: pe.Err}
+	}
+	return &fs.PathError{Op: op, Path: p, Err: err}
+}
+
+// Exec runs req.Command with bash -lc (or sh -c) in req.Dir. A command
+// past its timeout is killed with every process in its group.
+func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ExecResult{}, err
+	}
+	p, rel, err := l.rel("exec", req.Dir)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	st, err := l.root.Stat(rel)
+	if err != nil {
+		return ExecResult{}, l.pathErr("exec", p, err)
+	}
+	if !st.IsDir() {
+		return ExecResult{}, &fs.PathError{Op: "exec", Path: p, Err: afvfs.ErrNotDir}
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = DefaultExecTimeout
+	}
+	timeout = min(timeout, l.opts.MaxExecTimeout)
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	flag := "-lc"
+	if l.shell == "sh" {
+		flag = "-c"
+	}
+	cmd := exec.CommandContext(runCtx, l.shell, flag, req.Command)
+	cmd.Dir = filepath.Join(l.dir, filepath.FromSlash(rel))
+	cmd.Env = l.env(req.Env)
+	cmd.Stdin = nil
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+	// A background process that keeps the pipes open doesn't hold the
+	// result past this.
+	cmd.WaitDelay = 2 * time.Second
+	var stdout, stderr tailBuffer
+	stdout.max, stderr.max = l.opts.MaxOutputBytes, l.opts.MaxOutputBytes
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+	start := time.Now()
+	err = cmd.Run()
+	res := ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), Duration: time.Since(start)}
+	// Kill what the command left running in its group.
+	_ = killProcessGroup(cmd)
+	if runCtx.Err() != nil && ctx.Err() == nil {
+		res.TimedOut = true
+	}
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		res.ExitCode = 0
+	case ctx.Err() != nil:
+		return res, ctx.Err()
+	case errors.As(err, &exitErr):
+		res.ExitCode = exitErr.ExitCode()
+		if res.ExitCode < 0 {
+			res.ExitCode = -1
+		}
+	case res.TimedOut:
+		res.ExitCode = -1
+	case errors.Is(err, exec.ErrWaitDelay):
+		// The command exited; only a process it left behind held the pipes.
+		res.ExitCode = cmd.ProcessState.ExitCode()
+	default:
+		return res, err
+	}
+	return res, nil
+}
+
+// env is the allowlisted environment of a command.
+func (l *LocalComputer) env(extra map[string]string) []string {
+	vars := map[string]string{}
+	for _, k := range []string{"PATH", "HOME", "LANG"} {
+		if v, ok := os.LookupEnv(k); ok {
+			vars[k] = v
+		}
+	}
+	for k, v := range l.opts.Env {
+		vars[k] = v
+	}
+	for k, v := range extra {
+		vars[k] = v
+	}
+	keys := make([]string, 0, len(vars))
+	for k := range vars {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = k + "=" + vars[k]
+	}
+	return out
+}
+
+// tailBuffer keeps the last max bytes written to it, and counts them all.
+type tailBuffer struct {
+	mu    sync.Mutex
+	max   int
+	buf   bytes.Buffer
+	total int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.total += len(p)
+	t.buf.Write(p)
+	// Trim once the buffer holds twice the cap, to amortize the copy.
+	if t.buf.Len() > 2*t.max {
+		b := t.buf.Bytes()
+		keep := append([]byte(nil), b[len(b)-t.max:]...)
+		t.buf.Reset()
+		t.buf.Write(keep)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.buf.String()
+	if t.total <= t.max {
+		return s
+	}
+	return truncNote(t.total-t.max, t.total) + tail(s, t.max)
+}
+
+var _ Shell = (*LocalComputer)(nil)

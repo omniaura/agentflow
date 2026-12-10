@@ -1,0 +1,164 @@
+package afcomputer_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/omniaura/agentflow/runtime/afcomputer"
+	"github.com/omniaura/agentflow/runtime/afcomputer/conformance"
+	"github.com/omniaura/agentflow/runtime/afvfs"
+)
+
+func TestVirtualConformance(t *testing.T) {
+	conformance.Run(t, func(t *testing.T) afcomputer.Computer {
+		return afcomputer.Virtual(afvfs.Limits{})
+	})
+}
+
+func newLocal(t *testing.T, opts afcomputer.LocalOptions) (afcomputer.Computer, string) {
+	t.Helper()
+	dir := t.TempDir()
+	c, err := afcomputer.Local(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.(*afcomputer.LocalComputer).Close() })
+	return c, dir
+}
+
+func TestLocalConformance(t *testing.T) {
+	conformance.Run(t, func(t *testing.T) afcomputer.Computer {
+		c, _ := newLocal(t, afcomputer.LocalOptions{})
+		return c
+	})
+}
+
+func TestVirtualIsNotAShell(t *testing.T) {
+	if afcomputer.HasShell(afcomputer.Virtual(afvfs.Limits{})) {
+		t.Fatal("Virtual has a shell")
+	}
+}
+
+func TestLocalRefusesSymlinkEscape(t *testing.T) {
+	c, dir := newLocal(t, afcomputer.LocalOptions{})
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "out")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../"+filepath.Base(outside)+"/secret.txt", filepath.Join(dir, "rel")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "in.txt"), []byte("in"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("in.txt", filepath.Join(dir, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	ctx := afcomputer.WithComputer(context.Background(), c)
+	for _, p := range []string{"/out/secret.txt", "/rel"} {
+		if b, err := c.ReadFile(ctx, p); err == nil {
+			t.Errorf("ReadFile(%s) = %q through a symlink out of the root", p, b)
+		}
+	}
+	if err := c.WriteFile(ctx, "/out/new.txt", []byte("x")); err == nil {
+		t.Error("WriteFile through a symlink out of the root succeeded")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "new.txt")); err == nil {
+		t.Error("a file was written outside the root")
+	}
+	if _, err := c.ReadDir(ctx, "/out"); err == nil {
+		t.Error("ReadDir through a symlink out of the root succeeded")
+	}
+	if _, err := c.(afcomputer.Shell).Exec(ctx, afcomputer.ExecRequest{Command: "pwd", Dir: "/out"}); err == nil {
+		t.Error("Exec in a symlinked directory out of the root succeeded")
+	}
+	// A symlink inside the root works.
+	if b, err := c.ReadFile(ctx, "/link.txt"); err != nil || string(b) != "in" {
+		t.Errorf("ReadFile of a symlink inside the root = %q, %v", b, err)
+	}
+	// grep doesn't follow the escaping link either.
+	if out, err := afcomputer.GrepTool(ctx, "secret", "/", "", false); err != nil || out != "No matches." {
+		t.Errorf("grep = %q, %v", out, err)
+	}
+}
+
+func TestLocalEnvAllowlist(t *testing.T) {
+	t.Setenv("AF_TEST_SECRET", "leaked")
+	c, _ := newLocal(t, afcomputer.LocalOptions{Env: map[string]string{"AF_TEST_OPT": "opt"}})
+	res, err := c.(afcomputer.Shell).Exec(context.Background(), afcomputer.ExecRequest{Command: `printf '%s|%s|%s' "$AF_TEST_SECRET" "$AF_TEST_OPT" "${PATH:+path}"`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stdout != "|opt|path" {
+		t.Fatalf("env = %q, want the secret hidden, the option set and PATH kept", res.Stdout)
+	}
+}
+
+func TestLocalTimeoutCap(t *testing.T) {
+	c, _ := newLocal(t, afcomputer.LocalOptions{MaxExecTimeout: 300 * time.Millisecond})
+	start := time.Now()
+	res, err := c.(afcomputer.Shell).Exec(context.Background(), afcomputer.ExecRequest{Command: "sleep 20", Timeout: time.Hour})
+	if err != nil || !res.TimedOut || time.Since(start) > 10*time.Second {
+		t.Fatalf("Exec past the host's cap = %+v, %v after %s", res, err, time.Since(start))
+	}
+}
+
+func TestLocalTimeoutKillsProcessGroup(t *testing.T) {
+	c, dir := newLocal(t, afcomputer.LocalOptions{})
+	// The grandchild would write the marker after the timeout, unless it
+	// was killed with its group.
+	res, err := c.(afcomputer.Shell).Exec(context.Background(), afcomputer.ExecRequest{
+		Command: "(sleep 1; echo late > marker.txt) & sleep 20",
+		Timeout: 200 * time.Millisecond,
+	})
+	if err != nil || !res.TimedOut {
+		t.Fatalf("Exec = %+v, %v", res, err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(dir, "marker.txt")); err == nil {
+		t.Fatal("a process the command started outlived its timeout")
+	}
+}
+
+func TestLocalCanceledContext(t *testing.T) {
+	c, _ := newLocal(t, afcomputer.LocalOptions{})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	res, err := c.(afcomputer.Shell).Exec(ctx, afcomputer.ExecRequest{Command: "sleep 20"})
+	if err == nil || res.TimedOut {
+		t.Fatalf("Exec with a canceled context = %+v, %v", res, err)
+	}
+}
+
+func TestCapOutput(t *testing.T) {
+	s := strings.Repeat("é", 100) // 200 bytes
+	got := afcomputer.CapOutput(s, 51)
+	if !strings.HasPrefix(got, "[output truncated: the first 149 of 200 bytes were cut") || !strings.HasSuffix(got, strings.Repeat("é", 25)) {
+		t.Fatalf("CapOutput = %q", got)
+	}
+	if afcomputer.CapOutput("short", 0) != "short" {
+		t.Fatal("CapOutput changed a short string")
+	}
+}
+
+func TestToolsWithoutComputer(t *testing.T) {
+	if _, err := afcomputer.ReadTool(context.Background(), "/x", 0, 0); err != afcomputer.ErrNoComputer {
+		t.Fatalf("read without a computer = %v", err)
+	}
+}
+
+func TestAllowKeepsHostFilter(t *testing.T) {
+	c, _ := newLocal(t, afcomputer.LocalOptions{})
+	allow := afcomputer.Allow(c, func(_ context.Context, name string) bool { return name != "write" })
+	ctx := context.Background()
+	if !allow(ctx, "bash") || allow(ctx, "write") || !allow(ctx, "read") {
+		t.Fatal("Allow didn't keep the host's filter")
+	}
+}
