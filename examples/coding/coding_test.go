@@ -342,3 +342,53 @@ func TestVirtualAgentIgnoresARealComputer(t *testing.T) {
 		t.Fatal("a .computer virtual agent wrote to the caller's real computer")
 	}
 }
+
+// TestResumedVirtualTaskKeepsItsFiles: a .computer virtual task, run under
+// a caller with a real computer, resumes on its own virtual computer, with
+// what it wrote before it stopped.
+func TestResumedVirtualTaskKeepsItsFiles(t *testing.T) {
+	local, err := afcomputer.Local(t.TempDir(), afcomputer.LocalOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratchModel := &script{t: t, steps: []step{
+		{calls: []afagent.ToolCall{call("s1", "write", map[string]any{"path": "/notes.md", "content": "draft"})}},
+		{calls: []afagent.ToolCall{call("s2", "read", map[string]any{"path": "/missing.md"})}},
+		{calls: []afagent.ToolCall{call("s3", "read", map[string]any{"path": "/notes.md"})}},
+		{
+			check: func(t *testing.T, req afagent.Request) {
+				if out, isErr := toolResult(req, "s3"); isErr || !strings.Contains(out, "draft") {
+					t.Errorf("read of its notes after resuming = %q (error %v)", out, isErr)
+				}
+			},
+			answer: "noted",
+		},
+	}}
+	scratch := &ScratchAgent{
+		Model:         scratchModel,
+		InterruptTool: func(err error) bool { return errors.Is(err, fs.ErrNotExist) },
+	}
+	coder := &CoderAgent{
+		Model:          &script{t: t, steps: []step{{calls: []afagent.ToolCall{call("c1", "reviewer", map[string]any{"task": "Take notes."})}}}},
+		Computer:       local,
+		Reviewer:       scratch.AsTool(&Reviewer{}), // the scratch agent, as the coder's task
+		ResumableTasks: true,
+	}
+	_, err = coder.Run(context.Background(), &Coder{}, afagent.Message{Role: afagent.User, Content: "notes"})
+	interrupts := afagent.TaskInterrupts(err)
+	if len(interrupts) != 1 {
+		t.Fatalf("Run = %v; want one task interrupt", err)
+	}
+	ti := interrupts[0]
+	if !afcomputer.IsVirtual(ti.Computer) {
+		t.Fatalf("the task's computer is %T; want the virtual one it ran on", ti.Computer)
+	}
+	msgs, err := afagent.Answer(ti.Messages, afagent.Message{ToolCallID: ti.Pending[0].ID, Content: "there is no such file", IsError: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, err := scratch.ResumeTask(context.Background(), ti, msgs)
+	if err != nil || answer.IsError || answer.Content != "noted" {
+		t.Fatalf("ResumeTask = %+v, %v", answer, err)
+	}
+}
