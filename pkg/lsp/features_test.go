@@ -665,3 +665,46 @@ func TestToolSchemaAndToolsetCompletions(t *testing.T) {
 		t.Fatalf("hover:\n%s", hover)
 	}
 }
+
+func TestComputerDirectiveAndCodingBuiltins(t *testing.T) {
+	src := ".title A\nHi.\n\n.agent coder\n.computer virtual 8MiB 64\n.tools coding, read_file\n\nCodes.\n\n.agent other\n.\n"
+	doc := mustOpenTestDocument(t, src)
+	var labels []string
+	for _, it := range doc.GetCompletionItems(Position{Line: 10, Character: 1}) {
+		labels = append(labels, it.Label)
+	}
+	if !slices.Contains(labels, ".computer") {
+		t.Fatalf("agent directive completions lack .computer: %v", labels)
+	}
+	line := ".tools "
+	doc2 := mustOpenTestDocument(t, ".title A\nHi.\n\n.agent coder\n.computer\n"+line+"\n")
+	var names []string
+	for _, it := range doc2.GetCompletionItems(Position{Line: 5, Character: len(line)}) {
+		names = append(names, it.Label)
+	}
+	for _, want := range []string{"coding", "read", "write", "edit", "bash", "ls", "grep", "glob"} {
+		if !slices.Contains(names, want) {
+			t.Errorf(".tools completions lack %s: %v", want, names)
+		}
+	}
+	hover := doc.SectionHover(at(t, doc, "coder", 0))
+	if !strings.Contains(hover, "- computer: in memory (`afcomputer.Virtual`, 8388608 bytes, 64 files, no shell) unless the host sets `Computer`") || !strings.Contains(hover, "`bash` (built-in)") {
+		t.Fatalf("agent hover:\n%s", hover)
+	}
+	if h := doc.DirectiveHover(at(t, doc, "computer", 0)); !strings.Contains(h, "**.computer**") {
+		t.Fatalf(".computer hover = %q", h)
+	}
+	if h := doc.DirectiveHover(at(t, doc, "coding", 0)); !strings.Contains(h, "Every coding built-in") {
+		t.Fatalf("coding hover = %q", h)
+	}
+	if h := doc.DirectiveHover(at(t, doc, "read_file", 0)); !strings.Contains(h, "**read_file** (built-in tool)") {
+		t.Fatalf("read_file hover = %q", h)
+	}
+	if d := doc.Diagnostics(); len(d) != 0 {
+		t.Fatalf("diagnostics = %+v", d)
+	}
+	bad := mustOpenTestDocument(t, ".title A\nHi.\n\n.agent coder\n.tools bash\n")
+	if d := bad.Diagnostics(); len(d) != 1 || d[0].Code == nil || d[0].Code.Value != "AF014" {
+		t.Fatalf("diagnostics without .computer = %+v", d)
+	}
+}

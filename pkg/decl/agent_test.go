@@ -178,3 +178,55 @@ func TestParseAgentWorkspaceAndMaxTasks(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAgentComputer(t *testing.T) {
+	for _, tt := range []struct {
+		name, src string
+		want      Agent
+		err       string
+	}{
+		{"host computer", ".agent a\n.computer\n", Agent{Computer: true}, ""},
+		{"virtual", ".agent a\n.computer virtual\n", Agent{Computer: true, ComputerVirtual: true}, ""},
+		{"virtual with limits", ".agent a\n.computer virtual 8MiB 512\n", Agent{Computer: true, ComputerVirtual: true, ComputerBytes: 8 << 20, ComputerFiles: 512}, ""},
+		{"unknown argument", ".agent a\n.computer local\n", Agent{}, `.computer takes no argument (the host sets Computer) or virtual [size [files]]`},
+		{"bad size", ".agent a\n.computer virtual lots\n", Agent{}, ".computer virtual size must be a positive number of bytes"},
+		{"bad count", ".agent a\n.computer virtual 1MiB 0\n", Agent{}, ".computer virtual file count must be a positive integer"},
+		{"too many", ".agent a\n.computer virtual 1MiB 2 3\n", Agent{}, ".computer virtual takes an optional size and file count"},
+		{"twice", ".agent a\n.computer\n.computer\n", Agent{}, "only one .computer line"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, err := ParseAgent([]byte(tt.src), 0, len(tt.src))
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) {
+					t.Fatalf("err = %v, want %q", err, tt.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.Computer != tt.want.Computer || a.ComputerVirtual != tt.want.ComputerVirtual || a.ComputerBytes != tt.want.ComputerBytes || a.ComputerFiles != tt.want.ComputerFiles {
+				t.Fatalf("got %+v", a)
+			}
+		})
+	}
+}
+
+func TestCodingShorthand(t *testing.T) {
+	src := ".agent a\n.computer\n.tools edit, coding, stage_site\n"
+	a, err := ParseAgent([]byte(src), 0, len(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(a.Tools, ","); got != "edit,read,write,bash,ls,grep,glob,stage_site" {
+		t.Fatalf("tools = %s", got)
+	}
+	src = ".agent a\n.tools coding, coding\n"
+	if _, err := ParseAgent([]byte(src), 0, len(src)); err == nil || !strings.Contains(err.Error(), "lists coding twice") {
+		t.Fatalf("coding twice: %v", err)
+	}
+	ts, err := ParseToolset([]byte(".toolset t\n.tools coding\n"), 0, len(".toolset t\n.tools coding\n"))
+	if err != nil || len(ts.Tools) != len(CodingBuiltins) {
+		t.Fatalf("toolset coding = %+v, %v", ts, err)
+	}
+}

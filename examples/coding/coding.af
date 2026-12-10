@@ -1,0 +1,26 @@
+.title Coder
+
+You fix the bug described in the task. Read the code first, change it with
+edit, and run the tests with bash until they pass. Ask the reviewer to look
+over a change before you answer.
+
+.title Reviewer
+
+You review a change on the computer you share with the coder. Read the
+files the task names and answer with what is wrong, or "looks good".
+
+.agent coder
+.system Coder
+.computer
+.tools coding, reviewer
+.maxturns 20
+
+Fixes the bug described in the task on the host's computer.
+
+.agent reviewer
+.system Reviewer
+.computer
+.tools read, grep, glob, ls
+.maxturns 6
+
+Reviews a change on the coder's computer and says what is wrong with it.

@@ -234,7 +234,7 @@ func (l *linter) checkToolset(ts *decl.Toolset) {
 			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("toolset %s: %v", ts.Name, err))
 		case sub != nil && strings.TrimSpace(sub.Description) == "":
 			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("toolset %s: agent %s needs a description to be called as a tool: the model reads it to know when to call it", ts.Name, sub.Name))
-		case sub == nil && t.Builtin && !slices.Contains(decl.WorkspaceBuiltins, t.Name):
+		case sub == nil && t.Builtin && slices.Contains(decl.MessagingBuiltins, t.Name):
 			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("toolset %s: %s needs an agent's Messenger; a toolset can't list it", ts.Name, t.Name))
 		}
 	}
@@ -275,11 +275,13 @@ func (l *linter) checkAgent(a *decl.Agent) {
 	cycled, subagents := false, false
 	for _, name := range a.Tools {
 		off := l.directiveOffset(a, ".tools")
-		_, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, name)
+		t, sub, err := ast.FindTool(l.toolDecls, l.agents, siblings, name)
 		subagents = subagents || sub != nil
 		switch {
 		case err != nil:
 			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agent %s: %v", a.Name, err))
+		case sub == nil && t.Builtin && !a.Computer && slices.Contains(decl.CodingBuiltins, name):
+			l.add(token.T{Start: off, End: off}, SeverityError, "AF014", fmt.Sprintf("agent %s: %s runs on the agent's computer: add .computer", a.Name, name))
 		case sub != nil && sub.Name == a.Name:
 			l.add(token.T{Start: off, End: off}, SeverityError, "AF011", fmt.Sprintf("agent %s lists itself in .tools", a.Name))
 		case sub != nil && strings.TrimSpace(sub.Description) == "":

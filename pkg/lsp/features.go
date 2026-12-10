@@ -671,14 +671,19 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 		}
 	}
 	// The built-ins, unless the package names something so. A toolset has
-	// no agent Messenger, so it may list only the workspace ones.
-	builtins := []string{"send_message", "list_agents", "read_file", "list_files"}
+	// no agent Messenger, so it may list only the workspace and coding ones.
+	builtins := slices.Concat(decl.MessagingBuiltins, decl.WorkspaceBuiltins, decl.CodingBuiltins)
 	if d.sectionDirectiveAt(off) == ".toolset" {
-		builtins = decl.WorkspaceBuiltins
+		builtins = slices.Concat(decl.WorkspaceBuiltins, decl.CodingBuiltins)
 	}
 	for _, name := range builtins {
-		add(name, decl.Builtins[name].Description, "built-in tool")
+		detail := "built-in tool"
+		if slices.Contains(decl.CodingBuiltins, name) {
+			detail = "built-in coding tool (needs .computer)"
+		}
+		add(name, decl.Builtins[name].Description, detail)
 	}
+	add(decl.CodingShorthand, codingHover, "every coding built-in (needs .computer)")
 	return items
 }
 
@@ -730,10 +735,11 @@ func (d *Document) directiveCompletions(pos Position, beforeCursor []byte) []Com
 		add(".recover", "enable one-shot emergency compaction and provider context-overflow recovery")
 		add(".workspace", "share a bounded workspace with its subagent tasks, each in /tasks/<n>/: .workspace [max_bytes [max_files]] (e.g. 4MiB 256)")
 		add(".maxtasks", "run up to N subagent tasks of a turn at once")
+		add(".computer", "give it a Computer its coding tools (read, write, edit, bash, ls, grep, glob) run on: .computer (the host sets it) or .computer virtual [size [files]]")
 		add(".returns", "the .output its final answer must be (default: text)")
 		add(".serve", "serve it over HTTP: .serve POST /path")
 	case ".toolset":
-		add(".tools", "its tools: tools, agents run as tasks, read_file and list_files")
+		add(".tools", "its tools: tools, agents run as tasks, read_file and list_files, and the coding tools")
 	case ".output":
 		add(".field", "output field: .field name [type] [description]")
 		add(".maxbytes", "cap the output's size")
@@ -999,6 +1005,86 @@ func (d *Document) agentHover(b *strings.Builder, a *decl.Agent) {
 	if a.MaxTasks > 0 {
 		fmt.Fprintf(b, "- at most %d tasks at once\n", a.MaxTasks)
 	}
+	if a.Computer {
+		b.WriteString("- " + computerSummary(a) + "\n")
+	}
+}
+
+// codingHover describes the coding shorthand of .tools.
+const codingHover = "Every coding built-in: `read`, `write`, `edit`, `bash`, `ls`, `grep` and `glob`. They run on the agent's `Computer` (`.computer`); `bash` is offered only when it is an `afcomputer.Shell`. A tool the package declares with one of these names wins."
+
+// computerSummary describes an agent's .computer.
+func computerSummary(a *decl.Agent) string {
+	if !a.ComputerVirtual {
+		return "computer: the host sets `Computer` (or the calling agent's is used); without one, `Run` fails"
+	}
+	limits := "default limits"
+	var parts []string
+	if a.ComputerBytes > 0 {
+		parts = append(parts, fmt.Sprintf("%d bytes", a.ComputerBytes))
+	}
+	if a.ComputerFiles > 0 {
+		parts = append(parts, fmt.Sprintf("%d files", a.ComputerFiles))
+	}
+	if len(parts) > 0 {
+		limits = strings.Join(parts, ", ")
+	}
+	return fmt.Sprintf("computer: in memory (`afcomputer.Virtual`, %s, no shell) unless the host sets `Computer`", limits)
+}
+
+// DirectiveHover describes what is at pos on an agent's or toolset's
+// directive line: a built-in tool or the coding shorthand named in .tools,
+// or the .computer directive.
+func (d *Document) DirectiveHover(pos Position) string {
+	off := d.positionToOffset(pos)
+	sec := d.sectionDirectiveAt(off)
+	if sec != ".agent" && sec != ".toolset" {
+		return ""
+	}
+	start := off
+	for start > 0 && d.Content[start-1] != '\n' {
+		start--
+	}
+	end := lineEnd(d.Content, start, len(d.Content))
+	line := string(d.Content[start:end])
+	word := func() string {
+		i, j := off-start, off-start
+		isName := func(c byte) bool {
+			return c == '_' || c == '-' || c == '.' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+		}
+		for i > 0 && isName(line[i-1]) {
+			i--
+		}
+		for j < len(line) && isName(line[j]) {
+			j++
+		}
+		return line[i:j]
+	}()
+	switch {
+	case word == ".computer" && sec == ".agent":
+		return "**.computer**\n\nGives the agent a `Computer afcomputer.Computer` field, the machine its coding tools (`read`, `write`, `edit`, `bash`, `ls`, `grep`, `glob`) run on.\n\n- `.computer`: the host sets `Computer`, such as `afcomputer.Local(dir, opts)` or its own sandbox; a subagent uses its caller's when the host leaves it nil, and `Run` fails without one.\n- `.computer virtual [size [files]]`: an in-memory computer with no shell (`afcomputer.Virtual`) when the host sets none.\n\n`bash` is offered only when the computer is an `afcomputer.Shell`."
+	case !strings.HasPrefix(strings.TrimSpace(line), ".tools") || strings.HasPrefix(word, "."):
+		return ""
+	case word == decl.CodingShorthand:
+		return "**coding** (built-in shorthand)\n\n" + codingHover
+	}
+	f, err := decl.Parse(d.Content)
+	if err != nil {
+		return ""
+	}
+	var siblings []ast.SiblingTool
+	if p := d.path(); p != "" {
+		siblings = ast.SiblingToolsRead(p, d.readSibling)
+	}
+	t, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, word)
+	if err != nil || sub != nil || !t.Builtin {
+		return ""
+	}
+	md := fmt.Sprintf("**%s** (built-in tool)\n\n%s", t.Name, t.Description)
+	if slices.Contains(decl.CodingBuiltins, t.Name) {
+		md += "\n\nRuns on the agent's `Computer`; the agent needs `.computer`."
+	}
+	return md
 }
 
 // camelName is the Go name generated code gives a section's name.
