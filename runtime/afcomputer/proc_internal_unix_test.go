@@ -38,3 +38,21 @@ func TestOutcomeWaitDelay(t *testing.T) {
 		t.Errorf("killed at the deadline: outcome = %d, %v, %v; want -1, timed out", code, timedOut, err)
 	}
 }
+
+// TestNewFileKeepsTheUmask: a file WriteFile creates gets the process
+// umask, as os.WriteFile would; only a replaced file keeps an exact mode.
+func TestNewFileKeepsTheUmask(t *testing.T) {
+	old := syscall.Umask(0o027)
+	defer syscall.Umask(old)
+	c, dir := newLocalInternal(t)
+	if err := c.WriteFile(t.Context(), "/new.txt", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(dir + "/new.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Mode().Perm(); got != 0o640 {
+		t.Errorf("new file mode = %v, want 0640 under umask 027", got)
+	}
+}

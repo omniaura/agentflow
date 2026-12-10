@@ -179,6 +179,7 @@ func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte)
 		return &fs.PathError{Op: "write", Path: p, Err: afvfs.ErrIsDir}
 	}
 	perm := fs.FileMode(0o644)
+	replacing := false
 	st, err := l.root.Lstat(rel)
 	if err == nil && st.Mode()&fs.ModeSymlink != 0 {
 		// Replace the file the link leads to, inside the root, keeping the
@@ -195,6 +196,8 @@ func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte)
 		st, err = l.root.Lstat(rel)
 	}
 	switch {
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return l.pathErr("write", p, err)
 	case err == nil && !st.Mode().IsRegular():
 		return &fs.PathError{Op: "write", Path: p, Err: ErrNotRegular}
 	case err == nil:
@@ -207,6 +210,7 @@ func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte)
 		}
 		t.Close()
 		perm = st.Mode().Perm()
+		replacing = true
 	}
 	// Write a temporary file beside it and rename it over the file, so a
 	// write that fails leaves the old content as it was.
@@ -230,8 +234,12 @@ func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte)
 			l.root.Remove(tmp)
 		}
 	}()
-	if err := f.Chmod(perm); err != nil { // The umask applied at create.
-		return l.pathErr("write", p, err)
+	// A replacement keeps the old file's exact mode, which the umask
+	// applied at create may have narrowed; a new file keeps the umask.
+	if replacing {
+		if err := f.Chmod(perm); err != nil {
+			return l.pathErr("write", p, err)
+		}
 	}
 	if err := writeData(f, data); err != nil {
 		return l.pathErr("write", p, err)
