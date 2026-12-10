@@ -673,17 +673,19 @@ func (d *Document) toolNameCompletions(off int, beforeCursor []byte) []Completio
 	// The built-ins, unless the package names something so. A toolset has
 	// no agent Messenger, so it may list only the workspace and coding ones.
 	builtins := slices.Concat(decl.MessagingBuiltins, decl.WorkspaceBuiltins, decl.CodingBuiltins)
+	needs := "needs .computer"
 	if d.sectionDirectiveAt(off) == ".toolset" {
 		builtins = slices.Concat(decl.WorkspaceBuiltins, decl.CodingBuiltins)
+		needs = "runs on the context's computer"
 	}
 	for _, name := range builtins {
 		detail := "built-in tool"
 		if slices.Contains(decl.CodingBuiltins, name) {
-			detail = "built-in coding tool (needs .computer)"
+			detail = "built-in coding tool (" + needs + ")"
 		}
 		add(name, decl.Builtins[name].Description, detail)
 	}
-	add(decl.CodingShorthand, codingHover, "every coding built-in (needs .computer)")
+	add(decl.CodingShorthand, codingHover, "every coding built-in ("+needs+")")
 	return items
 }
 
@@ -1011,7 +1013,7 @@ func (d *Document) agentHover(b *strings.Builder, a *decl.Agent) {
 }
 
 // codingHover describes the coding shorthand of .tools.
-const codingHover = "Every coding built-in: `read`, `write`, `edit`, `bash`, `ls`, `grep` and `glob`. They run on the agent's `Computer` (`.computer`); `bash` is offered only when it is an `afcomputer.Shell`. A tool the package declares with one of these names wins."
+const codingHover = "Every coding built-in: `read`, `write`, `edit`, `bash`, `ls`, `grep` and `glob`. They run on an agent's `Computer` (`.computer`), or in a toolset on the context's computer; `bash` is offered only when it is an `afcomputer.Shell`. A tool the package declares with one of these names wins."
 
 // computerSummary describes an agent's .computer.
 func computerSummary(a *decl.Agent) string {
@@ -1063,10 +1065,8 @@ func (d *Document) DirectiveHover(pos Position) string {
 	switch {
 	case word == ".computer" && sec == ".agent" && strings.HasPrefix(line, ".computer"):
 		return "**.computer**\n\nGives the agent a `Computer afcomputer.Computer` field, the machine its coding tools (`read`, `write`, `edit`, `bash`, `ls`, `grep`, `glob`) run on.\n\n- `.computer`: the host sets `Computer`, such as `afcomputer.Local(dir, opts)` or its own sandbox; a subagent uses its caller's when the host leaves it nil, and `Run` fails without one.\n- `.computer virtual [size [files]]`: an in-memory computer with no shell (`afcomputer.Virtual`) when the host sets none.\n\n`bash` is offered only when the computer is an `afcomputer.Shell`."
-	case !strings.HasPrefix(strings.TrimSpace(line), ".tools") || strings.HasPrefix(word, "."):
+	case !hasToolsDirective(line) || strings.HasPrefix(word, "."):
 		return ""
-	case word == decl.CodingShorthand:
-		return "**coding** (built-in shorthand)\n\n" + codingHover
 	}
 	f, err := decl.Parse(d.Content)
 	if err != nil {
@@ -1076,15 +1076,31 @@ func (d *Document) DirectiveHover(pos Position) string {
 	if p := d.path(); p != "" {
 		siblings = ast.SiblingToolsRead(p, d.readSibling)
 	}
+	// Where a toolset's coding tools run.
+	where := "Runs on the agent's `Computer`; the agent needs `.computer`."
+	if sec == ".toolset" {
+		where = "In a toolset it runs on the computer the host puts in the context (`afcomputer.WithComputer`)."
+	}
+	if word == decl.CodingShorthand && len(ast.ToolNames(f.Tools, f.Agents, siblings, []string{word})) > 1 {
+		// Not a declaration named coding: the shorthand.
+		return "**coding** (built-in shorthand)\n\nEvery coding built-in: `read`, `write`, `edit`, `bash`, `ls`, `grep` and `glob`. A tool the package declares with one of these names wins.\n\n" + where
+	}
 	t, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, word)
 	if err != nil || sub != nil || !t.Builtin {
 		return ""
 	}
 	md := fmt.Sprintf("**%s** (built-in tool)\n\n%s", t.Name, t.Description)
 	if slices.Contains(decl.CodingBuiltins, t.Name) {
-		md += "\n\nRuns on the agent's `Computer`; the agent needs `.computer`."
+		md += "\n\n" + where
 	}
 	return md
+}
+
+// hasToolsDirective reports whether line is a .tools directive, not, say,
+// a .toolset header.
+func hasToolsDirective(line string) bool {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(line), ".tools")
+	return ok && (rest == "" || rest[0] == ' ' || rest[0] == '\t')
 }
 
 // camelName is the Go name generated code gives a section's name.

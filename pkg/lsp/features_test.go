@@ -701,6 +701,19 @@ func TestComputerDirectiveAndCodingBuiltins(t *testing.T) {
 	for _, pos := range []Position{{Line: 5, Character: 999}, {Line: 99, Character: 0}} {
 		_ = prose.DirectiveHover(pos) // past the end of a line or the document: no panic
 	}
+	ts := mustOpenTestDocument(t, ".title A\nHi.\n\n.toolset read\n.tools coding, edit\n\nCode tools.\n")
+	if h := ts.DirectiveHover(at(t, ts, "read", 0)); h != "" {
+		t.Errorf("a .toolset header name has a .tools hover: %q", h)
+	}
+	for _, w := range []string{"coding", "edit"} {
+		if h := ts.DirectiveHover(at(t, ts, w, 0)); strings.Contains(h, ".computer") || !strings.Contains(h, "afcomputer.WithComputer") {
+			t.Errorf("toolset hover of %s = %q", w, h)
+		}
+	}
+	declared := mustOpenTestDocument(t, ".title A\nHi.\n\n.tool coding\n.param task The task.\nCodes the host's way.\n\n.agent a\n.tools coding\n")
+	if h := declared.DirectiveHover(at(t, declared, "coding", 1)); h != "" {
+		t.Errorf("a declared tool named coding gets the shorthand hover: %q", h)
+	}
 	if h := doc.DirectiveHover(at(t, doc, "coding", 0)); !strings.Contains(h, "Every coding built-in") {
 		t.Fatalf("coding hover = %q", h)
 	}
