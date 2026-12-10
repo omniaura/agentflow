@@ -7,6 +7,21 @@
 * **agent:** coding agents. `.computer` (or `.computer virtual [size [files]]`) gives an agent a `Computer afcomputer.Computer`, and the Pi-style built-ins `read`, `write`, `edit`, `bash`, `ls`, `grep` and `glob` (all of them: `.tools coding`) run on it. `bash` is offered only when the computer is an `afcomputer.Shell`. Subagents with `.computer` share their caller's computer. New lint error AF014 for a coding built-in without `.computer`; LSP completion and hover for both.
 * **runtime:** `afcomputer`, with `Local` (a directory whose file tools are jailed to it, with a process-group-killed, env-allowlisted, non-login bash that runs as the host user and is not sandboxed) and `Virtual` (in memory), the coding tool funcs generated code calls, and `afcomputer/conformance.Run` for host sandboxes.
 
+## [0.16.0](https://github.com/omniaura/agentflow/compare/v0.15.0...v0.16.0) (2026-12-10)
+
+
+### Features
+
+* coding agents with .computer, afcomputer and coding built-ins ([#203](https://github.com/omniaura/agentflow/issues/203)) ([1635e37](https://github.com/omniaura/agentflow/commit/1635e3775f350f49886716c7e431d6ecdce83372))
+* **pattern:** native tokenizer prompt pattern matching and tool calls ([#201](https://github.com/omniaura/agentflow/issues/201)) ([57be19c](https://github.com/omniaura/agentflow/commit/57be19c714df8ddc5a19dabc3d7396babd05c84e))
+* run subagents as parallel tasks with a shared workspace, per-task tools and resumable approvals ([#196](https://github.com/omniaura/agentflow/issues/196)) ([75b8017](https://github.com/omniaura/agentflow/commit/75b8017995094273d54fc503b37159c20ae7f129))
+* **runtime/afrouter:** standardize generic multi-provider Router[T] with failover, circuit breaker, and event hooks ([#198](https://github.com/omniaura/agentflow/issues/198)) ([928c944](https://github.com/omniaura/agentflow/commit/928c944e130209d9737f4fa73c8e435b24cb7a8c))
+
+
+### Bug Fixes
+
+* **afrouter:** conservative failover default, provider-fault classifier & last-known-good rule retention ([#199](https://github.com/omniaura/agentflow/issues/199)) ([57b3ae2](https://github.com/omniaura/agentflow/commit/57b3ae23249fe83e749d3fb3060a198f21f6aec5))
+
 ## [0.15.0](https://github.com/omniaura/agentflow/compare/v0.14.0...v0.15.0) (2026-11-30)
 
 
