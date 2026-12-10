@@ -178,3 +178,70 @@ func TestParseAgentWorkspaceAndMaxTasks(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAgentComputer(t *testing.T) {
+	for _, tt := range []struct {
+		name, src string
+		want      Agent
+		err       string
+	}{
+		{"host computer", ".agent a\n.computer\n", Agent{Computer: true}, ""},
+		{"virtual", ".agent a\n.computer virtual\n", Agent{Computer: true, ComputerVirtual: true}, ""},
+		{"virtual with limits", ".agent a\n.computer virtual 8MiB 512\n", Agent{Computer: true, ComputerVirtual: true, ComputerBytes: 8 << 20, ComputerFiles: 512}, ""},
+		{"unknown argument", ".agent a\n.computer local\n", Agent{}, `.computer takes no argument (the host sets Computer) or virtual [size [files]]`},
+		{"bad size", ".agent a\n.computer virtual lots\n", Agent{}, ".computer virtual size must be a positive number of bytes"},
+		{"bad count", ".agent a\n.computer virtual 1MiB 0\n", Agent{}, ".computer virtual file count must be a positive integer"},
+		{"too many", ".agent a\n.computer virtual 1MiB 2 3\n", Agent{}, ".computer virtual takes an optional size and file count"},
+		{"twice", ".agent a\n.computer\n.computer\n", Agent{}, "only one .computer line"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, err := ParseAgent([]byte(tt.src), 0, len(tt.src))
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) {
+					t.Fatalf("err = %v, want %q", err, tt.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.Computer != tt.want.Computer || a.ComputerVirtual != tt.want.ComputerVirtual || a.ComputerBytes != tt.want.ComputerBytes || a.ComputerFiles != tt.want.ComputerFiles {
+				t.Fatalf("got %+v", a)
+			}
+		})
+	}
+}
+
+func TestCodingShorthand(t *testing.T) {
+	for _, tt := range []struct {
+		name, src, want, err string
+		declared             bool
+	}{
+		{"in place", ".agent a\n.tools edit, coding, stage_site\n", "edit,read,write,bash,ls,grep,glob,stage_site", "", false},
+		{"declared coding wins", ".agent a\n.tools coding, read\n", "coding,read", "", true},
+		{"repeat beside the shorthand", ".agent a\n.tools coding, edit, edit\n", "", ".tools lists edit twice", false},
+		{"shorthand twice", ".agent a\n.tools coding, coding\n", "", ".tools lists coding twice", false},
+		{"a later line names a coding built-in", ".agent a\n.tools coding\n.tools read_file, read\n", "write,edit,bash,ls,grep,glob,read_file,read", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, err := ParseAgent([]byte(tt.src), 0, len(tt.src))
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) {
+					t.Fatalf("err = %v, want %q", err, tt.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(ExpandCoding(a.Tools, tt.declared), ","); got != tt.want {
+				t.Fatalf("tools = %s, want %s", got, tt.want)
+			}
+		})
+	}
+	src := ".toolset t\n.tools coding\n.tools read\n"
+	ts, err := ParseToolset([]byte(src), 0, len(src))
+	if err != nil || len(ExpandCoding(ts.Tools, false)) != len(CodingBuiltins) {
+		t.Fatalf("toolset coding = %+v, %v", ts, err)
+	}
+}

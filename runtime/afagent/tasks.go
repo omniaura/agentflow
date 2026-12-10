@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/omniaura/agentflow/runtime/afcomputer"
 	"github.com/omniaura/agentflow/runtime/afvfs"
 )
 
@@ -149,7 +150,7 @@ func (e *TaskError) Unwrap() error { return e.Err }
 // calling agent's run, which returns it, so the host can resolve it and
 // resume the task with the subagent's ResumeTask, then the caller.
 // Its exported fields marshal to JSON, so a host can keep it while it
-// waits; Err and Workspace don't.
+// waits; Err, Workspace and Computer don't.
 type TaskInterrupt struct {
 	// Task and Folder are the task's number and folder; 0 and "" in a run
 	// without a workspace.
@@ -193,6 +194,18 @@ type TaskInterrupt struct {
 	// workspace was made for it (an in-memory .workspace) loses it
 	// otherwise.
 	Workspace afvfs.FS `json:"-"`
+	// Computer is the computer the task ran on: its caller's, or its own
+	// (such as a .computer virtual agent's), for resuming it there.
+	Computer afcomputer.Computer `json:"-"`
+}
+
+// taskComputer is the computer a task ran on: the one its run set, or
+// else its caller's.
+func taskComputer(ran afcomputer.Computer, ctx context.Context) afcomputer.Computer {
+	if ran != nil {
+		return ran
+	}
+	return afcomputer.FromContext(ctx)
 }
 
 func (e *TaskInterrupt) Error() string {
@@ -923,7 +936,10 @@ func (s *taskSlot) run(ctx context.Context, sub Subtask, system string, tools []
 	if sub.HideSelected {
 		offered = nil
 	}
-	res, answer, err := sub.Run(ctx, system, offered, messages)
+	// Record the computer the task runs on, its own included (such as a
+	// .computer virtual agent's), to resume it there.
+	runCtx, ranOn := afcomputer.RecordComputer(ctx)
+	res, answer, err := sub.Run(runCtx, system, offered, messages)
 	s.mu.Lock()
 	s.res = res
 	s.mu.Unlock()
@@ -941,7 +957,7 @@ func (s *taskSlot) run(ctx context.Context, sub Subtask, system string, tools []
 			Call: s.call, Text: s.req.Task, Inputs: s.inputs,
 			System: system, Tools: tools,
 			Messages: res.Messages, Pending: pending, Usage: res.Usage,
-			Files: s.files(ctx), Reason: err.Error(), Err: err, Workspace: s.ws, Depth: depthOf(ctx),
+			Files: s.files(ctx), Reason: err.Error(), Err: err, Workspace: s.ws, Computer: taskComputer(ranOn(), ctx), Depth: depthOf(ctx),
 			Used: s.used.snapshot(), Grants: s.grants,
 		}
 	}
@@ -980,6 +996,13 @@ func ResumeSubtask(ctx context.Context, s Subtask, ti *TaskInterrupt, messages [
 	}
 	if len(pending) > 0 {
 		return Message{}, fmt.Errorf("afagent: answer every pending call before resuming the task: %s (%s) has no result", pending[0].ID, pending[0].Name)
+	}
+	// The task resumes on the computer it ran on. A recorder scope of its
+	// own keeps that from reaching the recorder of a task this resume
+	// runs inside.
+	if ti.Computer != nil {
+		ctx, _ = afcomputer.RecordComputer(ctx)
+		ctx = afcomputer.WithComputer(ctx, ti.Computer)
 	}
 	// The task resumes as deep as it ran, so resuming grants no nesting.
 	if ti.Depth-1 > depthOf(ctx) {

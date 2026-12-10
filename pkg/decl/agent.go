@@ -12,7 +12,7 @@ import (
 var AgentDirectives = []string{
 	".system", ".tools", ".patterns", ".maxturns", ".maxcalls", ".returns", ".serve",
 	".loopbreak", ".omittools", ".watchdog", ".compact", ".budget", ".proactive", ".recover",
-	".workspace", ".maxtasks",
+	".workspace", ".maxtasks", ".computer",
 }
 
 // Agent is a parsed .agent section: a tool-calling loop over the file's
@@ -84,6 +84,15 @@ type Agent struct {
 	// MaxTasks, from .maxtasks, is how many subagent tasks of one turn run
 	// at once.
 	MaxTasks int
+	// Computer, from .computer, gives the agent a Computer field: the
+	// machine its coding built-ins (CodingBuiltins) run on. With .computer
+	// virtual [size [files]], ComputerVirtual is set and the agent defaults
+	// to an in-memory computer bounded by ComputerBytes and ComputerFiles
+	// (0 for afvfs's defaults) when the host leaves the field nil.
+	Computer        bool
+	ComputerVirtual bool
+	ComputerBytes   int64
+	ComputerFiles   int
 	// Returns names the .output the final answer must be, or "" for text.
 	Returns string
 	// ServeMethod and ServePath are the HTTP route of .serve, if any.
@@ -121,20 +130,17 @@ func ParseAgent(src []byte, start, end int) (*Agent, error) {
 				a.System = sys
 			}
 		case hasDirective(b, ".tools"):
-			names := strings.FieldsFunc(strings.TrimPrefix(l, ".tools"), func(r rune) bool { return r == ' ' || r == '\t' || r == ',' })
-			if len(names) == 0 {
+			if strings.Trim(strings.TrimPrefix(l, ".tools"), ", \t") == "" {
 				return nil, &Error{Offset: off, Msg: ".tools needs tool names; leave it out to use every tool in the file"}
 			}
-			for _, n := range names {
-				if !toolNameRE.MatchString(n) {
-					return nil, &Error{Offset: off, Msg: fmt.Sprintf(".tools: %q is not a tool name", n)}
-				}
-				for _, prev := range a.Tools {
-					if prev == n {
-						return nil, &Error{Offset: off, Msg: fmt.Sprintf(".tools lists %s twice", n)}
-					}
-				}
-				a.Tools = append(a.Tools, n)
+			names, err := parseToolNames(strings.TrimPrefix(l, ".tools"), a.Tools, off)
+			if err != nil {
+				return nil, err
+			}
+			a.Tools = names
+		case hasDirective(b, ".computer"):
+			if err := a.parseComputer(strings.Fields(strings.TrimPrefix(l, ".computer")), off); err != nil {
+				return nil, err
 			}
 		case hasDirective(b, ".patterns"):
 			names := strings.FieldsFunc(strings.TrimPrefix(l, ".patterns"), func(r rune) bool { return r == ' ' || r == '\t' || r == ',' })
@@ -291,6 +297,40 @@ func ParseAgent(src []byte, start, end int) (*Agent, error) {
 	}
 	a.Description = strings.TrimRight(trimLeadingBlankLines(strings.Join(desc, "\n")), " \t\n")
 	return a, nil
+}
+
+// parseComputer parses the arguments of a .computer line: none, or
+// virtual with an optional size and file count.
+func (a *Agent) parseComputer(fields []string, off int) error {
+	if a.Computer {
+		return &Error{Offset: off, Msg: "only one .computer line"}
+	}
+	a.Computer = true
+	if len(fields) == 0 {
+		return nil
+	}
+	if fields[0] != "virtual" {
+		return &Error{Offset: off, Msg: fmt.Sprintf(".computer takes no argument (the host sets Computer) or virtual [size [files]], such as .computer virtual 16MiB 2048; got %q", strings.Join(fields, " "))}
+	}
+	if len(fields) > 3 {
+		return &Error{Offset: off, Msg: fmt.Sprintf(".computer virtual takes an optional size and file count, such as .computer virtual 16MiB 2048; got %q", strings.Join(fields, " "))}
+	}
+	a.ComputerVirtual = true
+	if len(fields) > 1 {
+		n, err := parseSize(fields[1])
+		if err != nil {
+			return &Error{Offset: off, Msg: fmt.Sprintf(".computer virtual size must be a positive number of bytes, such as 16MiB or 512KiB; got %q", fields[1])}
+		}
+		a.ComputerBytes = n
+	}
+	if len(fields) > 2 {
+		n, err := strconv.Atoi(fields[2])
+		if err != nil || n < 1 {
+			return &Error{Offset: off, Msg: fmt.Sprintf(".computer virtual file count must be a positive integer, got %q", fields[2])}
+		}
+		a.ComputerFiles = n
+	}
+	return nil
 }
 
 // parseSize reads a byte size: a positive integer with an optional KiB or

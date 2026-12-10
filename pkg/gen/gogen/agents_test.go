@@ -74,6 +74,7 @@ func TestGenAgentErrors(t *testing.T) {
 		{"itself", ".title A\nHi.\n\n.agent x\n.tools x\n\nDoes x.\n", "agent x lists itself in .tools"},
 		{"cycle", ".title A\nHi.\n\n.agent x\n.tools y\n\nDoes x.\n\n.agent y\n.tools x\n\nDoes y.\n", "agents call each other in a cycle (x → y → x)"},
 		{"subagent without a description", ".title A\nHi.\n\n.agent x\n.tools y\n\n.agent y\n", "agent y needs a description to be called as a tool"},
+		{"coding built-in without a computer", ".title A\nHi.\n\n.agent x\n.tools read\n", "agent x: read runs on the agent's computer: add .computer"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := genAgentFile(t, tt.src)

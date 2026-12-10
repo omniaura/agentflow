@@ -1,0 +1,9 @@
+.title Writer
+
+You write one page of the site.
+
+.agent page_writer
+.computer virtual
+.tools read, write, edit, ls
+
+Writes one page, given its title and outline.

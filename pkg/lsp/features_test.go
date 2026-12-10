@@ -665,3 +665,76 @@ func TestToolSchemaAndToolsetCompletions(t *testing.T) {
 		t.Fatalf("hover:\n%s", hover)
 	}
 }
+
+func TestComputerDirectiveAndCodingBuiltins(t *testing.T) {
+	src := ".title A\nHi.\n\n.agent coder\n.computer virtual 8MiB 64\n.tools coding, read_file\n\nCodes.\n\n.agent other\n.\n"
+	doc := mustOpenTestDocument(t, src)
+	var labels []string
+	for _, it := range doc.GetCompletionItems(Position{Line: 10, Character: 1}) {
+		labels = append(labels, it.Label)
+	}
+	if !slices.Contains(labels, ".computer") {
+		t.Fatalf("agent directive completions lack .computer: %v", labels)
+	}
+	line := ".tools "
+	doc2 := mustOpenTestDocument(t, ".title A\nHi.\n\n.agent coder\n.computer\n"+line+"\n")
+	var names []string
+	for _, it := range doc2.GetCompletionItems(Position{Line: 5, Character: len(line)}) {
+		names = append(names, it.Label)
+	}
+	for _, want := range []string{"coding", "read", "write", "edit", "bash", "ls", "grep", "glob"} {
+		if !slices.Contains(names, want) {
+			t.Errorf(".tools completions lack %s: %v", want, names)
+		}
+	}
+	hover := doc.SectionHover(at(t, doc, "coder", 0))
+	if !strings.Contains(hover, "- computer: the host's `Computer`, or a virtual caller's, or else in memory (`afcomputer.Virtual`, 8388608 bytes, 64 files, no shell); never a caller's real computer") || !strings.Contains(hover, "`bash` (built-in)") {
+		t.Fatalf("agent hover:\n%s", hover)
+	}
+	if h := doc.DirectiveHover(at(t, doc, "computer", 0)); !strings.Contains(h, "**.computer**") {
+		t.Fatalf(".computer hover = %q", h)
+	}
+	prose := mustOpenTestDocument(t, ".title A\nHi.\n\n.agent coder\n.computer\nUses .computer to code.\n")
+	if h := prose.DirectiveHover(at(t, prose, ".computer", 1)); h != "" {
+		t.Fatalf(".computer in prose has a hover: %q", h)
+	}
+	for _, pos := range []Position{{Line: 5, Character: 999}, {Line: 99, Character: 0}} {
+		_ = prose.DirectiveHover(pos) // past the end of a line or the document: no panic
+	}
+	ts := mustOpenTestDocument(t, ".title A\nHi.\n\n.toolset read\n.tools coding, edit\n\nCode tools.\n")
+	if h := ts.DirectiveHover(at(t, ts, "read", 0)); h != "" {
+		t.Errorf("a .toolset header name has a .tools hover: %q", h)
+	}
+	for _, w := range []string{"coding", "edit"} {
+		if h := ts.DirectiveHover(at(t, ts, w, 0)); strings.Contains(h, ".computer") || !strings.Contains(h, "afcomputer.WithComputer") {
+			t.Errorf("toolset hover of %s = %q", w, h)
+		}
+	}
+	declared := mustOpenTestDocument(t, ".title A\nHi.\n\n.tool coding\n.param task The task.\nCodes the host's way.\n\n.agent a\n.tools coding\n")
+	if h := declared.DirectiveHover(at(t, declared, "coding", 1)); h != "" {
+		t.Errorf("a declared tool named coding gets the shorthand hover: %q", h)
+	}
+	if h := doc.DirectiveHover(at(t, doc, "coding", 0)); !strings.Contains(h, "Every coding built-in") {
+		t.Fatalf("coding hover = %q", h)
+	}
+	if h := doc.DirectiveHover(at(t, doc, "read_file", 0)); !strings.Contains(h, "**read_file** (built-in tool)") {
+		t.Fatalf("read_file hover = %q", h)
+	}
+	if d := doc.Diagnostics(); len(d) != 0 {
+		t.Fatalf("diagnostics = %+v", d)
+	}
+	bad := mustOpenTestDocument(t, ".title A\nHi.\n\n.agent coder\n.tools bash\n")
+	if d := bad.Diagnostics(); len(d) != 1 || d[0].Code == nil || d[0].Code.Value != "AF014" {
+		t.Fatalf("diagnostics without .computer = %+v", d)
+	}
+}
+
+func TestNoShorthandCompletionForADeclaredCoding(t *testing.T) {
+	line := ".tools "
+	doc := mustOpenTestDocument(t, ".title A\nHi.\n\n.agent coding\n.computer\n"+line+"read\n\nCodes.\n")
+	for _, it := range doc.GetCompletionItems(Position{Line: 5, Character: len(line)}) {
+		if it.Label == "coding" {
+			t.Fatalf("the agent named coding is offered the coding shorthand: %+v", it)
+		}
+	}
+}

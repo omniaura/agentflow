@@ -1,0 +1,43 @@
+# Trust boundary: with afcomputer.Local, bash runs commands the model chose,
+# as the host's user, with everything that user can reach. The task and the
+# repository's files can carry prompt injection. For untrusted input, give
+# the agent a sandbox computer, or Local in a dedicated user or container.
+
+.title Coder
+
+You fix the bug described in the task. Read the code first, change it with
+edit, and run the tests with bash until they pass. Ask the reviewer to look
+over a change before you answer.
+
+.title Reviewer
+
+You review a change on the computer you share with the coder. Read the
+files the task names and answer with what is wrong, or "looks good".
+
+.agent coder
+.system Coder
+.computer
+.tools coding, reviewer
+.maxturns 20
+
+Fixes the bug described in the task on the host's computer.
+
+.agent reviewer
+.system Reviewer
+.computer
+.tools read, grep, glob, ls
+.maxturns 6
+
+Reviews a change on the coder's computer and says what is wrong with it.
+
+.agent scratch
+.system Reviewer
+.computer virtual
+.tools read, write, ls
+
+Drafts notes in a scratch space of its own, never on the caller's machine.
+
+.toolset code_tools
+.tools coding
+
+The coding tools, for a host that runs its own model loop on a computer.

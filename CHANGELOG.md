@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+* **agent:** coding agents. `.computer` (or `.computer virtual [size [files]]`) gives an agent a `Computer afcomputer.Computer`, and the Pi-style built-ins `read`, `write`, `edit`, `bash`, `ls`, `grep` and `glob` (all of them: `.tools coding`) run on it. `bash` is offered only when the computer is an `afcomputer.Shell`. Subagents with `.computer` share their caller's computer. New lint error AF014 for a coding built-in without `.computer`; LSP completion and hover for both.
+* **runtime:** `afcomputer`, with `Local` (a directory whose file tools are jailed to it, with a process-group-killed, env-allowlisted, non-login bash that runs as the host user and is not sandboxed) and `Virtual` (in memory), the coding tool funcs generated code calls, and `afcomputer/conformance.Run` for host sandboxes.
+
 ## [0.15.0](https://github.com/omniaura/agentflow/compare/v0.14.0...v0.15.0) (2026-11-30)
 
 

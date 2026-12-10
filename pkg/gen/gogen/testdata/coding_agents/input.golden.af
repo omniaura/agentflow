@@ -1,0 +1,33 @@
+.title Coder
+
+You fix the bug described in the task. Read the code, edit it, and run
+the tests with bash until they pass.
+
+.title Writer
+
+You write one page of the site.
+
+.tool glob
+.param pattern The pattern to match.
+
+Find files the host's own way. A declared tool wins over the built-in.
+
+.agent coder
+.system Coder
+.computer
+.tools coding, page_writer
+.maxturns 20
+
+Fixes bugs on the host's computer.
+
+.agent page_writer
+.system Writer
+.computer virtual 8MiB 512
+.tools read, write, edit, ls
+
+Writes one page, given its title and outline.
+
+.toolset code_tools
+.tools read, edit, bash
+
+The coding tools, for a host that runs its own model loop.

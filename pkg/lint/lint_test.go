@@ -275,3 +275,33 @@ func TestLintToolsets(t *testing.T) {
 		})
 	}
 }
+
+func TestCodingBuiltinsNeedComputer(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+		codes     []string
+	}{
+		{"coding without computer", ".title A\nHi.\n\n.agent coder\n.tools coding\n", []string{"AF014", "AF014", "AF014", "AF014", "AF014", "AF014", "AF014"}},
+		{"bash without computer", ".title A\nHi.\n\n.agent coder\n.tools bash\n", []string{"AF014"}},
+		{"with computer", ".title A\nHi.\n\n.agent coder\n.computer\n.tools coding\n", nil},
+		{"virtual computer", ".title A\nHi.\n\n.agent coder\n.computer virtual 4MiB 64\n.tools read, edit\n", nil},
+		{"declared tool wins", ".title A\nHi.\n\n.tool read\n.param path The file.\nRead it the host's way.\n\n.agent coder\n.tools read\n", nil},
+		{"unknown computer argument", ".title A\nHi.\n\n.agent coder\n.computer local\n.tools read\n", []string{"AF011"}},
+		{"toolset may list coding tools", ".title A\nHi.\n\n.toolset code\n.tools coding\n", nil},
+		{"declared coding tool wins over the shorthand", ".title A\nHi.\n\n.tool coding\n.param task The task.\nCodes the host's way.\n\n.agent coder\n.tools coding\n", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diags, err := Lint("coder.af", []byte(tc.src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var codes []string
+			for _, d := range diags {
+				codes = append(codes, d.Code)
+			}
+			if strings.Join(codes, ",") != strings.Join(tc.codes, ",") {
+				t.Fatalf("codes = %v, want %v: %+v", codes, tc.codes, diags)
+			}
+		})
+	}
+}

@@ -29,6 +29,27 @@ const AfmodelImport = "github.com/omniaura/agentflow/runtime/afmodel"
 // declare .workspace or call read_file or list_files.
 const AfvfsImport = "github.com/omniaura/agentflow/runtime/afvfs"
 
+// AfcomputerImport is the runtime package generated agents import when they
+// declare .computer or call a coding built-in.
+const AfcomputerImport = "github.com/omniaura/agentflow/runtime/afcomputer"
+
+// codingCall is the afcomputer call that runs coding built-in name with
+// its decoded args.
+var codingCall = map[string]string{
+	"read":  "afcomputer.ReadTool(ctx, args.Path, args.Offset, args.Limit)",
+	"write": "afcomputer.WriteTool(ctx, args.Path, args.Content)",
+	"edit":  "afcomputer.EditTool(ctx, args.Path, args.OldString, args.NewString, args.ReplaceAll)",
+	"bash":  "afcomputer.BashTool(ctx, args.Command, args.TimeoutSeconds)",
+	"ls":    "afcomputer.LsTool(ctx, args.Path)",
+	"grep":  "afcomputer.GrepTool(ctx, args.Pattern, args.Path, args.Glob, args.IgnoreCase)",
+	"glob":  "afcomputer.GlobTool(ctx, args.Pattern, args.Path)",
+}
+
+// isCoding reports whether r is a coding built-in.
+func (r toolRef) isCoding() bool {
+	return r.sub == nil && r.tool.Builtin && slices.Contains(decl.CodingBuiltins, r.tool.Name)
+}
+
 // promptName returns the Go type of prompt p in f, as GenFile names it.
 func promptName(f ast.File, p ast.Prompt) string {
 	if p.Title.Kind == coarse.Unset {
@@ -72,9 +93,15 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, siblin
 		name := camel(a.Name)
 
 		var methods, subs []toolRef
-		messaging := false
+		messaging, builtinBash := false, false
 		for i, r := range tools {
 			switch {
+			case r.isCoding():
+				if !a.Computer {
+					return &DeclError{Offset: a.Start, Err: fmt.Errorf("agent %s: %s runs on the agent's computer: add .computer", a.Name, r.tool.Name)}
+				}
+				imports[AftoolImport] = true
+				builtinBash = builtinBash || r.tool.Name == "bash"
 			case r.sub != nil:
 				if a.Workspace {
 					// With a workspace, the model may also give a task
@@ -95,6 +122,13 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, siblin
 		}
 		if a.Workspace {
 			imports[AfvfsImport] = true
+		}
+		if a.Computer {
+			imports[AfcomputerImport] = true
+			imports["errors"] = true
+			if a.ComputerVirtual {
+				imports[AfvfsImport] = true
+			}
 		}
 		if len(methods) > 0 {
 			fmt.Fprintf(buf, "// %sTools runs the tools of the %s agent. Each method gets the call's\n// decoded arguments; its result or error goes back to the model.\n", name, a.Name)
@@ -159,6 +193,15 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, siblin
 		}
 		if a.Workspace {
 			buf.WriteString("// Workspace is the files the run's tools and subagent tasks share; each\n// task gets a folder, /tasks/<n>/. Nil means the workspace of a task this\n// run is for, or else a new in-memory one, discarded with the run.\nWorkspace afvfs.FS\n")
+		}
+		if a.Computer {
+			buf.WriteString("// Computer is the machine the agent's coding tools run on, such as\n// afcomputer.Local or a host's sandbox; bash is offered only when it is an\n// afcomputer.Shell. Nil means the computer of the run this agent is a task\n// of (afcomputer.FromContext)")
+			if a.ComputerVirtual {
+				buf.WriteString(" when that is\n// virtual too, or else a new in-memory one (afcomputer.Virtual),\n// discarded with the run. A caller's real computer is never used.\n")
+			} else {
+				buf.WriteString("; without one, Run fails.\n")
+			}
+			buf.WriteString("Computer afcomputer.Computer\n")
 		}
 		if len(patterns) > 0 {
 			buf.WriteString("// PromptParser overrides the agent's compiled .patterns parser when non-nil.\nPromptParser *afpattern.Parser\n")
@@ -281,7 +324,37 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, siblin
 		if a.OmitTools {
 			omitToolsExpr = "!a.KeepToolsWhenNoToolCalls"
 		}
-		fmt.Fprintf(buf, "catalog, err := afagent.PrepareTools(ctx, %sAgentTools, a.AdditionalTools, a.Allow)\n", name)
+		allowExpr := "a.Allow"
+		if a.Computer {
+			if a.ComputerVirtual {
+				// Asked for isolation: share a caller's computer only when
+				// it is virtual too, never a real machine.
+				buf.WriteString("computer := a.Computer\nif c := afcomputer.FromContext(ctx); computer == nil && afcomputer.IsVirtual(c) {\ncomputer = c\n}\n")
+			} else {
+				buf.WriteString("computer := a.Computer\nif computer == nil {\ncomputer = afcomputer.FromContext(ctx)\n}\n")
+			}
+			if a.ComputerVirtual {
+				limits := ""
+				if a.ComputerBytes > 0 {
+					limits += fmt.Sprintf("MaxTotalBytes: %d", a.ComputerBytes)
+				}
+				if a.ComputerFiles > 0 {
+					if limits != "" {
+						limits += ", "
+					}
+					limits += fmt.Sprintf("MaxFiles: %d", a.ComputerFiles)
+				}
+				fmt.Fprintf(buf, "if computer == nil {\ncomputer = afcomputer.Virtual(afvfs.Limits{%s})\n}\n", limits)
+			} else {
+				fmt.Fprintf(buf, "if computer == nil {\nreturn %s{}, errors.New(%q)\n}\n", result, "the "+a.Name+" agent needs a computer (.computer): set its Computer field, such as to afcomputer.Local(dir, afcomputer.LocalOptions{})")
+			}
+			buf.WriteString("ctx = afcomputer.WithComputer(ctx, computer)\n")
+			if builtinBash {
+				// bash runs only on a computer with a shell.
+				allowExpr = "afcomputer.Allow(computer, a.Allow)"
+			}
+		}
+		fmt.Fprintf(buf, "catalog, err := afagent.PrepareTools(ctx, %sAgentTools, a.AdditionalTools, %s)\n", name, allowExpr)
 		if returns == nil {
 			buf.WriteString("if err != nil { return afagent.Result{}, err }\n")
 		} else {
@@ -375,6 +448,10 @@ func genAgents(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, siblin
 				}
 				if r.sub == nil && r.tool.Builtin && r.tool.Name == "list_files" {
 					buf.WriteString("return afvfs.ListTool(ctx, args.Path)\n")
+					continue
+				}
+				if r.isCoding() {
+					buf.WriteString("return " + codingCall[r.tool.Name] + "\n")
 					continue
 				}
 				if r.sub == nil && r.tool.Builtin {
@@ -593,7 +670,7 @@ func agentTools(f ast.File, a *decl.Agent, siblings []ast.SiblingTool) ([]toolRe
 		return refs, nil
 	}
 	var out []toolRef
-	for _, name := range a.Tools {
+	for _, name := range ast.ToolNames(f.Tools, f.Agents, siblings, a.Tools) {
 		t, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, name)
 		switch {
 		case err != nil:
@@ -718,14 +795,15 @@ func genAgentServer(buf *bytes.Buffer, a *decl.Agent, name, system string, retur
 // <Name>Toolset interface with a method per declared tool, and
 // <Name>Dispatcher, whose Dispatch decodes a call's arguments and runs it:
 // a declared tool's method, a subagent as a task (afagent.DispatchTask), or
-// read_file and list_files on the context's workspace. A toolset of
+// read_file and list_files on the context's workspace, or a coding
+// built-in on the context's computer (afcomputer.WithComputer). A toolset of
 // declared tools only also gets Dispatch<Name>(ctx, tools, call).
 func genToolsets(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, imports map[string]bool) error {
 	for _, ts := range f.Toolsets {
 		var refs []toolRef
-		var methods, subs, files []toolRef
+		var methods, subs, files, coding []toolRef
 		set := camel(ts.Name)
-		for _, name := range ts.Tools {
+		for _, name := range ast.ToolNames(f.Tools, f.Agents, siblings, ts.Tools) {
 			t, sub, err := ast.FindTool(f.Tools, f.Agents, siblings, name)
 			switch {
 			case err != nil:
@@ -738,6 +816,9 @@ func genToolsets(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, impo
 			case t.Builtin && slices.Contains(decl.WorkspaceBuiltins, t.Name):
 				r := toolRef{tool: t}
 				refs, files = append(refs, r), append(files, r)
+			case t.Builtin && slices.Contains(decl.CodingBuiltins, t.Name):
+				r := toolRef{tool: t}
+				refs, coding = append(refs, r), append(coding, r)
 			case t.Builtin:
 				return &DeclError{Offset: ts.Start, Err: fmt.Errorf("toolset %s: %s needs an agent's Messenger; a toolset can't list it", ts.Name, t.Name)}
 			default:
@@ -748,8 +829,11 @@ func genToolsets(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, impo
 		imports["context"] = true
 		imports["fmt"] = true
 		imports[AfagentImport] = true
-		if len(subs) > 0 || len(files) > 0 {
+		if len(subs) > 0 || len(files) > 0 || len(coding) > 0 {
 			imports[AftoolImport] = true
+		}
+		if len(coding) > 0 {
+			imports[AfcomputerImport] = true
 		}
 		if len(files) > 0 {
 			imports[AfvfsImport] = true
@@ -775,6 +859,9 @@ func genToolsets(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, impo
 			fmt.Fprintf(buf, "{Name: %s.Name, Description: %s.Description, Schema: %s.Schema},\n", d, d, d)
 		}
 		buf.WriteString("}\n\n")
+		if slices.ContainsFunc(coding, func(r toolRef) bool { return r.tool.Name == "bash" }) {
+			fmt.Fprintf(buf, "// %sToolsetSpecsFor is %sToolsetSpecs for the computer c: without bash\n// when c is not an afcomputer.Shell, since bash can't run there.\nfunc %sToolsetSpecsFor(c afcomputer.Computer) []afagent.ToolSpec {\nif afcomputer.HasShell(c) {\nreturn %sToolsetSpecs\n}\nout := make([]afagent.ToolSpec, 0, len(%sToolsetSpecs))\nfor _, t := range %sToolsetSpecs {\nif t.Name != aftool.Bash.Name {\nout = append(out, t)\n}\n}\nreturn out\n}\n\n", set, set, set, set, set, set)
+		}
 		fmt.Fprintf(buf, "// %sToolsetTasks names the tools of the %s toolset that run subagent\n// tasks, for afagent.WithWorkspace.\nvar %sToolsetTasks = []string{", set, ts.Name, set)
 		for i, r := range subs {
 			if i > 0 {
@@ -823,6 +910,8 @@ func genToolsets(buf *bytes.Buffer, f ast.File, siblings []ast.SiblingTool, impo
 				buf.WriteString("return afvfs.ReadTool(ctx, args.Path, args.Offset, args.Limit)\n")
 			case r.tool.Builtin && r.tool.Name == "list_files":
 				buf.WriteString("return afvfs.ListTool(ctx, args.Path)\n")
+			case r.isCoding():
+				buf.WriteString("return " + codingCall[r.tool.Name] + "\n")
 			default:
 				fmt.Fprintf(buf, "if d.Tools == nil {\nreturn \"\", fmt.Errorf(\"the %s toolset's tools are not set up\")\n}\nreturn d.Tools.%s(ctx, args)\n", ts.Name, camel(r.tool.Name))
 			}

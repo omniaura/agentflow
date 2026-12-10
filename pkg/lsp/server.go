@@ -471,6 +471,10 @@ func textDocumentHover(context *glsp.Context, params *protocol.HoverParams) (*pr
 		return result, nil
 	}
 
+	if md := doc.DirectiveHover(pos); md != "" {
+		return &protocol.Hover{Contents: protocol.MarkupContent{Kind: protocol.MarkupKindMarkdown, Value: md}}, nil
+	}
+
 	if md := doc.SectionHover(pos); md != "" {
 		return &protocol.Hover{Contents: protocol.MarkupContent{Kind: protocol.MarkupKindMarkdown, Value: md}}, nil
 	}

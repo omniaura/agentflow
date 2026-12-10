@@ -22,6 +22,7 @@ A powerful template engine for AI prompt engineering with type-safe variable int
   - [Structured Outputs](#structured-outputs)
   - [Agents](#agents)
   - [Subagent tasks and the workspace](#subagent-tasks-and-the-workspace)
+  - [Coding agents and computers](#coding-agents-and-computers)
 - [Examples](#examples)
   - [Basic Variables](#basic-variables)
   - [Typed Variables](#typed-variables)
@@ -968,7 +969,7 @@ To stop sibling tasks too, rather than let them spend turns on calls the host re
 - its rendered `System` prompt and selected `Tools`
 - the run's `Workspace`
 
-It marshals to JSON, except for `Err` and `Workspace`, so the host can keep it while the user decides. The provider never sees an unanswered call; resuming takes these steps:
+It marshals to JSON, except for `Err`, `Workspace` and `Computer` (the computer the task inherited, restored on resume when the context carries none), so the host can keep it while the user decides. The provider never sees an unanswered call; resuming takes these steps:
 
 ```go
 res, err := orchestrator.Run(ctx, &Orchestrator{}, msg)
@@ -1063,6 +1064,68 @@ res := afagent.RunBatch(ctx, afagent.Batch{
 ```
 
 `afagent.WithCall` gives a call its place in the batch for hosts that dispatch calls one at a time. `afagent.DispatchTask`, `RunSubtask` and `ResumeSubtask` are what generated agents call, for wiring tasks by hand.
+
+### Coding agents and computers
+
+A coding agent reads, edits and runs code on a machine: a real directory, a container, or a sandbox the host rents. `.computer` gives an agent that machine, and the coding built-ins give the model Pi-style tools to work on it.
+
+```af
+.title Coder
+You fix the bug described in the task.
+
+.agent coder
+.computer
+.tools coding
+.maxturns 20
+```
+
+`coding` in `.tools` names every coding built-in. Name them one at a time to offer fewer, such as `.tools read, grep, glob, ls` for a reviewer that only looks:
+
+| Tool | Arguments | What it does |
+| --- | --- | --- |
+| `read` | `path`, `offset?` (1-based line), `limit?` (lines, default and most 2000) | The file's lines, numbered like `cat -n`, marked as data, not instructions, at most 64 KiB per read; it says where to read on. Lines over 2000 bytes are cut. |
+| `write` | `path`, `content` | Creates or replaces the file, and its folders. On `Local` the replacement is atomic (a temporary file renamed over it, through a link to its target), refuses a file this process may not write, and keeps the file's mode but not its owner. |
+| `edit` | `path`, `old_string`, `new_string`, `replace_all?` | Replaces exact text. It fails when `old_string` is missing, matches more than once without `replace_all`, or equals `new_string`, and leaves the file as it was. |
+| `bash` | `command`, `timeout_seconds?` (default 120) | Runs the command in the computer's root. Returns the exit code, stdout and stderr, each cut to its last 32 KiB with a note. A failing command is a result, not a tool error. |
+| `ls` | `path?` | The folder's entries, folders ending in `/`, files with their sizes. |
+| `grep` | `pattern` (RE2), `path?`, `glob?`, `ignore_case?` | Matches as `path:line:text`, at most 200, marked as data, not instructions, like `read`. Skips `node_modules`, `.git`, `dist`, binary files and files over 1 MiB, so "No matches." covers only the files it searched. |
+| `glob` | `pattern` (`**` works), `path?` | Matching paths, sorted, at most 500. |
+
+A tool the package declares with one of these names wins over the built-in, as with `read_file`, and a tool or agent the package declares as `coding` wins over the shorthand. Naming a coding built-in on an agent without `.computer` is lint error AF014.
+
+**The computer.** The generated agent gets a `Computer afcomputer.Computer` field. A `Computer` is an `afvfs.FS`: read, write, list and stat, with clean absolute paths under the computer's root. A computer that also implements `afcomputer.Shell` runs commands, and `bash` is offered only on one that does: on any other, it is left out of the model's tools, and a call to it anyway is refused as a failed tool result. The `afcomputer` package has two:
+
+- `afcomputer.Local(dir, afcomputer.LocalOptions{})` is a real directory. Its paths are jailed to `dir`: `..` and symbolic links that lead out of it are refused. grep and glob walk each directory once, however many links lead to it. It runs `bash --noprofile --norc -c` (no login shell, so no profile of the host's is read) in a process group of its own, killed whole on timeout (off Unix, only the shell is killed, through its process handle, so a process it started may outlive the timeout). The environment is `PATH`, `LANG`, `HOME` set to the root, and `LocalOptions.Env`, which may set `HOME` itself. On Windows it also keeps `SystemRoot`, `SystemDrive`, `ComSpec`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA`, which Windows programs need. The jail holds for the file tools and the command's directory, not for what a command does.
+- `afcomputer.Virtual(afvfs.Limits{...})` is in memory, bounded, with no shell.
+
+> **Warning:** on `Local`, `bash` runs commands the model chose as the host's user, with everything that user can reach: files, credentials, the network. The task and the files the agent reads can carry prompt injection. For untrusted input, give the agent a sandbox computer (implement `afcomputer.Computer` over it), or run `Local` as a dedicated user or in a container.
+
+```go
+computer, err := afcomputer.Local(repoDir, afcomputer.LocalOptions{MaxExecTimeout: 5 * time.Minute})
+if err != nil {
+	return err
+}
+coder := &CoderAgent{Model: model, Computer: computer}
+res, err := coder.Run(ctx, &Coder{}, afagent.Message{Role: afagent.User, Content: issue})
+```
+
+With `.computer`, `Run` fails with a clear error when `Computer` is nil and the run isn't a task of an agent with one. With `.computer virtual [size [files]]`, such as `.computer virtual 16MiB 2048`, the agent makes an `afcomputer.Virtual` with those limits instead, discarded with the run. A virtual agent asked for isolation, so it never runs on a caller's real computer: it shares a caller's only when that is virtual too (`afcomputer.IsVirtual`). Any other argument is an error.
+
+**Subagents share the computer.** A subagent that also has `.computer` and whose `Computer` the host leaves nil runs on its caller's, so a reviewer reads what the coder wrote. The run's computer is in its context: `afcomputer.FromContext(ctx)` gives it to a host tool, such as one that builds or deploys what the agent made, and `afcomputer.WithComputer` puts one there for a `.toolset`'s coding tools, which run on the context's computer. A toolset with `bash` also gets `<Name>ToolsetSpecsFor(computer)`, its specs without `bash` when the computer has no shell.
+
+**Your own sandbox.** Implement `afcomputer.Computer`, and `afcomputer.Shell` for `bash`, over the host's sandbox API, and run the conformance suite against it, as `Local` and `Virtual` do:
+
+```go
+func TestSandboxComputer(t *testing.T) {
+	conformance.Run(t, func(t *testing.T) afcomputer.Computer {
+		return newSandboxComputer(t) // an empty computer per call
+	})
+}
+```
+
+It checks reading, writing, listing and stat, the edit rules, grep and glob, exit codes, timeouts, output truncation and refused path escapes. Fill `ExecResult` with `afcomputer.CutOutput(output, max)`: it returns the kept tail for `Stdout` and the bytes cut before it for `StdoutCut` (and the same for stderr). Don't put a truncation note in the text; `bash` writes it from the count. `afcomputer.CapOutput` is for display only.
+
+[examples/coding](examples/coding) drives a coder and a reviewer through read, edit and bash on a temporary directory with a scripted model.
 
 ### Retries, fallback and metering
 
@@ -1344,7 +1407,7 @@ Editor features:
   - a `.title` or `.tool` to the Go code generated for it
   - a `.route` query to the sqlc method that runs it
 - rename for variable path segments and loop aliases
-- hover for variables, operators, `.tool` parameters, and `.route` bindings. A route's hover shows where each query argument comes from: path, caller, body or query string.
+- hover for variables, operators, `.tool` parameters, `.route` bindings, `.computer`, and the built-in tools an agent's `.tools` names. A route's hover shows where each query argument comes from: path, caller, body or query string.
 - completion for directives (aware of the `.tool` or `.route` section you're in), variables, types, `.param` types and operators
 - document symbols for prompts, variables, tools with their parameters, and routes
 - semantic tokens
@@ -1396,7 +1459,7 @@ A second skill, `agentflow-migrate`, is installed alongside it. It walks a codin
 
 ## Ejecting the Runtime
 
-Code generated for `.tool`, `.route` and `.agent` imports small runtime packages, `aftool`, `afhttp`, `afagent` and `afvfs`, from `github.com/omniaura/agentflow/runtime`. Like shadcn/ui, you can pop them out into your own repository and own them:
+Code generated for `.tool`, `.route` and `.agent` imports small runtime packages, `aftool`, `afhttp`, `afagent`, `afvfs` and `afcomputer`, from `github.com/omniaura/agentflow/runtime`. Like shadcn/ui, you can pop them out into your own repository and own them:
 
     go tool af eject          # or: af eject aftool
     go tool af gen prompts ./...

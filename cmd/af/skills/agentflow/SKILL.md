@@ -206,6 +206,13 @@ Answers customer questions about their orders.
   it with a `task` string; set the generated field (`Tracker`) to `(&TrackerAgent{...}).AsTool(system)`.
   The subagent sees only the task, so its description should say what to put in one. Don't
   hand-write a "spawn_sub_agent" tool and its dispatch.
+- Coding agents: `.computer` on the agent and `coding` (or some of `read, write, edit, bash, ls,
+  grep, glob`) in its `.tools`. Set `Computer` to `afcomputer.Local(dir, opts)` or a host sandbox
+  that implements `afcomputer.Computer` (and `afcomputer.Shell` for bash; test it with
+  `afcomputer/conformance.Run`). `.computer virtual` defaults to an in-memory one. Don't hand-write
+  file or shell tools for a coding agent. `Local` does not sandbox commands: bash runs what the
+  model chose as the host user, and task or repository text can carry prompt injection. For
+  untrusted input use a sandbox computer, or `Local` as a dedicated user or in a container.
 - Parallel subagent tasks with shared files: `.workspace [size [files]]` and `.maxtasks n` on the
   orchestrator, plus the built-ins `read_file` and `list_files` in its `.tools`. Each task gets
   `/tasks/<n>/` (task.md, result.md, its files) and the orchestrator a JSON envelope (status,
