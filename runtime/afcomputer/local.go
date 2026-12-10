@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path"
@@ -179,21 +180,48 @@ func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte)
 	}
 	perm := fs.FileMode(0o644)
 	st, err := l.root.Lstat(rel)
+	if err == nil && st.Mode()&fs.ModeSymlink != 0 {
+		// Replace the file the link leads to, inside the root, keeping the
+		// link. A dangling link has no content to lose: write through it.
+		host, lerr := filepath.EvalSymlinks(filepath.Join(l.dir, filepath.FromSlash(rel)))
+		if lerr != nil {
+			return l.writeInPlace(p, rel, data)
+		}
+		r, rerr := filepath.Rel(l.dir, host)
+		if rerr != nil || !filepath.IsLocal(r) {
+			return &fs.PathError{Op: "write", Path: p, Err: fs.ErrPermission}
+		}
+		rel = filepath.ToSlash(r)
+		st, err = l.root.Lstat(rel)
+	}
 	switch {
-	case err == nil && st.Mode()&fs.ModeSymlink != 0:
-		// A link inside the root is written through, in place.
-		return l.writeInPlace(p, rel, data)
 	case err == nil && !st.Mode().IsRegular():
 		return &fs.PathError{Op: "write", Path: p, Err: ErrNotRegular}
 	case err == nil:
+		// Only a file this process may write is replaced, as an in-place
+		// write would require; the replacement keeps its mode (not its
+		// owner, which only the file's owner keeps).
+		t, _, oerr := l.open("write", p, rel, os.O_WRONLY)
+		if oerr != nil {
+			return oerr
+		}
+		t.Close()
 		perm = st.Mode().Perm()
 	}
 	// Write a temporary file beside it and rename it over the file, so a
 	// write that fails leaves the old content as it was.
-	tmp := path.Join(path.Dir(rel), fmt.Sprintf(".%s.af-%d.tmp", path.Base(rel), tmpSeq.Add(1)))
-	f, err := l.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-	if err != nil {
-		return l.pathErr("write", p, err)
+	var f *os.File
+	var tmp string
+	for try := 0; ; try++ {
+		tmp = path.Join(path.Dir(rel), fmt.Sprintf(".%s.af-%016x.tmp", path.Base(rel), rand.Uint64()))
+		f, err = l.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, fs.ErrExist) && try < 100 {
+			continue // A stale one, left by a crash: pick another name.
+		}
+		if err != nil {
+			return l.pathErr("write", p, err)
+		}
+		break
 	}
 	done := false
 	defer func() {
@@ -202,6 +230,9 @@ func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte)
 			l.root.Remove(tmp)
 		}
 	}()
+	if err := f.Chmod(perm); err != nil { // The umask applied at create.
+		return l.pathErr("write", p, err)
+	}
 	if err := writeData(f, data); err != nil {
 		return l.pathErr("write", p, err)
 	}
@@ -218,16 +249,14 @@ func (l *LocalComputer) WriteFile(ctx context.Context, name string, data []byte)
 	return nil
 }
 
-// tmpSeq names WriteFile's temporary files apart.
-var tmpSeq atomic.Int64
-
 // writeData writes data to f; tests make it fail.
 var writeData = func(f *os.File, data []byte) error {
 	_, err := f.Write(data)
 	return err
 }
 
-// writeInPlace writes data over the file rel names, through a link.
+// writeInPlace writes data over the file rel names, through a dangling
+// link.
 func (l *LocalComputer) writeInPlace(p, rel string, data []byte) error {
 	f, st, err := l.open("write", p, rel, os.O_WRONLY|os.O_CREATE)
 	if err != nil {
@@ -411,10 +440,12 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 	cmd.Env = l.env(req.Env)
 	cmd.Stdin = nil
 	setProcessGroup(cmd)
-	var canceled atomic.Bool
+	// killed: the deadline's kill reached a running process.
+	var killed atomic.Bool
 	cmd.Cancel = func() error {
-		canceled.Store(true)
-		return killProcessGroup(cmd)
+		err := killProcessGroup(cmd)
+		killed.Store(err == nil)
+		return err
 	}
 	// A background process that keeps the pipes open doesn't hold the
 	// result past this.
@@ -431,7 +462,7 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 	if err != nil && ctx.Err() != nil {
 		return res, ctx.Err()
 	}
-	deadline := runCtx.Err() != nil && canceled.Load()
+	deadline := runCtx.Err() != nil && killed.Load()
 	if res.ExitCode, res.TimedOut, err = outcome(err, deadline, cmd.ProcessState, runtime.GOOS); err != nil {
 		return res, err
 	}
@@ -439,7 +470,8 @@ func (l *LocalComputer) Exec(ctx context.Context, req ExecRequest) (ExecResult, 
 }
 
 // outcome classifies how a command run ended: its exit code, whether the
-// deadline's kill (deadline) ended it, or an error when it didn't run.
+// deadline's kill ended it (deadline: the kill reached a running
+// process), or an error when it didn't run.
 func outcome(err error, deadline bool, state *os.ProcessState, goos string) (int, bool, error) {
 	var exitErr *exec.ExitError
 	switch {
@@ -460,12 +492,14 @@ func outcome(err error, deadline bool, state *os.ProcessState, goos string) (int
 			return -1, true, nil
 		}
 		return code, false, nil
-	case errors.Is(err, exec.ErrWaitDelay):
-		// The command exited; only a process it left behind held the
-		// pipes, even past the deadline: its exit code stands.
-		return state.ExitCode(), false, nil
 	case deadline:
+		// Killed at the deadline, even if what it started then held the
+		// pipes past WaitDelay (only the shell is killed on Windows).
 		return -1, true, nil
+	case errors.Is(err, exec.ErrWaitDelay):
+		// The shell exited by itself; only a process it left behind held
+		// the pipes: its exit code stands.
+		return state.ExitCode(), false, nil
 	}
 	return 0, false, err
 }

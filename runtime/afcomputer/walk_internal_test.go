@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -134,7 +135,71 @@ func TestWalkDirBudget(t *testing.T) {
 	defer func() { walkDirLimit = old }()
 	ctx := WithComputer(context.Background(), c)
 	out, err := GlobTool(ctx, "**/*.go", "/")
-	if err != nil || !strings.Contains(out, "the search stopped there") {
+	if err != nil || !strings.Contains(out, "No files match in the first 50 directories; the search stopped there") {
 		t.Fatalf("glob over many aliases = %q, %v", out, err)
+	}
+}
+
+// TestWriteKeepsPermissions: a file this process may not write is not
+// replaced, and a replaced file keeps its mode.
+func TestWriteKeepsPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs Unix modes and a user that file modes bind")
+	}
+	c, dir := newLocalInternal(t)
+	ctx := context.Background()
+	ro := filepath.Join(dir, "ro.txt")
+	if err := os.WriteFile(ro, []byte("locked"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteFile(ctx, "/ro.txt", []byte("changed")); err == nil {
+		t.Error("WriteFile replaced a read-only file")
+	}
+	if b, _ := os.ReadFile(ro); string(b) != "locked" {
+		t.Errorf("read-only file is now %q", b)
+	}
+	rw := filepath.Join(dir, "rw.txt")
+	if err := os.WriteFile(rw, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(rw, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteFile(ctx, "/rw.txt", []byte("y")); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(rw); st.Mode().Perm() != 0o666 {
+		t.Errorf("mode after a write = %v, want 0666", st.Mode().Perm())
+	}
+}
+
+// TestFailedWriteThroughALinkKeepsTheTarget: writing through a link
+// replaces its target atomically and keeps the link.
+func TestFailedWriteThroughALinkKeepsTheTarget(t *testing.T) {
+	c, dir := newLocalInternal(t)
+	ctx := context.Background()
+	if err := os.WriteFile(filepath.Join(dir, "real.txt"), []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real.txt", filepath.Join(dir, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	old := writeData
+	writeData = func(f *os.File, data []byte) error { f.Write(data[:1]); return errors.New("disk full") }
+	if err := c.WriteFile(ctx, "/link.txt", []byte("replacement")); err == nil {
+		t.Fatal("the failing write succeeded")
+	}
+	writeData = old
+	if b, _ := os.ReadFile(filepath.Join(dir, "real.txt")); string(b) != "original" {
+		t.Fatalf("after a failed write through a link the target is %q", b)
+	}
+	if err := c.WriteFile(ctx, "/link.txt", []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "real.txt")); string(b) != "new" {
+		t.Fatalf("target = %q", b)
+	}
+	if st, err := os.Lstat(filepath.Join(dir, "link.txt")); err != nil || st.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the link was replaced: %v, %v", st, err)
 	}
 }

@@ -23,16 +23,18 @@ func TestKillFinishedGroup(t *testing.T) {
 	}
 }
 
-// TestOutcomeWaitDelayPastDeadline: a shell that exited 0 while a process
-// it left held the pipes past the deadline keeps its exit code, though
-// the deadline's kill fired.
-func TestOutcomeWaitDelayPastDeadline(t *testing.T) {
+// TestOutcomeWaitDelay: when what a shell started holds its pipes past
+// WaitDelay, the shell's exit code stands unless the deadline's kill
+// reached it, as on Windows, where only the shell is killed.
+func TestOutcomeWaitDelay(t *testing.T) {
 	cmd := exec.Command("true")
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
 	}
-	code, timedOut, err := outcome(exec.ErrWaitDelay, true, cmd.ProcessState, "linux")
-	if err != nil || code != 0 || timedOut {
-		t.Fatalf("outcome = %d, %v, %v; want 0, not timed out", code, timedOut, err)
+	if code, timedOut, err := outcome(exec.ErrWaitDelay, false, cmd.ProcessState, "linux"); err != nil || code != 0 || timedOut {
+		t.Errorf("exited by itself: outcome = %d, %v, %v; want 0, not timed out", code, timedOut, err)
+	}
+	if code, timedOut, err := outcome(exec.ErrWaitDelay, true, cmd.ProcessState, "windows"); err != nil || code != -1 || !timedOut {
+		t.Errorf("killed at the deadline: outcome = %d, %v, %v; want -1, timed out", code, timedOut, err)
 	}
 }

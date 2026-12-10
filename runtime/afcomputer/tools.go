@@ -340,7 +340,7 @@ func GrepTool(ctx context.Context, pattern, path, glob string, ignoreCase bool) 
 		return "", err
 	}
 	if n == 0 && errors.Is(err, errWalkFull) {
-		return fmt.Sprintf("No matches in the first %d files; the search stopped there. Narrow the path or glob.", walkLimit), nil
+		return fmt.Sprintf("No matches in the first %s; the search stopped there. Narrow the path or glob.", walked(err)), nil
 	}
 	if n == 0 {
 		return "No matches.", nil
@@ -349,7 +349,7 @@ func GrepTool(ctx context.Context, pattern, path, glob string, ignoreCase bool) 
 	if more {
 		out += fmt.Sprintf("\n... more matches; showing the first %d. Narrow the pattern, path or glob.", MaxGrepMatches)
 	} else if errors.Is(err, errWalkFull) {
-		out += fmt.Sprintf("\n... stopped after %d files. Narrow the path or glob.", walkLimit)
+		out += fmt.Sprintf("\n... stopped after %s. Narrow the path or glob.", walked(err))
 	}
 	return out, nil
 }
@@ -395,7 +395,7 @@ func GlobTool(ctx context.Context, pattern, path string) (string, error) {
 		return "", err
 	}
 	if len(paths) == 0 && errors.Is(err, errWalkFull) {
-		return fmt.Sprintf("No files match in the first %d files; the search stopped there. Narrow the path or pattern.", walkLimit), nil
+		return fmt.Sprintf("No files match in the first %s; the search stopped there. Narrow the path or pattern.", walked(err)), nil
 	}
 	if len(paths) == 0 {
 		return "No files match.", nil
@@ -410,9 +410,17 @@ func GlobTool(ctx context.Context, pattern, path string) (string, error) {
 		b.WriteString(p + "\n")
 	}
 	if errors.Is(err, errWalkFull) {
-		fmt.Fprintf(&b, "... stopped after %d files. Narrow the path or pattern.", walkLimit)
+		fmt.Fprintf(&b, "... stopped after %s. Narrow the path or pattern.", walked(err))
 	}
 	return strings.TrimSuffix(b.String(), "\n"), nil
+}
+
+// walked says what limit stopped a walk that ended with err.
+func walked(err error) string {
+	if errors.Is(err, errWalkDirs) {
+		return fmt.Sprintf("%d directories", walkDirLimit)
+	}
+	return fmt.Sprintf("%d files", walkLimit)
 }
 
 // walkLimit is MaxWalkFiles, and walkDirLimit MaxWalkDirs; tests lower
@@ -425,6 +433,8 @@ var (
 var (
 	errStop     = errors.New("afcomputer: stop")
 	errWalkFull = errors.New("afcomputer: walked too many files")
+	// errWalkDirs is errWalkFull at the directory budget.
+	errWalkDirs = fmt.Errorf("%w: too many directories", errWalkFull)
 )
 
 // walkFiles calls fn for each file under base, or for base when it is a
@@ -451,7 +461,7 @@ func walkFiles(ctx context.Context, c Computer, base string, match *globMatcher,
 			return err
 		}
 		if dirs == walkDirLimit {
-			return errWalkFull
+			return errWalkDirs
 		}
 		dirs++
 		if ids != nil {
