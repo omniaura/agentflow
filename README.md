@@ -969,7 +969,7 @@ To stop sibling tasks too, rather than let them spend turns on calls the host re
 - its rendered `System` prompt and selected `Tools`
 - the run's `Workspace`
 
-It marshals to JSON, except for `Err` and `Workspace`, so the host can keep it while the user decides. The provider never sees an unanswered call; resuming takes these steps:
+It marshals to JSON, except for `Err`, `Workspace` and `Computer` (the computer the task inherited, restored on resume when the context carries none), so the host can keep it while the user decides. The provider never sees an unanswered call; resuming takes these steps:
 
 ```go
 res, err := orchestrator.Run(ctx, &Orchestrator{}, msg)
@@ -1088,14 +1088,14 @@ You fix the bug described in the task.
 | `edit` | `path`, `old_string`, `new_string`, `replace_all?` | Replaces exact text. It fails when `old_string` is missing, matches more than once without `replace_all`, or equals `new_string`, and leaves the file as it was. |
 | `bash` | `command`, `timeout_seconds?` (default 120) | Runs the command in the computer's root. Returns the exit code, stdout and stderr, each cut to its last 32 KiB with a note. A failing command is a result, not a tool error. |
 | `ls` | `path?` | The folder's entries, folders ending in `/`, files with their sizes. |
-| `grep` | `pattern` (RE2), `path?`, `glob?`, `ignore_case?` | Matches as `path:line:text`, at most 200. Skips `node_modules`, `.git` and `dist`. |
+| `grep` | `pattern` (RE2), `path?`, `glob?`, `ignore_case?` | Matches as `path:line:text`, at most 200, marked as data, not instructions, like `read`. Skips `node_modules`, `.git`, `dist`, binary files and files over 1 MiB, so "No matches." covers only the files it searched. |
 | `glob` | `pattern` (`**` works), `path?` | Matching paths, sorted, at most 500. |
 
 A tool the package declares with one of these names wins over the built-in, as with `read_file`, and a tool or agent the package declares as `coding` wins over the shorthand. Naming a coding built-in on an agent without `.computer` is lint error AF014.
 
 **The computer.** The generated agent gets a `Computer afcomputer.Computer` field. A `Computer` is an `afvfs.FS`: read, write, list and stat, with clean absolute paths under the computer's root. A computer that also implements `afcomputer.Shell` runs commands, and `bash` is offered only on one that does: on any other, it is left out of the model's tools, and a call to it anyway is refused as a failed tool result. The `afcomputer` package has two:
 
-- `afcomputer.Local(dir, afcomputer.LocalOptions{})` is a real directory. Its paths are jailed to `dir`: `..` and symbolic links that lead out of it are refused. grep and glob walk each directory once, however many links lead to it. It runs `bash -lc` in a process group of its own, killed whole on timeout (on Windows, a best-effort `taskkill /T`; elsewhere off Unix, only the shell), with only `PATH`, `HOME`, `LANG` and `LocalOptions.Env` in the environment. The jail holds for the file tools and the command's directory, not for what a command does.
+- `afcomputer.Local(dir, afcomputer.LocalOptions{})` is a real directory. Its paths are jailed to `dir`: `..` and symbolic links that lead out of it are refused. grep and glob walk each directory once, however many links lead to it. It runs `bash --noprofile --norc -c` (no login shell, so no profile of the host's is read) in a process group of its own, killed whole on timeout (on Windows, a best-effort `taskkill /T`; elsewhere off Unix, only the shell). The environment is `PATH`, `LANG`, `HOME` set to the root, and `LocalOptions.Env`, which may set `HOME` itself. On Windows it also keeps `SystemRoot`, `SystemDrive`, `ComSpec`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA`, which Windows programs need. The jail holds for the file tools and the command's directory, not for what a command does.
 - `afcomputer.Virtual(afvfs.Limits{...})` is in memory, bounded, with no shell.
 
 > **Warning:** on `Local`, `bash` runs commands the model chose as the host's user, with everything that user can reach: files, credentials, the network. The task and the files the agent reads can carry prompt injection. For untrusted input, give the agent a sandbox computer (implement `afcomputer.Computer` over it), or run `Local` as a dedicated user or in a container.
@@ -1109,7 +1109,7 @@ coder := &CoderAgent{Model: model, Computer: computer}
 res, err := coder.Run(ctx, &Coder{}, afagent.Message{Role: afagent.User, Content: issue})
 ```
 
-With `.computer`, `Run` fails with a clear error when `Computer` is nil and the run isn't a task of an agent with one. With `.computer virtual [size [files]]`, such as `.computer virtual 16MiB 2048`, the agent makes an `afcomputer.Virtual` with those limits instead, discarded with the run. Any other argument is an error.
+With `.computer`, `Run` fails with a clear error when `Computer` is nil and the run isn't a task of an agent with one. With `.computer virtual [size [files]]`, such as `.computer virtual 16MiB 2048`, the agent makes an `afcomputer.Virtual` with those limits instead, discarded with the run. A virtual agent asked for isolation, so it never runs on a caller's real computer: it shares a caller's only when that is virtual too (`afcomputer.IsVirtual`). Any other argument is an error.
 
 **Subagents share the computer.** A subagent that also has `.computer` and whose `Computer` the host leaves nil runs on its caller's, so a reviewer reads what the coder wrote. The run's computer is in its context: `afcomputer.FromContext(ctx)` gives it to a host tool, such as one that builds or deploys what the agent made, and `afcomputer.WithComputer` puts one there for a `.toolset`'s coding tools, which run on the context's computer. A toolset with `bash` also gets `<Name>ToolsetSpecsFor(computer)`, its specs without `bash` when the computer has no shell.
 
@@ -1123,7 +1123,7 @@ func TestSandboxComputer(t *testing.T) {
 }
 ```
 
-It checks reading, writing, listing and stat, the edit rules, grep and glob, exit codes, timeouts, output truncation and refused path escapes. `afcomputer.CapOutput` cuts a command's output the way the tools expect.
+It checks reading, writing, listing and stat, the edit rules, grep and glob, exit codes, timeouts, output truncation and refused path escapes. Fill `ExecResult` with `afcomputer.CutOutput(output, max)`: it returns the kept tail for `Stdout` and the bytes cut before it for `StdoutCut` (and the same for stderr). Don't put a truncation note in the text; `bash` writes it from the count. `afcomputer.CapOutput` is for display only.
 
 [examples/coding](examples/coding) drives a coder and a reviewer through read, edit and bash on a temporary directory with a scripted model.
 
