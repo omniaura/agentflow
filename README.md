@@ -335,6 +335,43 @@ if err != nil {
 
 `Decode` rejects arguments that are too large, unknown or missing properties, null required values, wrong types and values outside an enum. Every error is an `*aftool.ArgsError` worded for the model, so you can return it as the tool result and let the model fix its call. The runtime package `github.com/omniaura/agentflow/runtime/aftool` has no dependencies.
 
+#### Generate an MCP server
+
+Choose an explicit `.toolset` and run the prompt generator first. The MCP
+generator takes the exported Go prefix. For example, `.toolset fast_code`
+from `examples/tasks` has prefix `FastCode`.
+
+```sh
+af gen prompts .
+af gen mcp FastCode --dir ./tasks
+go get github.com/mark3labs/mcp-go/server@v0.49.0
+af gen mcp FastCode --dir ./tasks --check
+```
+
+The generated `tasks/FastCode_mcp.gen.go` uses the toolset's input schemas
+and dispatcher. Wire a dispatcher in your application and choose the transport.
+For example, a local stdio server can use the following code with your own
+`runTask` implementation and the `server` package above.
+
+```go
+d := &tasks.FastCodeDispatcher{CodeTask: runTask}
+s, err := tasks.NewFastCodeMCPServer(d, "1.0.0")
+if err != nil {
+    return err
+}
+return server.ServeStdio(s)
+```
+
+Every tool in that set is advertised. Choose a dedicated set for the intended
+client. Supply authorization, workspace and concurrency limits in your host.
+Keep secrets out of tool output. The adapter reports dispatch failures as tool
+errors and leaves transport authentication to the host. It opens no network
+ports. Projects that skip this command need no MCP SDK dependency.
+
+Run `bash scripts/check-mcp.sh` from the AgentFlow checkout to generate a
+disposable consumer, list its tools and exercise valid and invalid calls
+through an in-process MCP client.
+
 #### Tools written in SQL
 
 A tool that is one database query needs no Go at all:
