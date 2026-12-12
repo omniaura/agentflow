@@ -29,6 +29,6 @@ func CMD() *cobra.Command {
 	}
 	cmd.PersistentFlags().IntVar(&cfg.MaxLineLen, "max-line-len", 80, "Maximum line length")
 	viper.BindPFlag("max-line-len", cmd.PersistentFlags().Lookup("max-line-len"))
-	cmd.AddCommand(prompts.CMD())
+	cmd.AddCommand(prompts.CMD(), mcpCommand())
 	return cmd
 }
