@@ -21,7 +21,7 @@ type CompactedBucket struct {
 }
 
 type bucketKey struct {
-	bucketUnix int64
+	bucketNano int64
 	chain      ChainID
 	marketID   string
 	actorRef   string
@@ -94,10 +94,6 @@ func (l *FlowLedger) Compact(bucketDur time.Duration) []CompactedBucket {
 	if bucketDur <= 0 {
 		bucketDur = time.Hour
 	}
-	bucketSec := int64(bucketDur / time.Second)
-	if bucketSec <= 0 {
-		bucketSec = 1
-	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -112,13 +108,9 @@ func (l *FlowLedger) Compact(bucketDur time.Duration) []CompactedBucket {
 		if evTS.After(newestTS) {
 			newestTS = evTS
 		}
-		ts := evTS.Unix()
-		startSec := (ts / bucketSec) * bucketSec
-		if ts < 0 && ts%bucketSec != 0 {
-			startSec -= bucketSec
-		}
+		bucketStart := evTS.Truncate(bucketDur).UTC()
 		key := bucketKey{
-			bucketUnix: startSec,
+			bucketNano: bucketStart.UnixNano(),
 			chain:      NormalizeChainID(string(ev.Chain)),
 			marketID:   ev.MarketID,
 			actorRef:   ev.ActorRef,
@@ -127,7 +119,7 @@ func (l *FlowLedger) Compact(bucketDur time.Duration) []CompactedBucket {
 		row, ok := l.compacted[key]
 		if !ok {
 			row = &CompactedBucket{
-				BucketStart:  time.Unix(startSec, 0).UTC(),
+				BucketStart:  bucketStart,
 				Chain:        key.chain,
 				MarketID:     ev.MarketID,
 				ActorRef:     ev.ActorRef,

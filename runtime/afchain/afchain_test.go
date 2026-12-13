@@ -357,3 +357,74 @@ func TestIdleActorEvictionAndBoundedPrivacyBlocks(t *testing.T) {
 		t.Fatalf("expected privacy blocks bounded to newest 1000, got len=%d first=%s", len(blocks), blocks[0].Alert.ID)
 	}
 }
+
+func TestEdgeCasesNaNColonKeysUrgentOwnerOnlyAnd5xxStreak(t *testing.T) {
+	// Normalized chain IDs returned by Chains()
+	reg, _ := afchain.NewRegistry(
+		stubProvider{info: afchain.ChainInfo{ID: "Zcash"}},
+		stubProvider{info: afchain.ChainInfo{ID: "abc"}},
+	)
+	chains := reg.Chains()
+	if chains[0].ID != "abc" || chains[1].ID != "zcash" {
+		t.Fatalf("expected normalized sorted chain IDs, got %+v", chains)
+	}
+
+	// NaN / bad status rejected by NormalizeAndValidate
+	badNaN := afchain.WatcherSpec{OwnerID: "o", Chain: "bittensor", FeedType: afchain.FeedWhaleFlow, RollingThreshold: math.NaN()}
+	if err := badNaN.NormalizeAndValidate(); !errors.Is(err, afchain.ErrInvalidWatcher) {
+		t.Fatalf("expected ErrInvalidWatcher for NaN threshold, got %v", err)
+	}
+	badStatus := afchain.WatcherSpec{OwnerID: "o", Chain: "bittensor", FeedType: afchain.FeedWhaleFlow, Status: "pausd"}
+	if err := badStatus.NormalizeAndValidate(); !errors.Is(err, afchain.ErrInvalidWatcher) {
+		t.Fatalf("expected ErrInvalidWatcher for bad status, got %v", err)
+	}
+
+	// Structured actor keys prevent chain/actor colon collision + NaN ignored
+	t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	tracker := afchain.NewRollingThresholdTracker(10*time.Minute, 100, 1, time.Minute)
+	if _, trig := tracker.Observe(afchain.FlowEvent{Chain: "eip155:1", ActorRef: "alice", Timestamp: t0, Amount: math.NaN()}); trig {
+		t.Fatalf("NaN amount must not trigger")
+	}
+	tracker.Observe(afchain.FlowEvent{Chain: "eip155:1", ActorRef: "alice", Timestamp: t0, Amount: 60})
+	if _, trig := tracker.Observe(afchain.FlowEvent{Chain: "eip155", ActorRef: "1:alice", Timestamp: t0.Add(time.Minute), Amount: 60}); trig {
+		t.Fatalf("colon-separated chain/actor pairs must not collide")
+	}
+	// Late event excludes future observations from its rolling total
+	tracker2 := afchain.NewRollingThresholdTracker(10*time.Minute, 100, 1, time.Minute)
+	tracker2.Observe(afchain.FlowEvent{Chain: "bittensor", ActorRef: "a", Timestamp: t0.Add(20 * time.Minute), Amount: 60})
+	if total, trig := tracker2.Observe(afchain.FlowEvent{Chain: "bittensor", ActorRef: "a", Timestamp: t0, Amount: 50}); trig || math.Abs(total-50) > 1e-9 {
+		t.Fatalf("late event should not count future point: total=%v trig=%v", total, trig)
+	}
+
+	// Sub-second bucket precision preserved
+	ledger := afchain.NewFlowLedger()
+	ledger.Append(afchain.FlowEvent{EventID: "ms1", Chain: "bittensor", Timestamp: t0.Add(100 * time.Millisecond), MarketID: "1", ActorRef: "a", FlowType: afchain.FlowStake, Amount: 1})
+	ledger.Append(afchain.FlowEvent{EventID: "ms2", Chain: "bittensor", Timestamp: t0.Add(600 * time.Millisecond), MarketID: "1", ActorRef: "a", FlowType: afchain.FlowStake, Amount: 2})
+	if got := ledger.Compact(500 * time.Millisecond); len(got) != 2 {
+		t.Fatalf("expected 2 sub-second buckets, got %d", len(got))
+	}
+
+	// UrgentOwnerOverride only bypasses quiet hours for owner, not team_room; Data deep-cloned
+	night := time.Date(2026, 12, 13, 23, 0, 0, 0, time.UTC)
+	teamRouter, _ := afchain.NewAlertRouter(afchain.WatcherSpec{
+		ID: "w-t", OwnerID: "owner_1", Chain: "bittensor", FeedType: afchain.FeedWhaleFlow, Audience: afchain.AudienceTeam,
+		QuietStartHour: 22, QuietEndHour: 7, Timezone: "UTC",
+	})
+	payload := map[string]any{"state": "initial"}
+	if d := teamRouter.Route(afchain.Alert{ID: "u-team", FeedType: afchain.FeedWhaleFlow, Audience: afchain.AudienceTeam, UrgentOwnerOverride: true, Data: payload}, "team_room", night); d != afchain.DecisionBuffered {
+		t.Fatalf("urgent owner override must not bypass quiet hours for non-owner recipient, got %s", d)
+	}
+	payload["state"] = "mutated"
+	roundups := teamRouter.FlushMorningRoundup()
+	if roundups[0].Alerts[0].Data["state"] != "initial" {
+		t.Fatalf("expected alert Data isolated from caller mutation")
+	}
+
+	// DeliveryTracker resets 5xx streak on intervening 404
+	dt := afchain.NewDeliveryTracker("owner_1", "w-1", 3, 100)
+	dt.Record("e1", 500, "err", t0)
+	dt.Record("e2", 404, "not_found", t0)
+	if _, alerted := dt.Record("e3", 500, "err", t0); alerted || dt.Degraded() {
+		t.Fatalf("intervening 404 should reset consecutive 5xx streak")
+	}
+}

@@ -265,13 +265,15 @@ func (r *Registry) Get(chain string) (Provider, error) {
 	return p, nil
 }
 
-// Chains returns metadata for all registered chains sorted by ChainID.
+// Chains returns metadata for all registered chains sorted by normalized ChainID.
 func (r *Registry) Chains() []ChainInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]ChainInfo, 0, len(r.providers))
-	for _, p := range r.providers {
-		out = append(out, p.ChainInfo())
+	for id, p := range r.providers {
+		info := p.ChainInfo()
+		info.ID = id
+		out = append(out, info)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ID < out[j].ID

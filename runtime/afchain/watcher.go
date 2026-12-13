@@ -2,6 +2,7 @@ package afchain
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -116,8 +117,9 @@ func (s *WatcherSpec) NormalizeAndValidate() error {
 	if s.RotationWindowSec < 0 || s.RollingWindowSec < 0 || s.CooldownSec < 0 {
 		return fmt.Errorf("%w: window and cooldown durations must be non-negative", ErrInvalidWatcher)
 	}
-	if s.RollingThreshold < 0 || s.DustFloor < 0 {
-		return fmt.Errorf("%w: threshold and dust floor must be non-negative", ErrInvalidWatcher)
+	if math.IsNaN(s.RollingThreshold) || math.IsInf(s.RollingThreshold, 0) || s.RollingThreshold < 0 ||
+		math.IsNaN(s.DustFloor) || math.IsInf(s.DustFloor, 0) || s.DustFloor < 0 {
+		return fmt.Errorf("%w: threshold and dust floor must be finite and non-negative", ErrInvalidWatcher)
 	}
 	if s.AuthMode == "" {
 		s.AuthMode = AuthModeInternalBus
@@ -128,7 +130,17 @@ func (s *WatcherSpec) NormalizeAndValidate() error {
 	if s.Status == "" {
 		s.Status = WatcherActive
 	}
+	switch s.Status {
+	case WatcherActive, WatcherPaused, WatcherDegraded:
+	default:
+		return fmt.Errorf("%w: unsupported status %q", ErrInvalidWatcher, s.Status)
+	}
 	return nil
+}
+
+type actorKey struct {
+	chain    ChainID
+	actorRef string
 }
 
 // RotationMatch represents a matched outflow-to-inflow rotation across markets.
@@ -148,7 +160,7 @@ type RotationMatch struct {
 type RotationMatcher struct {
 	mu        sync.Mutex
 	window    time.Duration
-	pending   map[string][]FlowEvent
+	pending   map[actorKey][]FlowEvent
 	lastSweep time.Time
 }
 
@@ -159,20 +171,20 @@ func NewRotationMatcher(window time.Duration) *RotationMatcher {
 	}
 	return &RotationMatcher{
 		window:  window,
-		pending: make(map[string][]FlowEvent),
+		pending: make(map[actorKey][]FlowEvent),
 	}
 }
 
 // Observe inspects ev and returns zero or more matched rotations. Partial
 // unstakes/outflows leave their unmatched remainder pending for later matches.
 func (m *RotationMatcher) Observe(ev FlowEvent) []RotationMatch {
-	if ev.Amount <= 0 || ev.ActorRef == "" {
+	if math.IsNaN(ev.Amount) || math.IsInf(ev.Amount, 0) || ev.Amount <= 0 || ev.ActorRef == "" {
 		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	key := string(NormalizeChainID(string(ev.Chain))) + ":" + ev.ActorRef
+	key := actorKey{chain: NormalizeChainID(string(ev.Chain)), actorRef: ev.ActorRef}
 	if m.lastSweep.IsZero() || ev.Timestamp.Sub(m.lastSweep) >= m.window {
 		m.sweepExpiredLocked(ev.Timestamp)
 		m.lastSweep = ev.Timestamp
@@ -243,7 +255,7 @@ func (m *RotationMatcher) PendingActorCount() int {
 	return len(m.pending)
 }
 
-func (m *RotationMatcher) pruneExpiredLocked(key string, now time.Time) {
+func (m *RotationMatcher) pruneExpiredLocked(key actorKey, now time.Time) {
 	queue := m.pending[key]
 	if len(queue) == 0 {
 		return
@@ -275,8 +287,8 @@ type RollingThresholdTracker struct {
 	threshold float64
 	dustFloor float64
 	cooldown  time.Duration
-	history   map[string][]rollingPoint
-	lastAlert map[string]time.Time
+	history   map[actorKey][]rollingPoint
+	lastAlert map[actorKey]time.Time
 	lastSweep time.Time
 }
 
@@ -285,26 +297,33 @@ func NewRollingThresholdTracker(window time.Duration, threshold, dustFloor float
 	if window <= 0 {
 		window = time.Hour
 	}
+	if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold < 0 {
+		threshold = 0
+	}
+	if math.IsNaN(dustFloor) || math.IsInf(dustFloor, 0) || dustFloor < 0 {
+		dustFloor = 0
+	}
 	return &RollingThresholdTracker{
 		window:    window,
 		threshold: threshold,
 		dustFloor: dustFloor,
 		cooldown:  cooldown,
-		history:   make(map[string][]rollingPoint),
-		lastAlert: make(map[string]time.Time),
+		history:   make(map[actorKey][]rollingPoint),
+		lastAlert: make(map[actorKey]time.Time),
 	}
 }
 
-// Observe records ev (ignoring amounts below dustFloor) and returns
-// (rollingTotal, true) when the cumulative total crosses threshold outside cooldown.
+// Observe records ev (ignoring non-finite amounts or amounts below dustFloor)
+// and returns (rollingTotal, true) when the cumulative total within
+// [ev.Timestamp-window, ev.Timestamp] crosses threshold outside cooldown.
 func (t *RollingThresholdTracker) Observe(ev FlowEvent) (float64, bool) {
-	if ev.Amount < t.dustFloor || ev.Amount <= 0 || ev.ActorRef == "" {
+	if math.IsNaN(ev.Amount) || math.IsInf(ev.Amount, 0) || ev.Amount < t.dustFloor || ev.Amount <= 0 || ev.ActorRef == "" {
 		return 0, false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	key := string(NormalizeChainID(string(ev.Chain))) + ":" + ev.ActorRef
+	key := actorKey{chain: NormalizeChainID(string(ev.Chain)), actorRef: ev.ActorRef}
 	sweepInterval := t.window
 	if t.cooldown > sweepInterval {
 		sweepInterval = t.cooldown
@@ -321,7 +340,9 @@ func (t *RollingThresholdTracker) Observe(ev FlowEvent) (float64, bool) {
 	for _, p := range pts {
 		if !p.ts.Before(cutoff) {
 			kept = append(kept, p)
-			total += p.amount
+			if !p.ts.After(ev.Timestamp) {
+				total += p.amount
+			}
 		}
 	}
 	kept = append(kept, rollingPoint{ts: ev.Timestamp, amount: ev.Amount})
@@ -444,6 +465,39 @@ func (r *AlertRouter) IsQuietAt(t time.Time) bool {
 	return hour >= start || hour < end
 }
 
+func cloneAlert(a Alert) Alert {
+	if a.Data != nil {
+		a.Data = cloneAnyMap(a.Data)
+	}
+	return a
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = cloneAny(v)
+	}
+	return out
+}
+
+func cloneAny(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(tv)
+	case []any:
+		cp := make([]any, len(tv))
+		for i, elem := range tv {
+			cp[i] = cloneAny(elem)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
 // Route evaluates privacy and quiet-hours policies for alert sent to targetRecipient.
 func (r *AlertRouter) Route(alert Alert, targetRecipient string, now time.Time) RouteDecision {
 	r.mu.Lock()
@@ -453,7 +507,7 @@ func (r *AlertRouter) Route(alert Alert, targetRecipient string, now time.Time) 
 		targetRecipient != r.spec.OwnerID {
 		r.privacyBlocks = append(r.privacyBlocks, BufferedAlert{
 			TargetRecipient: targetRecipient,
-			Alert:           alert,
+			Alert:           cloneAlert(alert),
 		})
 		limit := r.maxPrivacyBlocks
 		if limit <= 0 {
@@ -465,10 +519,11 @@ func (r *AlertRouter) Route(alert Alert, targetRecipient string, now time.Time) 
 		return DecisionBlockedPrivacy
 	}
 
-	if r.IsQuietAt(now) && !alert.UrgentOwnerOverride {
+	canOverrideQuiet := alert.UrgentOwnerOverride && targetRecipient == r.spec.OwnerID
+	if r.IsQuietAt(now) && !canOverrideQuiet {
 		r.buffered = append(r.buffered, BufferedAlert{
 			TargetRecipient: targetRecipient,
-			Alert:           alert,
+			Alert:           cloneAlert(alert),
 		})
 		return DecisionBuffered
 	}
@@ -515,12 +570,17 @@ func (r *AlertRouter) FlushMorningRoundup() []MorningRoundup {
 	return out
 }
 
-// PrivacyBlocks returns a snapshot of alerts rejected by owner_only privacy enforcement.
+// PrivacyBlocks returns a deep-copied snapshot of alerts rejected by owner_only privacy enforcement.
 func (r *AlertRouter) PrivacyBlocks() []BufferedAlert {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]BufferedAlert, len(r.privacyBlocks))
-	copy(out, r.privacyBlocks)
+	for i, b := range r.privacyBlocks {
+		out[i] = BufferedAlert{
+			TargetRecipient: b.TargetRecipient,
+			Alert:           cloneAlert(b.Alert),
+		}
+	}
 	return out
 }
 
@@ -589,7 +649,6 @@ func (d *DeliveryTracker) Record(alertID string, statusCode int, errClass string
 		return nil, false
 	}
 
-	d.consecutiveFailures++
 	d.deadLetters = append(d.deadLetters, DeadLetter{
 		AlertID:    alertID,
 		StatusCode: statusCode,
@@ -601,6 +660,13 @@ func (d *DeliveryTracker) Record(alertID string, statusCode int, errClass string
 	}
 
 	isAuthErr := statusCode == 401 || statusCode == 403
+	isServerOrTransportErr := statusCode >= 500 || statusCode <= 0
+	if isServerOrTransportErr {
+		d.consecutiveFailures++
+	} else {
+		d.consecutiveFailures = 0
+	}
+
 	if (isAuthErr || d.consecutiveFailures >= d.maxConsecutiveFailure) && !d.degraded {
 		d.degraded = true
 		return &DeliveryFailureAlert{

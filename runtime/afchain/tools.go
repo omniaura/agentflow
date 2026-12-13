@@ -68,7 +68,7 @@ func DataToolSpecs() []ToolSpec {
 		{
 			Name:        ToolInspectTransaction,
 			Title:       "Inspect chain transaction",
-			Description: "Inspect an on-chain transaction or Substrate extrinsic by hash (or block reference) on a supported blockchain.",
+			Description: "Inspect an on-chain transaction or Substrate extrinsic by hash on a supported blockchain.",
 			Returns:     "{ chain, hash, block_number, index, timestamp, sender?, recipient?, method?, amount?, fee?, status, metadata? }",
 			ReadOnly:    true,
 			Parameters: map[string]any{
