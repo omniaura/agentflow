@@ -42,9 +42,10 @@ func DataToolSpecs() []ToolSpec {
 				"type":     "object",
 				"required": []string{"chain"},
 				"properties": map[string]any{
-					"chain":        map[string]any{"type": "string", "description": "Blockchain identifier (e.g. 'bittensor')."},
-					"address":      map[string]any{"type": "string", "description": "On-chain address to inspect. Optional when wallet_alias or managed_wallet_id is provided."},
-					"wallet_alias": map[string]any{"type": "string", "description": "Optional alias or label of one of the user's own managed wallets (e.g. 'default' or wallet label)."},
+					"chain":             map[string]any{"type": "string", "description": "Blockchain identifier (e.g. 'bittensor')."},
+					"address":           map[string]any{"type": "string", "description": "On-chain address to inspect. Optional when wallet_alias or managed_wallet_id is provided."},
+					"wallet_alias":      map[string]any{"type": "string", "description": "Optional alias or label of one of the user's own managed wallets (e.g. 'default' or wallet label)."},
+					"managed_wallet_id": map[string]any{"type": "string", "description": "Optional UUID of one of the user's own managed wallets."},
 				},
 			},
 		},

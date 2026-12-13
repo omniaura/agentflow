@@ -146,9 +146,10 @@ type RotationMatch struct {
 // inflow events (such as stakes) for the same actor across different markets
 // within a configurable time window, preserving partial unmatched remainders.
 type RotationMatcher struct {
-	mu      sync.Mutex
-	window  time.Duration
-	pending map[string][]FlowEvent
+	mu        sync.Mutex
+	window    time.Duration
+	pending   map[string][]FlowEvent
+	lastSweep time.Time
 }
 
 // NewRotationMatcher creates a RotationMatcher with the given time window.
@@ -172,7 +173,12 @@ func (m *RotationMatcher) Observe(ev FlowEvent) []RotationMatch {
 	defer m.mu.Unlock()
 
 	key := string(NormalizeChainID(string(ev.Chain))) + ":" + ev.ActorRef
-	m.pruneExpiredLocked(key, ev.Timestamp)
+	if m.lastSweep.IsZero() || ev.Timestamp.Sub(m.lastSweep) >= m.window {
+		m.sweepExpiredLocked(ev.Timestamp)
+		m.lastSweep = ev.Timestamp
+	} else {
+		m.pruneExpiredLocked(key, ev.Timestamp)
+	}
 
 	if ev.FlowType.IsOutflow() {
 		m.pending[key] = append(m.pending[key], ev)
@@ -224,6 +230,19 @@ func (m *RotationMatcher) Observe(ev FlowEvent) []RotationMatch {
 	return matches
 }
 
+func (m *RotationMatcher) sweepExpiredLocked(now time.Time) {
+	for k := range m.pending {
+		m.pruneExpiredLocked(k, now)
+	}
+}
+
+// PendingActorCount returns the number of actors with active pending outflows.
+func (m *RotationMatcher) PendingActorCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.pending)
+}
+
 func (m *RotationMatcher) pruneExpiredLocked(key string, now time.Time) {
 	queue := m.pending[key]
 	if len(queue) == 0 {
@@ -258,6 +277,7 @@ type RollingThresholdTracker struct {
 	cooldown  time.Duration
 	history   map[string][]rollingPoint
 	lastAlert map[string]time.Time
+	lastSweep time.Time
 }
 
 // NewRollingThresholdTracker creates a RollingThresholdTracker.
@@ -285,6 +305,15 @@ func (t *RollingThresholdTracker) Observe(ev FlowEvent) (float64, bool) {
 	defer t.mu.Unlock()
 
 	key := string(NormalizeChainID(string(ev.Chain))) + ":" + ev.ActorRef
+	sweepInterval := t.window
+	if t.cooldown > sweepInterval {
+		sweepInterval = t.cooldown
+	}
+	if t.lastSweep.IsZero() || ev.Timestamp.Sub(t.lastSweep) >= sweepInterval {
+		t.sweepIdleLocked(ev.Timestamp)
+		t.lastSweep = ev.Timestamp
+	}
+
 	cutoff := ev.Timestamp.Add(-t.window)
 	pts := t.history[key]
 	kept := pts[:0]
@@ -307,6 +336,35 @@ func (t *RollingThresholdTracker) Observe(ev FlowEvent) (float64, bool) {
 	}
 	t.lastAlert[key] = ev.Timestamp
 	return total, true
+}
+
+func (t *RollingThresholdTracker) sweepIdleLocked(now time.Time) {
+	cutoff := now.Add(-t.window)
+	for k, pts := range t.history {
+		kept := pts[:0]
+		for _, p := range pts {
+			if !p.ts.Before(cutoff) {
+				kept = append(kept, p)
+			}
+		}
+		if len(kept) == 0 {
+			delete(t.history, k)
+		} else {
+			t.history[k] = kept
+		}
+	}
+	for k, last := range t.lastAlert {
+		if t.cooldown <= 0 || now.Sub(last) >= t.cooldown {
+			delete(t.lastAlert, k)
+		}
+	}
+}
+
+// TrackedActorCount returns the number of actors currently retained in history.
+func (t *RollingThresholdTracker) TrackedActorCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.history)
 }
 
 // Alert is a formatted chain alert ready for routing.
@@ -346,14 +404,18 @@ type MorningRoundup struct {
 	Alerts    []Alert  `json:"alerts"`
 }
 
+// defaultMaxPrivacyBlocks bounds retained privacy-block audit entries.
+const defaultMaxPrivacyBlocks = 1000
+
 // AlertRouter enforces per-audience privacy floors and timezone-aware quiet
 // hours with urgent owner overrides and per-recipient morning roundups.
 type AlertRouter struct {
-	mu            sync.Mutex
-	spec          WatcherSpec
-	loc           *time.Location
-	buffered      []BufferedAlert
-	privacyBlocks []BufferedAlert
+	mu               sync.Mutex
+	spec             WatcherSpec
+	loc              *time.Location
+	buffered         []BufferedAlert
+	privacyBlocks    []BufferedAlert
+	maxPrivacyBlocks int
 }
 
 // NewAlertRouter creates an AlertRouter for a validated WatcherSpec.
@@ -365,7 +427,7 @@ func NewAlertRouter(spec WatcherSpec) (*AlertRouter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidWatcher, err)
 	}
-	return &AlertRouter{spec: spec, loc: loc}, nil
+	return &AlertRouter{spec: spec, loc: loc, maxPrivacyBlocks: defaultMaxPrivacyBlocks}, nil
 }
 
 // IsQuietAt reports whether t falls within the watcher's local quiet hours.
@@ -393,6 +455,13 @@ func (r *AlertRouter) Route(alert Alert, targetRecipient string, now time.Time) 
 			TargetRecipient: targetRecipient,
 			Alert:           alert,
 		})
+		limit := r.maxPrivacyBlocks
+		if limit <= 0 {
+			limit = defaultMaxPrivacyBlocks
+		}
+		if len(r.privacyBlocks) > limit {
+			r.privacyBlocks = append([]BufferedAlert(nil), r.privacyBlocks[len(r.privacyBlocks)-limit:]...)
+		}
 		return DecisionBlockedPrivacy
 	}
 

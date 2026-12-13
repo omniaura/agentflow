@@ -287,10 +287,73 @@ func TestWatcherValidationQuietHoursPrivacyAndDelivery(t *testing.T) {
 }
 
 func TestToolSpecsInventory(t *testing.T) {
-	if len(afchain.DataToolSpecs()) != 5 {
-		t.Fatalf("expected 5 data tools, got %d", len(afchain.DataToolSpecs()))
+	data := afchain.DataToolSpecs()
+	if len(data) != 5 {
+		t.Fatalf("expected 5 data tools, got %d", len(data))
+	}
+	props, _ := data[0].Parameters["properties"].(map[string]any)
+	if _, ok := props["managed_wallet_id"]; !ok {
+		t.Fatalf("expected managed_wallet_id in balance tool schema")
 	}
 	if len(afchain.WatcherToolSpecs()) != 6 {
 		t.Fatalf("expected 6 watcher tools, got %d", len(afchain.WatcherToolSpecs()))
+	}
+}
+
+func TestCapitalPulseExcludesFutureAndLedgerPrunesSeenHorizon(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	buckets := []afchain.CompactedBucket{
+		{BucketStart: now.Add(-time.Hour), Chain: "bittensor", MarketID: "118", FlowType: afchain.FlowStake, TotalAmount: 50},
+		{BucketStart: now.Add(2 * time.Hour), Chain: "bittensor", MarketID: "118", FlowType: afchain.FlowStake, TotalAmount: 999},
+	}
+	pulse := afchain.ComputeCapitalPulse(buckets, "bittensor", 24*time.Hour, now)
+	if math.Abs(pulse.NetFlow-50) > 1e-9 {
+		t.Fatalf("future bucket leaked into capital pulse: %+v", pulse)
+	}
+
+	ledger := afchain.NewFlowLedgerWithHorizon(time.Hour)
+	ledger.Append(afchain.FlowEvent{EventID: "old", Chain: "bittensor", Timestamp: now.Add(-3 * time.Hour), MarketID: "118", ActorRef: "a", FlowType: afchain.FlowStake, Amount: 10})
+	ledger.Compact(time.Hour)
+	if ledger.SeenCount() != 1 {
+		t.Fatalf("expected 1 seen id, got %d", ledger.SeenCount())
+	}
+	ledger.Append(afchain.FlowEvent{EventID: "new", Chain: "bittensor", Timestamp: now, MarketID: "118", ActorRef: "a", FlowType: afchain.FlowStake, Amount: 10})
+	ledger.Compact(time.Hour)
+	if ledger.SeenCount() != 1 {
+		t.Fatalf("expected old seen id pruned past horizon, got %d", ledger.SeenCount())
+	}
+}
+
+func TestIdleActorEvictionAndBoundedPrivacyBlocks(t *testing.T) {
+	t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	matcher := afchain.NewRotationMatcher(10 * time.Minute)
+	matcher.Observe(afchain.FlowEvent{EventID: "u-idle", Chain: "bittensor", Timestamp: t0, MarketID: "1", ActorRef: "idle_actor", FlowType: afchain.FlowUnstake, Amount: 10})
+	if matcher.PendingActorCount() != 1 {
+		t.Fatalf("expected 1 pending actor")
+	}
+	matcher.Observe(afchain.FlowEvent{EventID: "u-later", Chain: "bittensor", Timestamp: t0.Add(20 * time.Minute), MarketID: "1", ActorRef: "active_actor", FlowType: afchain.FlowUnstake, Amount: 10})
+	if matcher.PendingActorCount() != 1 {
+		t.Fatalf("expected expired idle actor swept, got %d", matcher.PendingActorCount())
+	}
+
+	tracker := afchain.NewRollingThresholdTracker(10*time.Minute, 100, 1, 5*time.Minute)
+	tracker.Observe(afchain.FlowEvent{Chain: "bittensor", Timestamp: t0, ActorRef: "idle_actor", Amount: 50})
+	tracker.Observe(afchain.FlowEvent{Chain: "bittensor", Timestamp: t0.Add(20 * time.Minute), ActorRef: "active_actor", Amount: 50})
+	if tracker.TrackedActorCount() != 1 {
+		t.Fatalf("expected idle tracker actor evicted, got %d", tracker.TrackedActorCount())
+	}
+
+	router, err := afchain.NewAlertRouter(afchain.WatcherSpec{
+		ID: "w-bound", OwnerID: "owner_1", Chain: "bittensor", FeedType: afchain.FeedOwnerActivity, Audience: afchain.AudienceOwnerOnly,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertRouter: %v", err)
+	}
+	for i := range 1050 {
+		router.Route(afchain.Alert{ID: fmt.Sprintf("b-%d", i), FeedType: afchain.FeedOwnerActivity, Audience: afchain.AudienceOwnerOnly}, "other_user", t0)
+	}
+	blocks := router.PrivacyBlocks()
+	if len(blocks) != 1000 || blocks[0].Alert.ID != "b-50" {
+		t.Fatalf("expected privacy blocks bounded to newest 1000, got len=%d first=%s", len(blocks), blocks[0].Alert.ID)
 	}
 }

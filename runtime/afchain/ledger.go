@@ -28,25 +28,41 @@ type bucketKey struct {
 	flowType   FlowType
 }
 
+// DefaultSeenHorizon is the replay deduplication horizon retained across
+// FlowLedger.Compact calls so long-lived ledgers do not grow unboundedly.
+const DefaultSeenHorizon = 24 * time.Hour
+
 // FlowLedger provides deduplicated ingestion and deterministic time-bucket
 // compaction for chain capital flow events.
 type FlowLedger struct {
-	mu        sync.Mutex
-	seenIDs   map[string]struct{}
-	raw       []FlowEvent
-	compacted map[bucketKey]*CompactedBucket
+	mu          sync.Mutex
+	seenHorizon time.Duration
+	seenIDs     map[string]time.Time
+	raw         []FlowEvent
+	compacted   map[bucketKey]*CompactedBucket
 }
 
-// NewFlowLedger creates an empty FlowLedger.
+// NewFlowLedger creates an empty FlowLedger with DefaultSeenHorizon replay dedup.
 func NewFlowLedger() *FlowLedger {
+	return NewFlowLedgerWithHorizon(DefaultSeenHorizon)
+}
+
+// NewFlowLedgerWithHorizon creates a FlowLedger that retains accepted EventIDs
+// for replayHorizon past the latest compacted event timestamp. A non-positive
+// horizon falls back to DefaultSeenHorizon.
+func NewFlowLedgerWithHorizon(replayHorizon time.Duration) *FlowLedger {
+	if replayHorizon <= 0 {
+		replayHorizon = DefaultSeenHorizon
+	}
 	return &FlowLedger{
-		seenIDs:   make(map[string]struct{}),
-		compacted: make(map[bucketKey]*CompactedBucket),
+		seenHorizon: replayHorizon,
+		seenIDs:     make(map[string]time.Time),
+		compacted:   make(map[bucketKey]*CompactedBucket),
 	}
 }
 
-// Append records ev unless its EventID has already been accepted.
-// Empty EventIDs are rejected.
+// Append records ev unless its EventID has already been accepted within the
+// ledger's replay horizon. Empty EventIDs are rejected.
 func (l *FlowLedger) Append(ev FlowEvent) bool {
 	if ev.EventID == "" {
 		return false
@@ -56,9 +72,20 @@ func (l *FlowLedger) Append(ev FlowEvent) bool {
 	if _, exists := l.seenIDs[ev.EventID]; exists {
 		return false
 	}
-	l.seenIDs[ev.EventID] = struct{}{}
+	ts := ev.Timestamp.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	l.seenIDs[ev.EventID] = ts
 	l.raw = append(l.raw, ev)
 	return true
+}
+
+// SeenCount returns the number of EventIDs currently retained in the dedup map.
+func (l *FlowLedger) SeenCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.seenIDs)
 }
 
 // Compact folds buffered raw events into time buckets of size bucketDur
@@ -79,8 +106,13 @@ func (l *FlowLedger) Compact(bucketDur time.Duration) []CompactedBucket {
 	}
 
 	touched := make(map[bucketKey]struct{}, len(l.raw))
+	var newestTS time.Time
 	for _, ev := range l.raw {
-		ts := ev.Timestamp.UTC().Unix()
+		evTS := ev.Timestamp.UTC()
+		if evTS.After(newestTS) {
+			newestTS = evTS
+		}
+		ts := evTS.Unix()
 		startSec := (ts / bucketSec) * bucketSec
 		if ts < 0 && ts%bucketSec != 0 {
 			startSec -= bucketSec
@@ -116,6 +148,14 @@ func (l *FlowLedger) Compact(bucketDur time.Duration) []CompactedBucket {
 		touched[key] = struct{}{}
 	}
 	l.raw = l.raw[:0]
+	if !newestTS.IsZero() && l.seenHorizon > 0 {
+		pruneBefore := newestTS.Add(-l.seenHorizon)
+		for id, ts := range l.seenIDs {
+			if ts.Before(pruneBefore) {
+				delete(l.seenIDs, id)
+			}
+		}
+	}
 
 	out := make([]CompactedBucket, 0, len(touched))
 	for key := range touched {
@@ -188,7 +228,7 @@ func ComputeCapitalPulse(buckets []CompactedBucket, chain ChainID, window time.D
 		if wantChain != "" && b.Chain != wantChain {
 			continue
 		}
-		if b.BucketStart.Before(cutoff) {
+		if b.BucketStart.Before(cutoff) || b.BucketStart.After(now) {
 			continue
 		}
 		m, ok := byMarket[b.MarketID]
