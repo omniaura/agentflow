@@ -10,7 +10,7 @@ A powerful template engine for AI prompt engineering with type-safe variable int
 Try the [AgentFlow playground](https://agentflow.systems/) in your browser
 or run `af dev ./prompts` to serve a local documentation and test site.
 Use the printed loopback URL. The server reads a snapshot of regular .af
-files in that tree, skipping hidden entries, symlinks, vendor and node_modules.
+files in that tree, skipping hidden entries, symlinks, testdata, vendor and node_modules.
 Choose a file, supply JSON matching the source names, and run the preview.
 The optional expected text checks the rendered prompt character for character.
 Restart to pick up disk changes. The bench never writes files, executes

@@ -54,7 +54,7 @@ func catalog(dir string) ([]studio.File, error) {
 		if e != nil {
 			return e
 		}
-		if name != "." && (strings.HasPrefix(d.Name(), ".") || d.Name() == "vendor" || d.Name() == "node_modules") {
+		if name != "." && (strings.HasPrefix(d.Name(), ".") || d.Name() == "testdata" || d.Name() == "vendor" || d.Name() == "node_modules") {
 			if d.IsDir() {
 				return fs.SkipDir
 			}

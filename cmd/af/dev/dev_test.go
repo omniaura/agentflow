@@ -10,7 +10,10 @@ import (
 
 func TestProject(t *testing.T) {
 	dir := t.TempDir()
-	for _, name := range []string{"greeting.af", ".private.af", "private.txt"} {
+	if err := os.MkdirAll(filepath.Join(dir, "nested", "testdata"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"greeting.af", "nested/testdata/fixture.af", ".private.af", "private.txt"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("Hello </option><script>bad()</script>"), 0600); err != nil {
 			t.Fatal(err)
 		}

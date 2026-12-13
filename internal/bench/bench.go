@@ -114,9 +114,22 @@ func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any)
 			node.GetVar(src, types)
 		}
 	}
-	active := []bool{true}
+	type frame struct{ active, seenElse bool }
+	stack := []frame{{active: true}}
 	for _, n := range p.Nodes {
-		last := len(active) - 1
+		last := len(stack) - 1
+		// Keep the nesting balanced without evaluating skipped expressions.
+		if !stack[last].active {
+			switch n.Kind {
+			case coarse.OptionalBlock, coarse.LoopBlock:
+				stack = append(stack, frame{})
+				continue
+			case coarse.ElseBlock, coarse.EndTag:
+				// These adjust the current frame even when it is inactive.
+			default:
+				continue
+			}
+		}
 		switch n.Kind {
 		case coarse.LoopBlock:
 			return errors.New("Loops are available in generated Go only.")
@@ -124,12 +137,16 @@ func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any)
 			if last == 0 {
 				return errors.New("Unexpected else.")
 			}
-			active[last] = active[last-1] && !active[last]
+			if stack[last].seenElse {
+				return errors.New("Duplicate else.")
+			}
+			stack[last].seenElse = true
+			stack[last].active = stack[last-1].active && !stack[last].active
 		case coarse.EndTag:
 			if last == 0 {
 				return errors.New("Unexpected end tag.")
 			}
-			active = active[:last]
+			stack = stack[:last]
 		case coarse.Var, coarse.OptionalBlock:
 			v := n.GetVar(src, types)
 			if v.Operator != "" {
@@ -147,14 +164,8 @@ func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any)
 					}
 				}
 			}
-			if !active[last] {
-				if n.Kind == coarse.OptionalBlock {
-					active = append(active, false)
-				}
-				continue
-			}
 			if raw == nil && n.Kind == coarse.OptionalBlock {
-				active = append(active, false)
+				stack = append(stack, frame{})
 				continue
 			}
 			value, set, err := typedValue(raw, v.Type)
@@ -162,20 +173,18 @@ func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any)
 				return fmt.Errorf("%s: %w", key, err)
 			}
 			if n.Kind == coarse.OptionalBlock {
-				active = append(active, set)
+				stack = append(stack, frame{active: set})
 			} else {
 				b.WriteString(value)
 			}
 		case coarse.Text:
-			if active[last] {
-				b.Write(n.Get(src))
-			}
+			b.Write(n.Get(src))
 		}
 		if b.Len() > 4*MaxBytes {
 			return errors.New("Rendered prompt exceeds 256 KiB.")
 		}
 	}
-	if len(active) != 1 {
+	if len(stack) != 1 {
 		return errors.New("Close the conditional block.")
 	}
 	return nil

@@ -48,3 +48,23 @@ func TestInputNames(t *testing.T) {
 		}
 	}
 }
+
+func TestConditionalFrames(t *testing.T) {
+	bad := Evaluate(Request{".title Invalid\n<?ok bool>A<else>B<else>C</ok>", `{"ok":true}`})
+	if bad.Error == "" {
+		t.Fatal("duplicate else accepted", bad.Output)
+	}
+	for _, inner := range []string{
+		`<?level eq "advanced">expert<else>new</level>`,
+		`<*names []string as name>Hello <!name>!</names>`,
+	} {
+		src := ".title Guard\n<?ok bool>" + inner + "<else>skip</ok>"
+		out := Evaluate(Request{src, `{"ok":false}`})
+		if out.Error != "" || out.Output != "skip" {
+			t.Errorf("inactive %s: %s %s", inner, out.Output, out.Error)
+		}
+		if got := Evaluate(Request{src, `{"ok":true}`}); got.Error == "" {
+			t.Errorf("active %s accepted", inner)
+		}
+	}
+}
