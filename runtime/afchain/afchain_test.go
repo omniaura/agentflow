@@ -301,7 +301,7 @@ func TestToolSpecsInventory(t *testing.T) {
 }
 
 func TestCapitalPulseExcludesFutureAndLedgerPrunesSeenHorizon(t *testing.T) {
-	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Minute)
 	buckets := []afchain.CompactedBucket{
 		{BucketStart: now.Add(-time.Hour), Chain: "bittensor", MarketID: "118", FlowType: afchain.FlowStake, TotalAmount: 50},
 		{BucketStart: now.Add(2 * time.Hour), Chain: "bittensor", MarketID: "118", FlowType: afchain.FlowStake, TotalAmount: 999},
@@ -321,6 +321,12 @@ func TestCapitalPulseExcludesFutureAndLedgerPrunesSeenHorizon(t *testing.T) {
 	ledger.Compact(time.Hour)
 	if ledger.SeenCount() != 1 {
 		t.Fatalf("expected old seen id pruned past horizon, got %d", ledger.SeenCount())
+	}
+	// Future-dated event must not erase recent replay deduplication IDs.
+	ledger.Append(afchain.FlowEvent{EventID: "future", Chain: "bittensor", Timestamp: now.Add(48 * time.Hour), MarketID: "118", ActorRef: "a", FlowType: afchain.FlowStake, Amount: 10})
+	ledger.Compact(time.Hour)
+	if ledger.Append(afchain.FlowEvent{EventID: "new", Chain: "bittensor", Timestamp: now, MarketID: "118", ActorRef: "a", FlowType: afchain.FlowStake, Amount: 10}) {
+		t.Fatalf("future-dated event prematurely erased recent seen ID")
 	}
 }
 

@@ -141,6 +141,9 @@ func (l *FlowLedger) Compact(bucketDur time.Duration) []CompactedBucket {
 	}
 	l.raw = l.raw[:0]
 	if !newestTS.IsZero() && l.seenHorizon > 0 {
+		if wallNow := time.Now().UTC(); newestTS.After(wallNow) {
+			newestTS = wallNow
+		}
 		pruneBefore := newestTS.Add(-l.seenHorizon)
 		for id, ts := range l.seenIDs {
 			if ts.Before(pruneBefore) {
