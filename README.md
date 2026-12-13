@@ -5,6 +5,28 @@
 
 A powerful template engine for AI prompt engineering with type-safe variable interpolation and conditional logic.
 
+## Interactive preview
+
+Try the [AgentFlow playground](https://agentflow.systems/) in your browser
+or run `af dev ./prompts` to serve a local documentation and test site.
+Use the printed loopback URL. The server reads a snapshot of regular .af
+files in that tree, skipping hidden entries, symlinks, testdata, vendor and node_modules.
+Choose a file, supply JSON matching the source names, and run the preview.
+The optional expected text checks the rendered prompt character for character.
+Restart to pick up disk changes. The bench never writes files, executes
+generated code, invokes tools or sends prompts to a model.
+
+The preview interprets scalar variables, nested fields and simple conditionals.
+Each title renders in order with a blank line between prompts. Use the Go panel
+for loops and comparison expressions. Declarations are indexed even when a
+standalone file needs external SQL or sibling definitions to generate. Use
+`af gen prompts` and package tests for complete project bindings.
+
+Both versions share [a templ component](internal/studio/page.templ) and the
+Go parser and generator. Run `go generate ./internal/studio` after editing
+the template, then `sh scripts/build-site.sh` to build the public static site
+into dist. Only the public version uses a WebAssembly worker.
+
 ## Table of Contents
 
 - [Installation](#installation)

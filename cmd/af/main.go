@@ -21,6 +21,7 @@ import (
 	"github.com/omniaura/agentflow/cfg"
 	"github.com/omniaura/agentflow/cmd/af/check"
 	"github.com/omniaura/agentflow/cmd/af/demo"
+	"github.com/omniaura/agentflow/cmd/af/dev"
 	"github.com/omniaura/agentflow/cmd/af/eject"
 	fmtcmd "github.com/omniaura/agentflow/cmd/af/fmt"
 	"github.com/omniaura/agentflow/cmd/af/gen"
@@ -48,6 +49,7 @@ func newRootCommand() *cobra.Command {
 	root.PersistentFlags().StringVar(&cfg.FlagLogLevel, "log", "debug", "Log level")
 	root.AddCommand(check.CMD())
 	root.AddCommand(demo.CMD())
+	root.AddCommand(dev.CMD())
 	root.AddCommand(eject.CMD())
 	root.AddCommand(fmtcmd.CMD())
 	root.AddCommand(gen.CMD())
