@@ -29,6 +29,22 @@ func TestDeclarationAndLimit(t *testing.T) {
 }
 
 func TestLaterType(t *testing.T) {
- out:=Evaluate(Request{".title Count\n<!count> then <!count int>",`{"count":5}`})
- if out.Error!="" || out.Output!="5 then 5" {t.Fatalf("%+v",out)}
+	out := Evaluate(Request{".title Count\n<!count> then <!count int>", `{"count":5}`})
+	if out.Error != "" || out.Output != "5 then 5" {
+		t.Fatalf("%+v", out)
+	}
+}
+
+func TestInputNames(t *testing.T) {
+	const template = ".title Progress\n<!main_writer.current_streak int>"
+	for _, values := range []string{
+		`{"main_writer":{"current_streak":7,"currentStreak":0}}`,
+		`{"mainWriter":{"currentStreak":7}}`,
+		`{"MainWriter":{"CurrentStreak":7}}`,
+	} {
+		out := Evaluate(Request{template, values})
+		if out.Error != "" || out.Output != "7" {
+			t.Errorf("%s: %s %s (%v)", values, out.Error, out.Output, out.Docs)
+		}
+	}
 }

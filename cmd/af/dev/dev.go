@@ -93,7 +93,11 @@ func handler(host string, files []studio.File) http.Handler {
 		}
 		var in bench.Request
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 6*bench.MaxBytes+128))
-		if err != nil || json.Unmarshal(data, &in) != nil {
+		if err != nil {
+			http.Error(w, "Request too large or unreadable. Use at most 64 KiB of source and inputs.", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if json.Unmarshal(data, &in) != nil {
 			http.Error(w, "Invalid preview request.", 400)
 			return
 		}

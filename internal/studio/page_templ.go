@@ -172,7 +172,20 @@ func page(files []File, public bool) templ.Component {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "No model calls. The bench previews scalar inputs, nested fields and simple conditions. Inspect generated Go for loops and comparisons. Project-specific SQL and sibling bindings require the CLI.</p><section id=\"guide\"><h2>Run it in your own project</h2><p>Install the CLI, then point the local server at a directory of .af files. Pick a file above to see its declarations, edit JSON fixtures and check the prompt before spending tokens.</p><pre>go install github.com/omniaura/agentflow/cmd/af@main af dev ./prompts</pre><p>Save your template under prompts/ and generate Go for the package. Use the generated input type’s String method to render it in your application.</p><pre>af gen prompts ./prompts</pre><a href=\"https://github.com/omniaura/agentflow#agentflow-af-syntax\">Language reference ↗</a> <a href=\"https://github.com/omniaura/agentflow#tools\">Tools and routes ↗</a></section></main><footer>Built by <a href=\"https://omniaura.ai/agentflow\">Omni Aura</a> · Makers of <a href=\"https://heyditto.ai/\">Ditto</a> and <a href=\"https://omniaura.ai/omnisynth\">OmniSynth</a></footer></body></html>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "No model calls. The bench previews scalar inputs, nested fields and simple conditions. Inspect generated Go for loops and comparisons. Project-specific SQL and sibling bindings require the CLI.</p><section id=\"guide\"><h2>Run it in your own project</h2><p>Install the CLI, then point the local server at a directory of .af files. Pick a file above to see its declarations, edit JSON fixtures and check the prompt before spending tokens.</p><pre>")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		var templ_7745c5c3_Var9 string
+		templ_7745c5c3_Var9, templ_7745c5c3_Err = templ.JoinStringErrs("go install github.com/omniaura/agentflow/cmd/af@main\naf dev ./prompts")
+		if templ_7745c5c3_Err != nil {
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 83, Col: 84}
+		}
+		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var9))
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 20, "</pre><p>Save your template under prompts/ and generate Go for the package. Use the generated input type’s String method to render it in your application.</p><pre>af gen prompts ./prompts</pre><a href=\"https://github.com/omniaura/agentflow#agentflow-af-syntax\">Language reference ↗</a> <a href=\"https://github.com/omniaura/agentflow#tools\">Tools and routes ↗</a></section></main><footer>Built by <a href=\"https://omniaura.ai/agentflow\">Omni Aura</a> · Makers of <a href=\"https://heyditto.ai/\">Ditto</a> and <a href=\"https://omniaura.ai/omnisynth\">OmniSynth</a></footer></body></html>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}

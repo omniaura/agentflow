@@ -29,7 +29,7 @@ async function run() {
   const id = ++sequence
   const input = { Source: el('source').value, Values: el('values').value }
   show({Output:'Rendering…'})
-  timer = setTimeout(() => { ++sequence; failed() }, 20000)
+  timer = setTimeout(() => { if (sequence === id) { ++sequence; failed() } }, 20000)
   try {
     if (el('wasm')) {
       if (!worker) {
@@ -42,7 +42,8 @@ async function run() {
       return
     }
     const res = await fetch('/preview', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(input)})
-    const result = await res.json()
+    const result = res.ok ? await res.json() :
+      { Error: (await res.text()).trim() || 'Preview request failed (' + res.status + ').' }
     if (id === sequence) show(result)
   } catch {
     if (id === sequence) failed()

@@ -13,6 +13,7 @@ import (
 	"github.com/omniaura/agentflow/pkg/gen/gogen"
 	"github.com/omniaura/agentflow/pkg/token/coarse"
 	"github.com/peyton-spencer/caseconv"
+	"github.com/peyton-spencer/caseconv/bytcase"
 )
 
 const MaxBytes = 64 << 10
@@ -138,7 +139,13 @@ func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any)
 			key := string(bytes.Join(v.Path, []byte(".")))
 			for _, part := range v.Path {
 				obj, _ := raw.(map[string]any)
-				raw = obj[string(part)]
+				// Accept the template spelling first, then the JSON and Go names.
+				var exists bool
+				if raw, exists = obj[string(part)]; !exists {
+					if raw, exists = obj[string(bytcase.ToLowerCamel(part))]; !exists {
+						raw = obj[string(caseconv.CaseCamel.BytCase(part))]
+					}
+				}
 			}
 			if !active[last] {
 				if n.Kind == coarse.OptionalBlock {
@@ -203,5 +210,5 @@ func typedValue(value any, kind string) (string, bool, error) {
 	default:
 		return "", false, fmt.Errorf("%s requires generated Go", kind)
 	}
-	return "", false, fmt.Errorf("provide a %s input", kind)
+	return "", false, fmt.Errorf("expected a value of type %s", kind)
 }
