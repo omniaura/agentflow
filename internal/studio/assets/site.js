@@ -17,6 +17,8 @@ function show(result) {
   el('output').textContent = result.Output || ''
   el('docs').textContent = (result.Docs || []).join('\n')
   el('code').textContent = result.Code || ''
+  document.querySelector('.bar a').hidden = !result.Code
+  document.dispatchEvent(new Event('preview'))
 }
 
 function failed() {
@@ -50,7 +52,10 @@ async function run() {
   }
 }
 
-el('run').onclick = run
+el('run').onclick = () => {
+  run()
+  if (matchMedia('(max-width:760px)').matches) el('run').scrollIntoView({block:'start'})
+}
 el('file').onchange = event => {
   const select = event.target
   el('expected').value = ''
@@ -63,3 +68,42 @@ for (const id of ['source','values']) el(id).oninput = () => {
   show({Output:'Run preview to see changes.'})
 }
 run()
+
+document.querySelector('.edit').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing) {
+    event.preventDefault()
+    if (!event.repeat) el('run').click()
+  }
+})
+document.querySelector('.bar a').onclick = () => { el('generated').open = true }
+if (location.hash === '#generated') el('generated').open = true
+
+if (navigator.clipboard?.writeText) {
+  for (const block of document.querySelectorAll('#code, #guide pre')) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'copy'
+    button.setAttribute('aria-live', 'polite')
+    const label = block.id === 'code' ? 'Copy Go' : 'Copy commands'
+    let reset
+    button.textContent = label
+    button.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(block.textContent)
+        button.textContent = 'Copied'
+      } catch {
+        button.textContent = 'Select and copy manually'
+      }
+      clearTimeout(reset)
+      reset = setTimeout(() => { button.textContent = label }, 2000)
+    }
+    if (block.id === 'code') {
+      button.hidden = !block.textContent
+      block.before(button)
+      document.addEventListener('preview', () => {
+        button.hidden = !block.textContent
+        button.textContent = label
+      })
+    } else block.after(button)
+  }
+}

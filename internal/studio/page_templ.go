@@ -41,12 +41,12 @@ func page(files []File, public bool) templ.Component {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 4, "<link rel=\"stylesheet\" href=\"/assets/site.css\"><script defer src=\"/assets/site.js\"></script></head><body><header><a class=\"brand\" href=\"/\"><span aria-hidden=\"true\">Ⅲ</span> AgentFlow</a><nav><a href=\"#guide\">Quickstart</a><a href=\"https://github.com/omniaura/agentflow\">GitHub ↗</a></nav></header><main>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 4, "<link rel=\"stylesheet\" href=\"/assets/site.css\"><script defer src=\"/assets/prism.js\"></script><script defer src=\"/assets/highlight.js\"></script><script defer src=\"/assets/site.js\"></script></head><body><header><a class=\"brand\" href=\"/\"><span aria-hidden=\"true\">Ⅲ</span> AgentFlow</a><nav><a href=\"#guide\">Quickstart</a><a href=\"https://github.com/omniaura/agentflow\">GitHub ↗</a></nav></header><main>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		if public {
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 5, "<section class=\"hero\"><h1>Turn prompts<br>into <em>typed Go.</em></h1><p>Write an .af file. See the exact words your model will receive, inspect the inputs and take the generated Go back to your editor.</p></section>")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 5, "<section class=\"hero\"><h1>Turn prompts<br>into <em>typed Go.</em></h1><p>Edit an .af template and its JSON inputs. Preview the prompt and inspect the generated Go.</p></section>")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -63,7 +63,7 @@ func page(files []File, public bool) templ.Component {
 		var templ_7745c5c3_Var2 string
 		templ_7745c5c3_Var2, templ_7745c5c3_Err = templruntime.NewAttributeExpression(Beat).Resolve(ctx)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 39, Col: 28}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 41, Col: 28}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var2)
 		if templ_7745c5c3_Err != nil {
@@ -76,7 +76,7 @@ func page(files []File, public bool) templ.Component {
 		var templ_7745c5c3_Var3 string
 		templ_7745c5c3_Var3, templ_7745c5c3_Err = templruntime.NewAttributeExpression(Review).Resolve(ctx)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 40, Col: 30}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 42, Col: 30}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var3)
 		if templ_7745c5c3_Err != nil {
@@ -89,7 +89,7 @@ func page(files []File, public bool) templ.Component {
 		var templ_7745c5c3_Var4 string
 		templ_7745c5c3_Var4, templ_7745c5c3_Err = templruntime.NewAttributeExpression(Tool).Resolve(ctx)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 41, Col: 28}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 43, Col: 28}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var4)
 		if templ_7745c5c3_Err != nil {
@@ -107,7 +107,7 @@ func page(files []File, public bool) templ.Component {
 			var templ_7745c5c3_Var5 string
 			templ_7745c5c3_Var5, templ_7745c5c3_Err = templruntime.NewAttributeExpression(file.Source).Resolve(ctx)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 43, Col: 36}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 45, Col: 36}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var5)
 			if templ_7745c5c3_Err != nil {
@@ -120,7 +120,7 @@ func page(files []File, public bool) templ.Component {
 			var templ_7745c5c3_Var6 string
 			templ_7745c5c3_Var6, templ_7745c5c3_Err = templ.JoinStringErrs(file.Name)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 43, Col: 50}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 45, Col: 50}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var6))
 			if templ_7745c5c3_Err != nil {
@@ -131,33 +131,33 @@ func page(files []File, public bool) templ.Component {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, "</select></label> <button id=\"run\" type=\"button\">Run preview →</button></div><div class=\"panes\"><div class=\"edit\"><label for=\"source\">Template</label> <textarea id=\"source\" rows=\"7\" spellcheck=\"false\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, "</select></label> <a href=\"#generated\">Generated Go ↓</a></div><div class=\"panes\"><div class=\"edit\"><label for=\"source\">Template</label> <textarea id=\"source\" rows=\"6\" spellcheck=\"false\" autocapitalize=\"off\" autocorrect=\"off\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		var templ_7745c5c3_Var7 string
 		templ_7745c5c3_Var7, templ_7745c5c3_Err = templ.JoinStringErrs(Beat)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 52, Col: 63}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 54, Col: 102}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var7))
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, "</textarea> <label for=\"values\">Inputs · JSON</label> <textarea id=\"values\" rows=\"4\" spellcheck=\"false\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, "</textarea> <label for=\"values\">Inputs · JSON</label> <textarea id=\"values\" rows=\"3\" spellcheck=\"false\" autocapitalize=\"off\" autocorrect=\"off\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		var templ_7745c5c3_Var8 string
 		templ_7745c5c3_Var8, templ_7745c5c3_Err = templ.JoinStringErrs(Values)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 54, Col: 65}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 56, Col: 104}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var8))
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, "</textarea></div><div class=\"read\"><h2>Rendered prompt</h2><p id=\"error\" role=\"alert\"></p><pre id=\"output\" aria-live=\"polite\">Loading preview…</pre><h2>Declarations</h2><pre id=\"docs\"></pre></div></div><details><summary>Test an expected prompt</summary> <label for=\"expected\">Expected text</label> <textarea id=\"expected\" rows=\"3\" spellcheck=\"false\"></textarea> <output id=\"comparison\" aria-live=\"polite\"></output></details> <details><summary>Generated Go</summary><pre id=\"code\"></pre></details></section><p class=\"note\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, "</textarea><div class=\"actions\"><button id=\"run\" type=\"button\" aria-keyshortcuts=\"Control+Enter Meta+Enter\">Run preview →</button> <small>Ctrl / ⌘ + Enter</small></div></div><div class=\"read\"><h2>Rendered prompt</h2><p id=\"error\" role=\"alert\"></p><pre id=\"output\" aria-live=\"polite\">Loading preview…</pre><h2>Declarations</h2><pre id=\"docs\"></pre></div></div><details><summary>Test an expected prompt</summary> <label for=\"expected\">Expected text</label> <textarea id=\"expected\" rows=\"3\" spellcheck=\"false\" autocapitalize=\"off\" autocorrect=\"off\"></textarea> <output id=\"comparison\" aria-live=\"polite\"></output></details> <details id=\"generated\"><summary>Generated Go</summary><pre id=\"code\"></pre></details></section><p class=\"note\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -172,20 +172,20 @@ func page(files []File, public bool) templ.Component {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "No model calls. The bench previews scalar inputs, nested fields and simple conditions. Inspect generated Go for loops and comparisons. Project-specific SQL and sibling bindings require the CLI.</p><section id=\"guide\"><h2>Run it in your own project</h2><p>Install the CLI, then point the local server at a directory of .af files. Pick a file above to see its declarations, edit JSON fixtures and check the prompt before spending tokens.</p><pre>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "No model calls. The bench previews scalar inputs, nested fields and simple conditions. Inspect generated Go for loops and comparisons. Project-specific SQL and sibling bindings require the CLI.</p><section id=\"guide\"><h2>Run it in your own project</h2><p>Save your template as prompts/beat.af in a Go module. Install the CLI and start the local playground.</p><pre>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		var templ_7745c5c3_Var9 string
 		templ_7745c5c3_Var9, templ_7745c5c3_Err = templ.JoinStringErrs("go install github.com/omniaura/agentflow/cmd/af@main\naf dev ./prompts")
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 83, Col: 84}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `page.templ`, Line: 89, Col: 84}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var9))
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 20, "</pre><p>Save your template under prompts/ and generate Go for the package. Use the generated input type’s String method to render it in your application.</p><pre>af gen prompts ./prompts</pre><a href=\"https://github.com/omniaura/agentflow#agentflow-af-syntax\">Language reference ↗</a> <a href=\"https://github.com/omniaura/agentflow#tools\">Tools and routes ↗</a></section></main><footer>Built by <a href=\"https://omniaura.ai/agentflow\">Omni Aura</a> · Makers of <a href=\"https://heyditto.ai/\">Ditto</a> and <a href=\"https://omniaura.ai/omnisynth\">OmniSynth</a></footer></body></html>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 20, "</pre><p>Open the printed URL and select your file. In another terminal, generate Go for the package. Use the generated input type’s String method to render it in your application.</p><pre>af gen prompts ./prompts</pre><a href=\"https://github.com/omniaura/agentflow#agentflow-af-syntax\">Language reference ↗</a> <a href=\"https://github.com/omniaura/agentflow#tools\">Tools and routes ↗</a></section></main><footer>Built by <a href=\"https://omniaura.ai/agentflow\">Omni Aura</a> · Makers of <a href=\"https://heyditto.ai/\">Ditto</a> and <a href=\"https://omniaura.ai/omnisynth\">OmniSynth</a></footer></body></html>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
