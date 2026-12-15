@@ -186,10 +186,8 @@ function inputs(useFields) {
   const controls = el('controls')
   controls.hidden = !form
   controls.replaceChildren()
-  if (!form) {
-    values.dispatchEvent(new Event('refresh'))
-    return
-  }
+  values.dispatchEvent(new Event('refresh'))
+  if (!form) return
   for (const field of fields) {
     const label = document.createElement('label')
     const value = JSON.parse(field.raw)
@@ -204,6 +202,7 @@ function inputs(useFields) {
       if (typeof value === 'number' && !/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw)) {
         el('validation').textContent = 'Enter a JSON number for ' + field.path
         input.setAttribute('aria-invalid','true')
+        values.dispatchEvent(new Event('refresh'))
         ++sequence
         clearTimeout(delayed)
         show({Output:'Correct the highlighted number to preview.'})
