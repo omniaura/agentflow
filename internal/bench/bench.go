@@ -144,10 +144,10 @@ func EvaluateProject(in Request, name string, catalog map[string]string) (out Re
 func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any) error {
 	types := inputTypes(src, p)
 	type frame struct {
-		active, seenElse bool
-		alias, kind      string
-		items            []any
-		start            int
+		active, seenElse, loop bool
+		alias, kind            string
+		items                  []any
+		start                  int
 	}
 	stack := []frame{{active: true}}
 	for i, steps := 0, 0; i < len(p.Nodes); i, steps = i+1, steps+1 {
@@ -160,7 +160,7 @@ func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any)
 		if !stack[last].active {
 			switch n.Kind {
 			case coarse.OptionalBlock, coarse.LoopBlock:
-				stack = append(stack, frame{})
+				stack = append(stack, frame{loop: n.Kind == coarse.LoopBlock})
 				continue
 			case coarse.ElseBlock, coarse.EndTag:
 				// These adjust the current frame even when it is inactive.
@@ -186,10 +186,13 @@ func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any)
 			if !ok {
 				return fmt.Errorf("%s: expected an array", parts[0])
 			}
-			stack = append(stack, frame{active: len(items) > 0, alias: parts[3], kind: strings.TrimPrefix(parts[1], "[]"), items: items, start: i})
+			stack = append(stack, frame{loop: true, active: len(items) > 0, alias: parts[3], kind: strings.TrimPrefix(parts[1], "[]"), items: items, start: i})
 		case coarse.ElseBlock:
 			if last == 0 {
 				return errors.New("Unexpected else.")
+			}
+			if stack[last].loop {
+				return errors.New("Loops cannot have an else branch.")
 			}
 			if stack[last].seenElse {
 				return errors.New("Duplicate else.")

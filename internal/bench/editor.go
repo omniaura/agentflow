@@ -78,8 +78,8 @@ func sample(file ast.File) string {
 				continue
 			case coarse.LoopBlock:
 				parts := strings.Fields(string(n.Get(file.Content)))
-				if len(parts) != 4 {
-					continue
+				if len(parts) != 4 || parts[2] != "as" {
+					return ""
 				}
 				path = bytes.Split([]byte(parts[0]), []byte("."))
 				alias = parts[3]
