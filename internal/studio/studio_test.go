@@ -24,7 +24,7 @@ func TestEditorAssets(t *testing.T) {
 			t.Fatal(err)
 		}
 		html := buf.String()
-		for _, name := range []string{"prism.js", "highlight.js", "site.js"} {
+		for _, name := range []string{"prism.js", "highlight.js", "site.js", "project.js"} {
 			if _, err := Assets.ReadFile("assets/" + name); err != nil {
 				t.Fatal(err)
 			}

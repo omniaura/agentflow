@@ -11,14 +11,17 @@ Try the [AgentFlow playground](https://agentflow.systems/) in your browser
 or run `af dev ./prompts` to serve a local documentation and test site.
 Use the printed loopback URL. The server reads a snapshot of regular .af
 files in that tree, skipping hidden entries, symlinks, testdata, vendor and node_modules.
-Choose a file, supply JSON matching the source names, and run the preview.
+Search by path or prompt text, or drop UTF-8 .af files into the browser.
+Each file keeps its own draft for the tab session. Edit the generated fields
+or switch to JSON. Fill sample replaces the fixture with example values.
+The editor shares its semantic token classifier with the AgentFlow language
+server and uses a lightweight grammar while the compiler is busy.
 The optional expected text checks the rendered prompt character for character.
 Restart to pick up disk changes. The bench never writes files, executes
 generated code, invokes tools or sends prompts to a model.
 
-The preview interprets scalar variables, nested fields and simple conditionals.
-Each title renders in order with a blank line between prompts. Use the Go panel
-for loops and comparison expressions. Declarations are indexed even when a
+The preview interprets scalar variables, nested fields, literal comparisons and bounded loops.
+Each title renders in order with a blank line between prompts. The local server resolves tools and patterns from the same directory in the startup snapshot. Declarations are indexed even when a
 standalone file needs external SQL or sibling definitions to generate. Use
 `af gen prompts` and package tests for complete project bindings.
 
@@ -26,6 +29,22 @@ Both versions share [a templ component](internal/studio/page.templ) and the
 Go parser and generator. Run `go generate ./internal/studio` after editing
 the template, then `sh scripts/build-site.sh` to build the public static site
 into dist. Only the public version uses a WebAssembly worker.
+
+### Offline prompt checks
+
+```sh
+af inputs greeting.af > fixture.json
+# Edit fixture.json, then render the exact text without adding a newline.
+af render greeting.af --inputs fixture.json > prompt.txt
+af tokens prompt.txt --json --max 4096
+```
+
+Use `-` for stdin in place of a file. The preview accepts up to 64 KiB of
+template and JSON combined. Use generated Go for field-to-field comparisons
+and package-specific dependencies. Token counting accepts up to 4 MiB of UTF-8
+text, defaults to `o200k_base`, and supports `--encoding cl100k_base`. It counts
+text only, excluding provider-specific chat framing and tool schemas. A positive
+`--max` makes an over-budget count exit nonzero after printing the count.
 
 ## Table of Contents
 

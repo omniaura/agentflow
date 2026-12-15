@@ -1,6 +1,6 @@
 // Keep the textarea as the sole editing, selection and accessibility surface.
 if (window.Prism) {
-  const type = /\b(?:string|int|bool|float32|float64|object|array|number|boolean)\b/
+  const type = /\b(?:string|int|bool|float|float32|float64|object|array|number|boolean)\b/
   const grammars = {
     af: {
       comment: /^[ \t]*#(?!#|[ \t]*\p{Extended_Pictographic}).*/mu,
@@ -71,7 +71,25 @@ if (window.Prism) {
     input.addEventListener('input', refresh)
     input.addEventListener('scroll', sync)
     if (window.ResizeObserver) new ResizeObserver(sync).observe(input)
-    document.getElementById('file').addEventListener('change', () => queueMicrotask(refresh))
+    input.addEventListener('refresh', refresh)
+    if (id === 'source') document.addEventListener('preview', ({detail}) => {
+      const parts = detail?.Highlights
+      if (!parts || parts.map(part => part[1]).join('') !== input.value) return
+      const fragment = document.createDocumentFragment()
+      for (const [type, text] of parts) {
+        if (!type || type === 'string') fragment.append(text)
+        else {
+          const span = document.createElement('span')
+          span.className = 'token ' + type
+          span.textContent = text
+          fragment.append(span)
+        }
+      }
+      if (input.value.endsWith('\n')) fragment.append(' ')
+      mirror.replaceChildren(fragment)
+      wrapper.classList.add('painted')
+      sync()
+    })
     refresh()
   }
   for (const node of document.querySelectorAll('#guide pre')) paint(node, node.textContent, 'shell')

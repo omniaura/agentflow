@@ -15,7 +15,10 @@ limitations under the License.
 */
 package lsp
 
-import protocol "github.com/tliron/glsp/protocol_3_16"
+import (
+	"github.com/omniaura/agentflow/internal/syntax"
+	protocol "github.com/tliron/glsp/protocol_3_16"
+)
 
 // LSP Protocol structures
 // Based on the Language Server Protocol specification: https://microsoft.github.io/language-server-protocol/
@@ -280,18 +283,18 @@ type PublishDiagnosticsParams struct {
 
 // Token types for AgentFlow
 const (
-	TokenTypeKeyword   = "keyword"
-	TokenTypeVariable  = "variable"
-	TokenTypeString    = "string"
-	TokenTypeComment   = "comment"
-	TokenTypeOperator  = "operator"
-	TokenTypeType      = "type"
-	TokenTypeParameter = "parameter"
-	TokenTypeDecorator = "decorator"
-	TokenTypeFunction  = "function"
-	TokenTypeProperty  = "property"
-	TokenTypeTagOpen   = "tagOpen"
-	TokenTypeTagClose  = "tagClose"
+	TokenTypeKeyword   = syntax.TokenTypeKeyword
+	TokenTypeVariable  = syntax.TokenTypeVariable
+	TokenTypeString    = syntax.TokenTypeString
+	TokenTypeComment   = syntax.TokenTypeComment
+	TokenTypeOperator  = syntax.TokenTypeOperator
+	TokenTypeType      = syntax.TokenTypeType
+	TokenTypeParameter = syntax.TokenTypeParameter
+	TokenTypeDecorator = syntax.TokenTypeDecorator
+	TokenTypeFunction  = syntax.TokenTypeFunction
+	TokenTypeProperty  = syntax.TokenTypeProperty
+	TokenTypeTagOpen   = syntax.TokenTypeTagOpen
+	TokenTypeTagClose  = syntax.TokenTypeTagClose
 )
 
 // Token modifiers for AgentFlow

@@ -10,7 +10,7 @@ function compare() {
 el('expected').oninput = compare
 
 function show(result) {
-  actual = result.Error || !result.Code ? undefined : result.Output
+  actual = result.Error || !result.Code || !result.Titles?.length ? undefined : result.Output
   compare()
   clearTimeout(timer)
   el('error').textContent = result.Error || ''
@@ -18,7 +18,8 @@ function show(result) {
   el('docs').textContent = (result.Docs || []).join('\n')
   el('code').textContent = result.Code || ''
   document.querySelector('.bar a').hidden = !result.Code
-  document.dispatchEvent(new Event('preview'))
+  el('size').textContent = actual ? Array.from(actual).length + ' characters · ' + new TextEncoder().encode(actual).length + ' bytes' : ''
+  document.dispatchEvent(new CustomEvent('preview', {detail: result}))
 }
 
 function failed() {
@@ -27,7 +28,10 @@ function failed() {
   show({ Error: 'Preview unavailable. Check your source and retry.' })
 }
 
+let delayed
 async function run() {
+  clearTimeout(delayed)
+  if (document.querySelector('#controls [aria-invalid]')) return
   const id = ++sequence
   const input = { Source: el('source').value, Values: el('values').value }
   show({Output:'Rendering…'})
@@ -43,6 +47,7 @@ async function run() {
       worker.postMessage({id,input})
       return
     }
+    input.Name = el('current').dataset.project
     const res = await fetch('/preview', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(input)})
     const result = res.ok ? await res.json() :
       { Error: (await res.text()).trim() || 'Preview request failed (' + res.status + ').' }
@@ -56,19 +61,6 @@ el('run').onclick = () => {
   run()
   if (matchMedia('(max-width:760px)').matches) el('run').scrollIntoView({block:'start'})
 }
-el('file').onchange = event => {
-  const select = event.target
-  el('expected').value = ''
-  el('source').value = select.value
-  el('values').value = [el('values').defaultValue,'{"project":{"name":"AgentFlow"}}'][select.selectedIndex] || '{}'
-  run()
-}
-for (const id of ['source','values']) el(id).oninput = () => {
-  ++sequence
-  show({Output:'Run preview to see changes.'})
-}
-run()
-
 document.querySelector('.edit').addEventListener('keydown', event => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing) {
     event.preventDefault()
