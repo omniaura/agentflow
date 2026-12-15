@@ -2,7 +2,6 @@
 // overwrite a newer save acknowledgement.
 const projectFile = file => file?.group === 'Project'
 const dirty = file => (file === active ? source.value : file.source) !== file.disk
-const normalize = text => text.replace(/\r\n?/g, '\n')
 let version = '', pending = Promise.resolve(), polling = false, writing = false
 let selectedCase, rendered, message = '', caseError = ''
 

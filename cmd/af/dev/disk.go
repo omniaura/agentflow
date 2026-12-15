@@ -140,8 +140,10 @@ func (p *project) apply(in diskRequest) (reply diskReply, err error) {
 	switch in.Action {
 	case "sync":
 	case "save":
-		text := strings.ReplaceAll(in.Source, "\r\n", "\n")
-		if strings.Contains(src, "\r\n") && !strings.Contains(strings.ReplaceAll(src, "\r\n", ""), "\n") {
+		text := editorText(in.Source)
+		if strings.Contains(src, "\r") && !strings.Contains(src, "\n") {
+			text = strings.ReplaceAll(text, "\n", "\r")
+		} else if strings.Contains(src, "\r\n") && !strings.Contains(strings.ReplaceAll(src, "\r\n", ""), "\n") {
 			text = strings.ReplaceAll(text, "\n", "\r\n")
 		}
 		if len(text) > bench.MaxBytes || strings.IndexByte(text, 0) >= 0 {

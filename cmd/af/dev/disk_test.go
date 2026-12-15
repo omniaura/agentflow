@@ -122,3 +122,19 @@ func TestDiskGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestLineEndings(t *testing.T) {
+	_, p := fixture(t)
+	for _, newline := range []string{"\r", "\n", "\r\n"} {
+		data := []byte("one" + newline + "two")
+		if err := p.root.WriteFile("source.af", data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.apply(diskRequest{Action: "save", Name: "source.af", Revision: revision(data), Source: "one\nthree"}); err != nil {
+			t.Fatal(err)
+		}
+		if saved, err := p.root.ReadFile("source.af"); err != nil || string(saved) != "one"+newline+"three" {
+			t.Fatalf("newline %q: %q %v", newline, saved, err)
+		}
+	}
+}
