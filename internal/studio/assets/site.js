@@ -60,31 +60,38 @@ document.querySelector('.bar a').onclick = () => { el('generated').open = true }
 if (location.hash === '#generated') el('generated').open = true
 
 if (navigator.clipboard?.writeText) {
-  for (const block of document.querySelectorAll('#code, #guide pre')) {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.className = 'copy'
-    button.setAttribute('aria-live', 'polite')
-    const label = block.id === 'code' ? 'Copy Go' : 'Copy commands'
-    let reset
-    button.textContent = label
+  for (const snippet of document.querySelectorAll('.snippet')) {
+    const block = snippet.querySelector('pre')
+    const button = snippet.querySelector('button')
+    const status = snippet.querySelector('[role=status]')
+    let timer, attempt = 0
+    function reset() {
+      attempt++
+      clearTimeout(timer)
+      status.textContent = ''
+      button.classList.remove('copied')
+      button.hidden = !block.textContent
+    }
+    reset()
+    if (block.id === 'code') document.addEventListener('preview', reset)
     button.onclick = async () => {
+      reset()
+      const current = attempt
       try {
         await navigator.clipboard.writeText(block.textContent)
-        button.textContent = 'Copied'
+        if (current !== attempt) return
+        button.classList.add('copied')
+        status.textContent = 'Copied'
       } catch {
-        button.textContent = 'Select and copy manually'
+        if (current !== attempt) return
+        const range = document.createRange()
+        range.selectNodeContents(block)
+        const selection = window.getSelection()
+        selection.removeAllRanges()
+        selection.addRange(range)
+        status.textContent = 'Copy manually'
       }
-      clearTimeout(reset)
-      reset = setTimeout(() => { button.textContent = label }, 2000)
+      timer = setTimeout(reset, 2000)
     }
-    if (block.id === 'code') {
-      button.hidden = !block.textContent
-      block.before(button)
-      document.addEventListener('preview', () => {
-        button.hidden = !block.textContent
-        button.textContent = label
-      })
-    } else block.after(button)
   }
 }
