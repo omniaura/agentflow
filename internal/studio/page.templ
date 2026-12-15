@@ -14,6 +14,8 @@ templ page(files []File, public bool) {
 				<meta name="robots" content="noindex"/>
 			}
 			<link rel="stylesheet" href="/assets/site.css"/>
+			<script defer src="/assets/prism.js"></script>
+			<script defer src="/assets/highlight.js"></script>
 			<script defer src="/assets/site.js"></script>
 		</head>
 		<body>
@@ -25,7 +27,7 @@ templ page(files []File, public bool) {
 				if public {
 					<section class="hero">
 						<h1>Turn prompts<br/>into <em>typed Go.</em></h1>
-						<p>Write an .af file. See the exact words your model will receive, inspect the inputs and take the generated Go back to your editor.</p>
+						<p>Edit an .af template and its JSON inputs. Preview the prompt and inspect the generated Go.</p>
 					</section>
 				} else {
 					<h1>Project bench</h1>
@@ -44,14 +46,18 @@ templ page(files []File, public bool) {
 								}
 							</select>
 						</label>
-						<button id="run" type="button">Run preview →</button>
+						<a href="#generated">Generated Go ↓</a>
 					</div>
 					<div class="panes">
 						<div class="edit">
 							<label for="source">Template</label>
-							<textarea id="source" rows="7" spellcheck="false">{ Beat }</textarea>
+							<textarea id="source" rows="6" spellcheck="false" autocapitalize="off" autocorrect="off">{ Beat }</textarea>
 							<label for="values">Inputs · JSON</label>
-							<textarea id="values" rows="4" spellcheck="false">{ Values }</textarea>
+							<textarea id="values" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off">{ Values }</textarea>
+							<div class="actions">
+								<button id="run" type="button" aria-keyshortcuts="Control+Enter Meta+Enter">Run preview →</button>
+								<small>Ctrl / ⌘ + Enter</small>
+							</div>
 						</div>
 						<div class="read">
 							<h2>Rendered prompt</h2>
@@ -64,10 +70,10 @@ templ page(files []File, public bool) {
 					<details>
 						<summary>Test an expected prompt</summary>
 						<label for="expected">Expected text</label>
-						<textarea id="expected" rows="3" spellcheck="false"></textarea>
+						<textarea id="expected" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
 						<output id="comparison" aria-live="polite"></output>
 					</details>
-					<details><summary>Generated Go</summary><pre id="code"></pre></details>
+					<details id="generated"><summary>Generated Go</summary><pre id="code"></pre></details>
 				</section>
 				<p class="note">
 					if public {
@@ -79,9 +85,9 @@ templ page(files []File, public bool) {
 				</p>
 				<section id="guide">
 					<h2>Run it in your own project</h2>
-					<p>Install the CLI, then point the local server at a directory of .af files. Pick a file above to see its declarations, edit JSON fixtures and check the prompt before spending tokens.</p>
+					<p>Save your template as prompts/beat.af in a Go module. Install the CLI and start the local playground.</p>
 					<pre>{ "go install github.com/omniaura/agentflow/cmd/af@main\naf dev ./prompts" }</pre>
-					<p>Save your template under prompts/ and generate Go for the package. Use the generated input type’s String method to render it in your application.</p>
+					<p>Open the printed URL and select your file. In another terminal, generate Go for the package. Use the generated input type’s String method to render it in your application.</p>
 					<pre>af gen prompts ./prompts</pre>
 					<a href="https://github.com/omniaura/agentflow#agentflow-af-syntax">Language reference ↗</a>
 					<a href="https://github.com/omniaura/agentflow#tools">Tools and routes ↗</a>

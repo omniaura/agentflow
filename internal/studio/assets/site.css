@@ -11,8 +11,8 @@ header,footer{padding:1.4rem 0;border-bottom:1px solid var(--rule)}
 a{color:inherit;text-underline-offset:.3em}
 header a{text-decoration:none}
 a:hover,em{color:var(--lime);font-style:normal}
-.hero{padding:4rem 0}
-h1{font-size:clamp(2.25rem,6.15vw,5rem);font-weight:600;line-height:1.02;letter-spacing:-.04em;margin:.6em 0}
+.hero{padding:2rem 0}
+h1{font-size:clamp(2.25rem,5.4vw,4.4rem);font-weight:600;line-height:1.02;letter-spacing:-.04em;margin:.6em 0}
 .hero h1{margin:0;flex-shrink:0}
 .hero p{max-width:34ch;font-size:1.23rem}
 p,footer{color:#c6cabc}
@@ -32,7 +32,7 @@ button:hover{background:#dbffa7}
 textarea{width:100%;resize:vertical;display:block;border:0;background:transparent;padding:.6rem 0;color:inherit;caret-color:var(--lime)}
 #source,#output{margin:0 0 1.2rem;border-bottom:1px solid var(--rule)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.6rem 0;max-height:55vh;overflow:auto}
-#output{font:1.35rem/1.48 system-ui,sans-serif;min-height:10.8rem;padding:.65rem 0 1.2rem}
+#output{font:1.35rem/1.48 system-ui,sans-serif;min-height:10rem;padding:.65rem 0 1.2rem}
 #error{color:#ffae98}
 #error:empty{display:none}
 #code,#guide pre{padding:1.4rem;background:#080a09}
@@ -42,7 +42,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.6rem 0;max-height:55vh;o
 #guide a{display:inline-block;margin:1rem 1rem 0 0;color:var(--lime)}
 footer{border-top:1px solid var(--rule);border-bottom:0}
 @media(max-width:760px){
- .hero{display:block;padding:2rem 0 .8rem}
+ .hero{display:block;padding:1.2rem 0 .2rem}
  .hero p{font-size:1.05rem}
  .panes{display:block}
  .edit{border-right:none;border-bottom:1px solid var(--rule)}
@@ -50,10 +50,62 @@ footer{border-top:1px solid var(--rule);border-bottom:0}
  header,nav{font-size:.82rem;gap:.5rem;flex-wrap:wrap}
  .brand{font-size:1.05rem}
  .bar{gap:.65rem}
- .bar button{width:100%}
+ .bar a{font-size:.82rem}
+ .actions button{width:100%}
+ .actions small{display:none}
  #output{min-height:0}
 }
 
 details label,details textarea,details output{display:block;padding:.7rem 1.4rem}
 details output{color:var(--lime)}
 @media(max-width:760px){.hero h1{font-size:clamp(2.1rem,10vw,4rem)}}
+
+.editor{position:relative;margin-bottom:1rem;border-bottom:1px solid var(--rule)}
+.editor pre,.editor textarea,.editor #source{
+ display:block;width:100%;margin:0;padding:.65rem;border:0;
+ white-space:pre-wrap;overflow-wrap:break-word;overflow:auto;tab-size:4;
+ font:16px/1.55 ui-monospace,monospace;font-variant-ligatures:none;
+}
+.editor pre{position:absolute;inset:0;height:100%;max-height:none;pointer-events:none;visibility:hidden}
+.editor textarea{position:relative;background:#111512}
+@media(forced-colors:none){
+ .painted pre{visibility:visible;background:#111512}
+ .painted textarea{background:transparent;color:transparent}
+ .painted textarea::selection{color:#101312;background:#c4f76a}
+}
+.token.keyword,.token.operator{color:#c4f76a}
+.token.property,.token.variable,.token.function{color:#85dafa}
+.token.string,.token.char{color:#ffd193}
+.token.type,.token.number,.token.boolean,.token.builtin{color:#e8aeff}
+.token.comment{color:#a4b7a9}
+.token.punctuation{color:#c0cabe}
+
+.actions{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+.actions small{color:#c6cabc}
+.bar a{color:var(--lime)}
+.edit label{margin-bottom:.35rem}
+#error,.note{overflow-wrap:anywhere}
+summary:hover{background:#30382d}
+.copy{background:transparent;border-color:#62695b;color:var(--lime);font-size:.85rem;padding:.4rem .8rem}
+.copy:hover{background:#30382d}
+#generated .copy{margin:1rem 1.4rem 0}
+#guide pre,#code{margin:.5rem 0}
+@media(max-width:760px){
+ .editor #source{min-height:12.25rem}
+ .bar label,.bar select{flex:1}
+ .bar a{display:none}
+ .edit .actions{gap:0}
+}
+@media(min-width:761px) and (max-height:800px){
+ .hero{padding:1rem 0}
+ .hero p{margin:.5rem 0}
+ .hero h1{font-size:3.2rem}
+ .edit,.read,.bar{padding:.85rem 1.2rem}
+}
+#run{scroll-margin-top:1rem}
+
+@media(max-width:360px){
+ .bar label{gap:.4rem}
+ .bar select{padding-inline:.35rem}
+ .editor #source{min-height:15.5rem}
+}
