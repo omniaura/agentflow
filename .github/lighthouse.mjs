@@ -15,6 +15,8 @@ const runs = Number(count);
 if (!root || ![3, 5].includes(runs) || !routes.length) {
   throw new Error("Usage: node lighthouse.mjs <build-directory> <3|5> / [routes...]");
 }
+// Lighthouse 13.8 includes agentic-browsing in both built-in presets.
+// It rounds category scores to two decimals before returning the LHR.
 const categories = ["performance", "accessibility", "best-practices", "seo", "agentic-browsing"];
 const reportDir = resolve("lighthouse-reports", basename(resolve(root)));
 mkdirSync(reportDir, { recursive: true });
@@ -37,7 +39,7 @@ async function audit(chrome, route, device) {
       { port: chrome.port, output: "json", logLevel: "error", disableFullPageScreenshot: true },
       device === "desktop" ? desktop : undefined,
     );
-    const name = (route === "/" ? "home" : route.replace(/[^a-z0-9]+/gi, "-")) + "-" + device;
+    const name = (route === "/" ? "home" : encodeURIComponent(route)) + "-" + device;
     writeFileSync(resolve(reportDir, name + "-" + i + ".json"), JSON.stringify(lhr));
     if (
       lhr.runtimeError ||
