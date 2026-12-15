@@ -62,7 +62,7 @@ func compare(value string, v token.VarInfo) (bool, error) {
 			return false, err
 		}
 		order = cmp.Compare(left, right)
-	case "float32", "float64":
+	case "float", "float32", "float64":
 		bits := 64
 		if v.Type == "float32" {
 			bits = 32

@@ -89,6 +89,9 @@ func handler(host string, files []studio.File) http.Handler {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /{$}", studio.Page(files, false))
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, studio.Assets, "assets/favicon.ico")
+	})
 	mux.Handle("GET /assets/", http.FileServerFS(studio.Assets))
 	mux.HandleFunc("POST /preview", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Origin") != "http://"+host || r.Header.Get("Content-Type") != "application/json" {

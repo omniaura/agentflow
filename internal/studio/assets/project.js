@@ -136,7 +136,12 @@ el('upload').onchange = event => {
 for (const type of ['dragover','drop']) document.addEventListener(type, event => {
   if (!event.dataTransfer.types.includes('Files')) return
   event.preventDefault()
+  document.querySelector('.bench').classList.toggle('dragging', type !== 'drop')
   if (type === 'drop') openFiles(event.dataTransfer.files)
+})
+
+document.addEventListener('dragleave', event => {
+  if (!event.relatedTarget) document.querySelector('.bench').classList.remove('dragging')
 })
 
 // Index primitive values in validated JSON. Patch a single literal so other

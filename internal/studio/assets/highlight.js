@@ -1,6 +1,6 @@
 // Keep the textarea as the sole editing, selection and accessibility surface.
 if (window.Prism) {
-  const type = /\b(?:string|int|bool|float32|float64|object|array|number|boolean)\b/
+  const type = /\b(?:string|int|bool|float|float32|float64|object|array|number|boolean)\b/
   const grammars = {
     af: {
       comment: /^[ \t]*#(?!#|[ \t]*\p{Extended_Pictographic}).*/mu,

@@ -271,7 +271,7 @@ func typedValue(value any, kind string) (string, bool, error) {
 				return strconv.FormatInt(v, 10), v != 0, nil
 			}
 		}
-	case "float32", "float64":
+	case "float", "float32", "float64":
 		bits := 64
 		if kind == "float32" {
 			bits = 32

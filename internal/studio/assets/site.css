@@ -144,10 +144,11 @@ button:disabled{opacity:.6;cursor:default}
 button[aria-pressed=true],#browse[aria-expanded=true]{background:var(--lime);color:#121511}
 .workspace,.panes{min-width:0}
 @media(min-width:981px){
- .workspace.expanded{display:grid;grid-template-columns:minmax(13rem,20%) minmax(0,1fr)}
+ .workspace:has(#browser:not([hidden])){display:grid;grid-template-columns:minmax(13rem,20%) minmax(0,1fr)}
  .edit,.read{padding:1rem}
 }
 @media(max-width:980px){
+ .workspace:not(.expanded) #browser{display:none}
  #browser{border-bottom:1px solid var(--rule);border-right:none}
  #tree{max-height:36vh}
  .bar{gap:.5rem}
@@ -165,3 +166,7 @@ button[aria-pressed=true],#browse[aria-expanded=true]{background:var(--lime);col
  .project ~ .bench .editor #source{height:38vh;min-height:12rem}
  .project ~ .bench #tree{max-height:70vh}
 }
+
+#size{display:block;min-height:1.5em}
+.bench.dragging{outline:3px dashed var(--lime);outline-offset:4px}
+#tree summary{overflow-wrap:anywhere}

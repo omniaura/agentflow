@@ -48,7 +48,7 @@ func example(kind string) any {
 		return 1
 	case "bool":
 		return true
-	case "float32", "float64":
+	case "float", "float32", "float64":
 		return 1.5
 	case "string", "":
 		return "example"

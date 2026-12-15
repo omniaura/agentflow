@@ -131,3 +131,20 @@ func TestPreviewLoopBudget(t *testing.T) {
 		t.Fatal(out.Error)
 	}
 }
+
+func TestEditorReviewCases(t *testing.T) {
+	src := ".title Rating\n<!rating float>"
+	out := Evaluate(Request{src, "{}"})
+	if got := Evaluate(Request{src, out.Sample}); out.Sample != `{"rating":1.5}` || got.Output != "1.5" {
+		t.Fatalf("%s %q %s", out.Sample, got.Output, got.Error)
+	}
+	if got := Evaluate(Request{".title Level\n<?level eq 'advanced'>expert<else>new</level>", `{"level":"advanced"}`}); got.Output != "expert" {
+		t.Fatal(got.Error, got.Output)
+	}
+	loop := "<*xs []string as x>Hi<else>Bye</xs>"
+	for _, body := range []string{loop, "<?ok bool>" + loop + "</ok>"} {
+		if got := Evaluate(Request{".title Demo\n" + body, `{"ok":false,"xs":[]}`}); got.Error == "" {
+			t.Fatal("invalid loop accepted", body)
+		}
+	}
+}

@@ -13,6 +13,7 @@ templ page(files []File, public bool) {
 			} else {
 				<meta name="robots" content="noindex"/>
 			}
+			<link rel="icon" href="/favicon.ico" type="image/x-icon"/>
 			<link rel="stylesheet" href="/assets/site.css"/>
 			<script defer src="/assets/prism.js"></script>
 			<script defer src="/assets/highlight.js"></script>
@@ -28,7 +29,7 @@ templ page(files []File, public bool) {
 				if public {
 					<section class="hero">
 						<h1>Turn prompts<br/>into <em>typed Go.</em></h1>
-						<p>Edit an .af template and its JSON inputs. Preview the prompt and inspect the generated Go.</p>
+						<p>Drop an .af file or edit an example. Test inputs and inspect the generated Go, all in your browser.</p>
 					</section>
 				} else {
 					<h1 class="project">Prompt explorer</h1>
