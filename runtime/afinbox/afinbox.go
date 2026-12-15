@@ -7,14 +7,16 @@
 //   - A lone message after a quiet channel waits a short randomized delay, so
 //     replies arrive at a human pace instead of instantly.
 //   - A burst is debounced: each new message pushes the turn back by Debounce,
-//     but never past MaxWait after the burst started, and the whole burst is
-//     handed to one turn.
+//     but debouncing never postpones it past MaxWait after the burst started,
+//     and the whole burst is handed to one turn. Rate limits can still defer
+//     the turn further.
 //   - A batch holds at most MaxBatch messages; older overflow is counted, not
 //     kept, so a flood cannot grow the agent's context without bound.
 //   - Message IDs are deduplicated, so overlapping polls are harmless.
 //   - The account's own messages never trigger a turn. A newer own message
-//     drops pending messages it already followed, so a person typing in the
-//     channel themselves is not answered twice.
+//     written by a person (Self) marks everything before it handled, so a
+//     person answering in the channel is not answered twice; the agent's own
+//     posts (Echo) do not, so messages it never saw still get a turn.
 //   - Turns are spaced by MinInterval and capped at MaxPerHour.
 //
 // The package performs no I/O and holds no secrets. State is plain JSON so a
@@ -31,8 +33,13 @@ import (
 type Message struct {
 	ID string    `json:"id"`
 	At time.Time `json:"at"`
-	// Self marks a message written by the watched account itself.
+	// Self marks a message written by the watched account itself, by a
+	// person: it never triggers a turn and marks everything up to it handled.
 	Self bool `json:"self,omitzero"`
+	// Echo marks an own message the host posted automatically (the agent's
+	// reply). It never triggers a turn, and unlike Self it does not mark
+	// earlier messages handled: the agent saw only its batch.
+	Echo bool `json:"echo,omitzero"`
 }
 
 // Policy configures pacing. Zero fields take the defaults in Defaults.
@@ -46,11 +53,13 @@ type Policy struct {
 	LoneDelayMax time.Duration `json:"lone_delay_max"`
 	// Debounce is how long a burst must pause before its turn runs.
 	Debounce time.Duration `json:"debounce"`
-	// MaxWait caps how long the first message of a burst may wait.
+	// MaxWait caps how long debouncing may postpone a burst's first message.
+	// The rate limits in Take may still defer the turn beyond it.
 	MaxWait time.Duration `json:"max_wait"`
 	// MaxBatch caps how many messages one turn receives (newest kept).
 	MaxBatch int `json:"max_batch"`
-	// MinInterval is the minimum spacing between two turns.
+	// MinInterval is the minimum spacing between two turns. Zero takes the
+	// default; a negative value disables the spacing.
 	MinInterval time.Duration `json:"min_interval"`
 	// MaxPerHour caps turns in any rolling hour.
 	MaxPerHour int `json:"max_per_hour"`
@@ -99,7 +108,10 @@ func (p Policy) Normalize() Policy {
 	if p.MaxBatch <= 0 {
 		p.MaxBatch = d.MaxBatch
 	}
-	if p.MinInterval < 0 {
+	switch {
+	case p.MinInterval == 0:
+		p.MinInterval = d.MinInterval
+	case p.MinInterval < 0:
 		p.MinInterval = 0
 	}
 	if p.MaxPerHour <= 0 {
@@ -122,6 +134,12 @@ type State struct {
 	LastMessageAt time.Time `json:"last_message_at,omitzero"`
 	// PendingSince is when the current batch started.
 	PendingSince time.Time `json:"pending_since,omitzero"`
+	// HandledThrough is the newest time known handled: primed history and
+	// anything at or before the account's own latest message.
+	HandledThrough time.Time `json:"handled_through,omitzero"`
+	// Received counts messages queued for the current batch, including any
+	// MaxBatch dropped, so a burst stays a burst after trimming.
+	Received int `json:"received,omitzero"`
 	// Lone records that the current batch started after a quiet channel.
 	Lone bool `json:"lone,omitzero"`
 	// FireAt is when the next turn is due; zero when nothing is pending.
@@ -143,7 +161,9 @@ type Batch struct {
 }
 
 // Observe records newly read messages and returns the updated state. Messages
-// may arrive in any order and may repeat earlier reads.
+// may arrive in any order and may repeat earlier reads. Messages at or before
+// State.HandledThrough (primed history, or anything the account itself
+// answered after) are recorded as seen and never queued.
 func (p Policy) Observe(s State, msgs []Message, now time.Time, rnd Rand) State {
 	p = p.Normalize()
 	s = s.clone()
@@ -159,64 +179,87 @@ func (p Policy) Observe(s State, msgs []Message, now time.Time, rnd Rand) State 
 		if m.At.After(s.LastMessageAt) {
 			s.LastMessageAt = m.At
 		}
+		if m.Echo {
+			continue
+		}
 		if m.Self {
-			// The account already spoke after these; they need no answer.
+			// The account already spoke after these; they need no answer, and
+			// neither does an older message a later read brings in.
+			if m.At.After(s.HandledThrough) {
+				s.HandledThrough = m.At
+			}
 			s.Pending = slices.DeleteFunc(s.Pending, func(q Message) bool { return !q.At.After(m.At) })
+			continue
+		}
+		if !s.HandledThrough.IsZero() && !m.At.After(s.HandledThrough) {
 			continue
 		}
 		if len(s.Pending) == 0 {
 			s.PendingSince = now
 			s.Lone = quiet
 			s.Dropped = 0
+			s.Received = 0
 		}
 		s.Pending = append(s.Pending, m)
+		s.Received++
 		added = true
 	}
 	if over := len(s.Seen) - p.SeenLimit; over > 0 {
 		s.Seen = slices.Delete(s.Seen, 0, over)
 	}
+	// Reads can bring older messages after newer ones: order before keeping
+	// the newest MaxBatch.
+	slices.SortStableFunc(s.Pending, func(a, b Message) int { return a.At.Compare(b.At) })
 	if over := len(s.Pending) - p.MaxBatch; over > 0 {
 		s.Pending = slices.Delete(s.Pending, 0, over)
 		s.Dropped += over
 	}
 	if len(s.Pending) == 0 {
-		s.FireAt, s.PendingSince, s.Lone, s.Dropped = time.Time{}, time.Time{}, false, 0
+		s.FireAt, s.PendingSince, s.Lone, s.Dropped, s.Received = time.Time{}, time.Time{}, false, 0, 0
 		return s
 	}
 	if !added {
 		return s
 	}
-	deadline := s.PendingSince.Add(p.MaxWait)
-	switch {
-	case s.Lone && len(s.Pending) == 1:
+	if s.Lone && s.Received == 1 {
 		s.FireAt = now.Add(p.loneDelay(rnd))
-	default:
-		s.Lone = false
-		s.FireAt = later(s.FireAt, now.Add(p.Debounce))
+		return s
 	}
-	if s.FireAt.After(deadline) {
-		s.FireAt = deadline
+	s.Lone = false
+	s.FireAt = later(s.FireAt, now.Add(p.Debounce))
+	// MaxWait bounds debounce postponement only; Take's rate limits may still
+	// defer the turn further.
+	if deadline := s.PendingSince.Add(p.MaxWait); s.FireAt.After(deadline) {
+		s.FireAt = later(deadline, now)
 	}
 	return s
 }
 
 // Prime marks history as already handled without scheduling a turn. Call it
 // with the first read of a newly watched channel so the backlog is not
-// answered.
+// answered. Handled history is remembered by time (HandledThrough), not only
+// by the bounded ID cache, so it stays handled after the cache evicts it.
 func (p Policy) Prime(s State, msgs []Message) State {
 	p = p.Normalize()
 	s = s.clone()
 	for _, m := range msgs {
+		if m.At.After(s.HandledThrough) {
+			s.HandledThrough = m.At
+		}
+		if m.At.After(s.LastMessageAt) {
+			s.LastMessageAt = m.At
+		}
 		if m.ID == "" || slices.Contains(s.Seen, m.ID) {
 			continue
 		}
 		s.Seen = append(s.Seen, m.ID)
-		if m.At.After(s.LastMessageAt) {
-			s.LastMessageAt = m.At
-		}
 	}
 	if over := len(s.Seen) - p.SeenLimit; over > 0 {
 		s.Seen = slices.Delete(s.Seen, 0, over)
+	}
+	s.Pending = slices.DeleteFunc(s.Pending, func(q Message) bool { return !q.At.After(s.HandledThrough) })
+	if len(s.Pending) == 0 {
+		s.FireAt, s.PendingSince, s.Lone, s.Dropped, s.Received = time.Time{}, time.Time{}, false, 0, 0
 	}
 	return s
 }
@@ -243,7 +286,7 @@ func (p Policy) Take(s State, now time.Time) (Batch, State, bool) {
 		reason = "max_wait"
 	}
 	b := Batch{Messages: s.Pending, Dropped: s.Dropped, Reason: reason}
-	s.Pending, s.Dropped, s.FireAt, s.PendingSince, s.Lone = nil, 0, time.Time{}, time.Time{}, false
+	s.Pending, s.Dropped, s.FireAt, s.PendingSince, s.Lone, s.Received = nil, 0, time.Time{}, time.Time{}, false, 0
 	s.Turns = append(s.Turns, now)
 	return b, s, true
 }

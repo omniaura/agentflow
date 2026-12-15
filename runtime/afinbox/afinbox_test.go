@@ -220,3 +220,82 @@ func TestNormalizeRepairsPolicy(t *testing.T) {
 		t.Fatal("defaults not applied")
 	}
 }
+
+func TestOlderMessageInLaterReadKeepsNewestUnderMaxBatch(t *testing.T) {
+	p := testPolicy
+	p.MaxBatch = 2
+	s := p.Observe(State{}, []Message{msg("b", 20), msg("c", 30)}, t0.Add(30*time.Second), fixed(0))
+	s = p.Observe(s, []Message{msg("a", 10)}, t0.Add(31*time.Second), fixed(0))
+	if len(s.Pending) != 2 || s.Pending[0].ID != "b" || s.Pending[1].ID != "c" || s.Dropped != 1 {
+		t.Fatalf("pending = %+v dropped=%d", s.Pending, s.Dropped)
+	}
+}
+
+func TestBurstSurvivesMaxBatchOfOne(t *testing.T) {
+	p := testPolicy
+	p.MaxBatch = 1
+	s := p.Observe(State{}, []Message{msg("a", 0)}, t0, fixed(0))
+	s = p.Observe(s, []Message{msg("b", 5)}, t0.Add(5*time.Second), fixed(0))
+	if s.Lone {
+		t.Fatal("two messages are a burst even when only one is kept")
+	}
+	if want := t0.Add(50 * time.Second); !s.FireAt.Equal(want) {
+		t.Fatalf("FireAt = %v, want burst debounce %v", s.FireAt, want)
+	}
+}
+
+func TestLoneDelayNotShortenedByMaxWait(t *testing.T) {
+	p := Policy{LoneDelayMin: 60 * time.Second, LoneDelayMax: 90 * time.Second, Debounce: 45 * time.Second, MaxWait: 45 * time.Second}
+	s := p.Observe(State{}, []Message{msg("a", 0)}, t0, fixed(0))
+	if want := t0.Add(60 * time.Second); !s.FireAt.Equal(want) {
+		t.Fatalf("FireAt = %v, want lone delay %v", s.FireAt, want)
+	}
+}
+
+func TestZeroMinIntervalTakesDefault(t *testing.T) {
+	if got := (Policy{}).Normalize().MinInterval; got != Defaults.MinInterval {
+		t.Fatalf("MinInterval = %v", got)
+	}
+	if got := (Policy{MinInterval: -1}).Normalize().MinInterval; got != 0 {
+		t.Fatalf("negative MinInterval = %v, want disabled", got)
+	}
+}
+
+func TestOwnMessageCutoffPersistsAcrossReads(t *testing.T) {
+	p := testPolicy
+	s := p.Observe(State{}, []Message{{ID: "me", At: t0.Add(20 * time.Second), Self: true}}, t0.Add(20*time.Second), fixed(0))
+	s = p.Observe(s, []Message{msg("q", 10)}, t0.Add(21*time.Second), fixed(0))
+	if len(s.Pending) != 0 || !s.FireAt.IsZero() {
+		t.Fatalf("message the owner already followed was queued: %+v", s)
+	}
+	s = p.Observe(s, []Message{msg("later", 30)}, t0.Add(30*time.Second), fixed(0))
+	if len(s.Pending) != 1 {
+		t.Fatal("a newer message must stay eligible")
+	}
+}
+
+func TestPrimedHistoryStaysHandledAfterSeenEviction(t *testing.T) {
+	p := testPolicy
+	p.SeenLimit = 2
+	history := []Message{msg("a", 0), msg("b", 1), msg("c", 2)}
+	s := p.Prime(State{}, history)
+	s = p.Observe(s, history, t0.Add(time.Minute), fixed(0))
+	if _, _, ok := p.Take(s, t0.Add(time.Hour)); ok || len(s.Pending) != 0 {
+		t.Fatalf("evicted primed history was queued: %+v", s.Pending)
+	}
+}
+
+func TestEchoNeitherTriggersNorClearsPending(t *testing.T) {
+	p := testPolicy
+	s := p.Observe(State{}, []Message{msg("q1", 0)}, t0, fixed(0))
+	_, s, _ = p.Take(s, s.FireAt)
+	// Someone asks while the agent is replying; the agent's reply lands after.
+	s = p.Observe(s, []Message{msg("q2", 25), {ID: "reply", At: t0.Add(30 * time.Second), Echo: true}}, t0.Add(30*time.Second), fixed(0))
+	if len(s.Pending) != 1 || s.Pending[0].ID != "q2" {
+		t.Fatalf("echo cleared an unseen question: %+v", s.Pending)
+	}
+	s2 := p.Observe(State{}, []Message{{ID: "e", At: t0, Echo: true}}, t0, fixed(0))
+	if len(s2.Pending) != 0 || !s2.FireAt.IsZero() {
+		t.Fatal("echo triggered a turn")
+	}
+}

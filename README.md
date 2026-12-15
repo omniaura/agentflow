@@ -1359,13 +1359,14 @@ Past 80% of the budget, the compactor microcompacts older tool results, keeping 
 p := afinbox.Defaults // or tune QuietGap, LoneDelayMin/Max, Debounce, MaxWait, MaxBatch, MinInterval, MaxPerHour
 state = p.Prime(state, firstRead)               // a newly watched channel's history is not answered
 state = p.Observe(state, read, now, rand.Int64N) // dedupes IDs, ignores the account's own messages
-if batch, next, ok := p.Take(state, now); ok {
+batch, next, ok := p.Take(state, now)
+state = next // also keeps a FireAt that a rate limit moved
+if ok {
 	runTurn(batch.Messages, batch.Dropped) // one turn for the whole burst
-	state = next
 }
 ```
 
-A lone message after a quiet channel waits a random delay between `LoneDelayMin` and `LoneDelayMax`. A burst waits until the channel pauses for `Debounce`, but never longer than `MaxWait` from its first message. One turn gets at most `MaxBatch` messages, the newest; `Batch.Dropped` counts the rest. A newer message from the watched account removes the pending messages it followed. Turns are spaced by `MinInterval` and capped at `MaxPerHour`. `State` is JSON, so a host can store it per channel and resume after a restart. The package does no I/O.
+A lone message after a quiet channel waits a random delay between `LoneDelayMin` and `LoneDelayMax`. A burst waits until the channel pauses for `Debounce`; debouncing never postpones it past `MaxWait` from its first message, though the rate limits below can. One turn gets at most `MaxBatch` messages, the newest; `Batch.Dropped` counts the rest. A newer message a person wrote from the watched account (`Self`) marks everything before it handled, while the agent's own posts (`Echo`) are skipped without clearing what it has not seen. Primed history stays handled by time, even after the ID cache evicts it. Turns are spaced by `MinInterval` and capped at `MaxPerHour`. `State` is JSON, so a host can store it per channel and resume after a restart. The package does no I/O.
 
 ## Examples
 
