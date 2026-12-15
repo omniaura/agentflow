@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,20 +16,26 @@ import (
 	"github.com/omniaura/agentflow/pkg/gen/gogen"
 	"github.com/omniaura/agentflow/pkg/token/coarse"
 	"github.com/peyton-spencer/caseconv"
-	"github.com/peyton-spencer/caseconv/bytcase"
 )
 
 const MaxBytes = 64 << 10
 
 type Request struct{ Source, Values string }
 type Result struct {
-	Code   string
-	Docs   []string
-	Output string
-	Error  string
+	Titles     []string
+	Highlights [][2]string
+	Sample     string
+	Code       string
+	Docs       []string
+	Output     string
+	Error      string
 }
 
-func Evaluate(in Request) (out Result) {
+func Evaluate(in Request) Result { return EvaluateProject(in, "", nil) }
+
+// EvaluateProject resolves same-directory bindings only from the read-only
+// catalog. The client cannot cause disk reads by supplying a path.
+func EvaluateProject(in Request, name string, catalog map[string]string) (out Result) {
 	defer func() {
 		if recover() != nil {
 			out = Result{Error: "Invalid template. Check the directives and nesting."}
@@ -38,15 +47,19 @@ func Evaluate(in Request) (out Result) {
 	if strings.TrimSpace(in.Source) == "" {
 		return Result{Error: "Enter a prompt or declaration."}
 	}
+	out.Highlights = highlight([]byte(in.Source))
 	file, err := ast.NewFile("preview.af", []byte(in.Source))
 	if err != nil {
-		return Result{Error: err.Error()}
+		out.Error = err.Error()
+		return
 	}
+	out.Sample = sample(file)
 	for _, p := range file.Prompts {
 		title := string(p.Title.Get(file.Content))
 		if title == "" {
 			title = "preview"
 		}
+		out.Titles = append(out.Titles, title)
 		out.Docs = append(out.Docs, title)
 		inputs, err := p.GetInputs(file.Content, caseconv.CaseCamel)
 		if err != nil {
@@ -76,7 +89,29 @@ func Evaluate(in Request) (out Result) {
 		out.Docs = append(out.Docs, "pattern "+v.Name)
 	}
 	var code bytes.Buffer
-	if err := gogen.GenFile(&code, file, "preview"); err != nil {
+	var opts gogen.Options
+	if _, ok := catalog[name]; ok && (len(file.Agents)+len(file.Toolsets)+len(file.Patterns) > 0) {
+		for _, path := range slices.Sorted(maps.Keys(catalog)) {
+			source := catalog[path]
+			if path == name || filepath.Dir(path) != filepath.Dir(name) {
+				continue
+			}
+			sibling, err := ast.NewFile(path, []byte(source))
+			if err != nil {
+				continue
+			}
+			for _, t := range sibling.Tools {
+				opts.SiblingTools = append(opts.SiblingTools, ast.SiblingTool{Path: path, Src: sibling.Content, Tool: t})
+			}
+			for _, a := range sibling.Agents {
+				opts.SiblingTools = append(opts.SiblingTools, ast.SiblingTool{Path: path, Src: sibling.Content, Agent: a})
+			}
+			for _, p := range sibling.Patterns {
+				opts.SiblingPatterns = append(opts.SiblingPatterns, ast.SiblingPattern{Path: path, Src: sibling.Content, Pattern: p})
+			}
+		}
+	}
+	if err := gogen.GenFileOptions(&code, file, "preview", opts); err != nil {
 		out.Error = err.Error()
 		return
 	}
@@ -107,16 +142,19 @@ func Evaluate(in Request) (out Result) {
 }
 
 func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any) error {
-	types := map[string]string{}
-	// A later typed reference can establish the type of an earlier field.
-	for _, node := range p.Nodes {
-		if node.Kind == coarse.Var || node.Kind == coarse.OptionalBlock {
-			node.GetVar(src, types)
-		}
+	types := inputTypes(src, p)
+	type frame struct {
+		active, seenElse bool
+		alias, kind      string
+		items            []any
+		start            int
 	}
-	type frame struct{ active, seenElse bool }
 	stack := []frame{{active: true}}
-	for _, n := range p.Nodes {
+	for i, steps := 0, 0; i < len(p.Nodes); i, steps = i+1, steps+1 {
+		if steps >= 100000 {
+			return errors.New("Preview exceeds 100,000 steps. Use a smaller fixture.")
+		}
+		n := p.Nodes[i]
 		last := len(stack) - 1
 		// Keep the nesting balanced without evaluating skipped expressions.
 		if !stack[last].active {
@@ -132,7 +170,23 @@ func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any)
 		}
 		switch n.Kind {
 		case coarse.LoopBlock:
-			return errors.New("Loops are available in generated Go only.")
+			parts := strings.Fields(string(n.Get(src)))
+			if len(parts) != 4 {
+				return errors.New("Invalid loop.")
+			}
+			path := bytes.Split([]byte(parts[0]), []byte("."))
+			raw := lookup(inputs, path)
+			for j := last; j > 0; j-- {
+				if stack[j].alias == string(path[0]) {
+					raw = lookup(stack[j].items[0], path[1:])
+					break
+				}
+			}
+			items, ok := raw.([]any)
+			if !ok {
+				return fmt.Errorf("%s: expected an array", parts[0])
+			}
+			stack = append(stack, frame{active: len(items) > 0, alias: parts[3], kind: strings.TrimPrefix(parts[1], "[]"), items: items, start: i})
 		case coarse.ElseBlock:
 			if last == 0 {
 				return errors.New("Unexpected else.")
@@ -146,25 +200,30 @@ func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any)
 			if last == 0 {
 				return errors.New("Unexpected end tag.")
 			}
+			if len(stack[last].items) > 1 {
+				stack[last].items = stack[last].items[1:]
+				i = stack[last].start
+				continue
+			}
 			stack = stack[:last]
 		case coarse.Var, coarse.OptionalBlock:
 			v := n.GetVar(src, types)
-			if v.Operator != "" {
-				return errors.New("Comparisons are available in generated Go only.")
-			}
-			var raw any = inputs
 			key := string(bytes.Join(v.Path, []byte(".")))
-			for _, part := range v.Path {
-				obj, _ := raw.(map[string]any)
-				// Accept the template spelling first, then the JSON and Go names.
-				var exists bool
-				if raw, exists = obj[string(part)]; !exists {
-					if raw, exists = obj[string(bytcase.ToLowerCamel(part))]; !exists {
-						raw = obj[string(caseconv.CaseCamel.BytCase(part))]
+			raw := lookup(inputs, v.Path)
+			for j := last; j > 0; j-- {
+				if stack[j].alias != "" && stack[j].alias == string(v.Path[0]) {
+					raw = lookup(stack[j].items[0], v.Path[1:])
+					if len(v.Path) == 1 {
+						v.Type = stack[j].kind
 					}
+					break
 				}
 			}
-			if raw == nil && n.Kind == coarse.OptionalBlock {
+			if obj, ok := raw.(map[string]any); ok && n.Kind == coarse.OptionalBlock && v.Operator == "" {
+				stack = append(stack, frame{active: nonzero(obj)})
+				continue
+			}
+			if raw == nil && n.Kind == coarse.OptionalBlock && v.Operator == "" {
 				stack = append(stack, frame{})
 				continue
 			}
@@ -173,6 +232,12 @@ func render(b *strings.Builder, src []byte, p ast.Prompt, inputs map[string]any)
 				return fmt.Errorf("%s: %w", key, err)
 			}
 			if n.Kind == coarse.OptionalBlock {
+				if v.Operator != "" {
+					set, err = compare(value, v)
+					if err != nil {
+						return fmt.Errorf("%s: %w", key, err)
+					}
+				}
 				stack = append(stack, frame{active: set})
 			} else {
 				b.WriteString(value)

@@ -17,6 +17,7 @@ templ page(files []File, public bool) {
 			<script defer src="/assets/prism.js"></script>
 			<script defer src="/assets/highlight.js"></script>
 			<script defer src="/assets/site.js"></script>
+			<script defer src="/assets/project.js"></script>
 		</head>
 		<body>
 			<header>
@@ -30,30 +31,47 @@ templ page(files []File, public bool) {
 						<p>Edit an .af template and its JSON inputs. Preview the prompt and inspect the generated Go.</p>
 					</section>
 				} else {
-					<h1>Project bench</h1>
-					<p>Local snapshot. Restart af dev to refresh files. Edits here stay in the bench.</p>
+					<h1 class="project">Prompt explorer</h1>
+					<p>Search project files and prompts. Restart af dev to refresh the snapshot. Edits stay in this tab.</p>
 				}
 				<section class="bench" aria-label="Playground">
 					<div class="bar">
-						<label>
-							File
-							<select id="file">
-								<option value={ Beat }>beat.af · example</option>
-								<option value={ Review }>review.af · example</option>
-								<option value={ Tool }>tool.af · example</option>
-								for _,file:=range files {
-									<option value={ file.Source }>{ file.Name }</option>
-								}
-							</select>
-						</label>
+						<template id="catalog">
+							for _, file := range files {
+								<option value={ file.Source }>{ file.Name }</option>
+							}
+							<option value={ Beat }>beat.af</option>
+							<option value={ Review }>review.af</option>
+							<option value={ Tool }>tool.af</option>
+						</template>
+						<button class="copy" id="browse" aria-controls="browser" aria-expanded="true">Files</button>
+						<strong id="current">beat.af</strong>
+						<input type="file" id="upload" accept=".af" multiple hidden/>
+						<button id="open" class="copy">Open .af</button>
 						<a href="#generated">Generated Go ↓</a>
 					</div>
+					<p id="notice" role="status"></p>
+					<div class="workspace">
+					<aside id="browser" aria-label="Prompt files">
+						<input id="filter" type="search" aria-label="Search paths and prompts" placeholder="Search prompts"/>
+						<div id="tree"></div>
+						<p>Drop .af files here or use Open .af. Edits stay in this tab.</p>
+					</aside>
 					<div class="panes">
 						<div class="edit">
 							<label for="source">Template</label>
 							<textarea id="source" rows="6" spellcheck="false" autocapitalize="off" autocorrect="off">{ Beat }</textarea>
-							<label for="values">Inputs · JSON</label>
+							<div class="inputbar">
+								<label for="values">Inputs</label>
+								<button class="copy" id="fields" aria-pressed="false">Fields</button>
+								<button class="copy" id="json" aria-pressed="true">JSON</button>
+								<button class="copy" id="sample">Fill sample</button>
+							</div>
+							<div id="controls" hidden></div>
+							<div id="raw">
 							<textarea id="values" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off">{ Values }</textarea>
+							</div>
+							<p id="validation" role="status"></p>
 							<div class="actions">
 								<button id="run" type="button" aria-keyshortcuts="Control+Enter Meta+Enter">Run preview →</button>
 								<small>Ctrl / ⌘ + Enter</small>
@@ -61,11 +79,14 @@ templ page(files []File, public bool) {
 						</div>
 						<div class="read">
 							<h2>Rendered prompt</h2>
+							<small id="size"></small>
 							<p id="error" role="alert"></p>
 							<pre id="output" aria-live="polite">Loading preview…</pre>
 							<h2>Declarations</h2>
+							<div id="outline"></div>
 							<pre id="docs"></pre>
 						</div>
+					</div>
 					</div>
 					<details>
 						<summary>Test an expected prompt</summary>
@@ -77,11 +98,11 @@ templ page(files []File, public bool) {
 				</section>
 				<p class="note">
 					if public {
-						<span id="wasm">Runs in this browser with WebAssembly.</span>
+						<span id="wasm">Runs in this browser with WebAssembly. Use af dev for same-directory bindings.</span>
 					} else {
 						<span>Rendered by your local af dev server.</span>
 					}
-					No model calls. The bench previews scalar inputs, nested fields and simple conditions. Inspect generated Go for loops and comparisons. Project-specific SQL and sibling bindings require the CLI.
+					No model calls. Preview nested inputs, literal comparisons and bounded loops. Use generated Go for field comparisons and project-specific SQL.
 				</p>
 				<section id="guide">
 					<h2>Run it in your own project</h2>
@@ -89,6 +110,8 @@ templ page(files []File, public bool) {
 					<pre>{ "go install github.com/omniaura/agentflow/cmd/af@main\naf dev ./prompts" }</pre>
 					<p>Open the printed URL and select your file. In another terminal, generate Go for the package. Use the generated input type’s String method to render it in your application.</p>
 					<pre>af gen prompts ./prompts</pre>
+					<p>Generate a JSON fixture, edit it, then pipe the preview into an offline token count. The default encoding is o200k_base.</p>
+					<pre>{ "af inputs prompts/beat.af > beat.json\naf render prompts/beat.af --inputs beat.json | af tokens --json" }</pre>
 					<a href="https://github.com/omniaura/agentflow#agentflow-af-syntax">Language reference ↗</a>
 					<a href="https://github.com/omniaura/agentflow#tools">Tools and routes ↗</a>
 				</section>

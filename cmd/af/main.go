@@ -50,6 +50,7 @@ func newRootCommand() *cobra.Command {
 	root.AddCommand(check.CMD())
 	root.AddCommand(demo.CMD())
 	root.AddCommand(dev.CMD())
+	addPromptCommands(root)
 	root.AddCommand(eject.CMD())
 	root.AddCommand(fmtcmd.CMD())
 	root.AddCommand(gen.CMD())

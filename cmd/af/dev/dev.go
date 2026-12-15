@@ -83,6 +83,10 @@ func catalog(dir string) ([]studio.File, error) {
 }
 
 func handler(host string, files []studio.File) http.Handler {
+	snapshot := make(map[string]string, len(files))
+	for _, f := range files {
+		snapshot[f.Name] = f.Source
+	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /{$}", studio.Page(files, false))
 	mux.Handle("GET /assets/", http.FileServerFS(studio.Assets))
@@ -91,7 +95,10 @@ func handler(host string, files []studio.File) http.Handler {
 			http.Error(w, "Use the local bench.", 403)
 			return
 		}
-		var in bench.Request
+		var in struct {
+			bench.Request
+			Name string
+		}
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 6*bench.MaxBytes+128))
 		if err != nil {
 			http.Error(w, "Request too large or unreadable. Use at most 64 KiB of source and inputs.", http.StatusRequestEntityTooLarge)
@@ -102,7 +109,7 @@ func handler(host string, files []studio.File) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(bench.Evaluate(in))
+		json.NewEncoder(w).Encode(bench.EvaluateProject(in.Request, in.Name, snapshot))
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
