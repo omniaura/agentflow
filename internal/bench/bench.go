@@ -35,7 +35,12 @@ func Evaluate(in Request) Result { return EvaluateProject(in, "", nil) }
 
 // EvaluateProject resolves same-directory bindings only from the read-only
 // catalog. The client cannot cause disk reads by supplying a path.
-func EvaluateProject(in Request, name string, catalog map[string]string) (out Result) {
+func EvaluateProject(in Request, name string, catalog map[string]string) Result {
+	return EvaluatePrompt(in, name, catalog, "")
+}
+
+// EvaluatePrompt renders one title in isolation, or the full file for an empty title.
+func EvaluatePrompt(in Request, name string, catalog map[string]string, title string) (out Result) {
 	defer func() {
 		if recover() != nil {
 			out = Result{Error: "Invalid template. Check the directives and nesting."}
@@ -116,6 +121,15 @@ func EvaluateProject(in Request, name string, catalog map[string]string) (out Re
 		return
 	}
 	out.Code = code.String()
+	if title != "" {
+		index := slices.Index(out.Titles, title)
+		if index < 0 || slices.Contains(out.Titles[index+1:], title) {
+			out.Error = fmt.Sprintf("No unique prompt named %q.", title)
+			return
+		}
+		file.Prompts = file.Prompts[index : index+1]
+		out.Sample = sample(file)
+	}
 	if len(file.Prompts) == 0 {
 		out.Output = "See declarations and generated Go below."
 		return
