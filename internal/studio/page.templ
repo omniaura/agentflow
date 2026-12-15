@@ -79,32 +79,40 @@ templ page(files []File, public bool) {
 					</aside>
 					<div class="panes">
 						<div class="edit">
-							<label for="source">Template</label>
-							<textarea id="source" rows="6" spellcheck="false" autocapitalize="off" autocorrect="off">{ Beat }</textarea>
-							<div class="inputbar">
-								<label for="values">Inputs</label>
-								<button class="copy" id="fields" aria-pressed="false">Fields</button>
-								<button class="copy" id="json" aria-pressed="true">JSON</button>
-								<button class="copy" id="sample">Fill sample</button>
+							<div class="panel">
+								@panelBar("source", "Template", "Copy template", "m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16")
+								<textarea id="source" rows="6" spellcheck="false" autocapitalize="off" autocorrect="off">{ Beat }</textarea>
 							</div>
-							<div id="controls" hidden></div>
-							<div id="raw">
-							<textarea id="values" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off">{ Values }</textarea>
+							<div class="panel">
+								@panelBar("values", "Inputs", "Copy JSON inputs", "M9 3H8a3 3 0 0 0-3 3v3a3 3 0 0 1-3 3 3 3 0 0 1 3 3v3a3 3 0 0 0 3 3h1M15 3h1a3 3 0 0 1 3 3v3a3 3 0 0 0 3 3 3 3 0 0 0-3 3v3a3 3 0 0 1-3 3h-1")
+								<div class="inputbar">
+									<button class="copy" id="fields" aria-pressed="false">Fields</button>
+									<button class="copy" id="json" aria-pressed="true">JSON</button>
+									<button class="copy" id="sample">Fill sample</button>
+								</div>
+								<div id="controls" hidden></div>
+								<div id="raw">
+									<textarea id="values" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off">{ Values }</textarea>
+								</div>
+								<p id="validation" role="status"></p>
 							</div>
-							<p id="validation" role="status"></p>
 							<div class="actions">
-								<button id="run" type="button" aria-keyshortcuts="Control+Enter Meta+Enter">Run preview →</button>
+								<button id="run" type="button" aria-keyshortcuts="Control+Enter Meta+Enter">Run preview</button>
 								<small>Ctrl / ⌘ + Enter</small>
 							</div>
 						</div>
 						<div class="read">
-							<h2>Rendered prompt</h2>
-							<small id="size"></small>
-							<p id="error" role="alert"></p>
-							<pre id="output" aria-live="polite">Loading preview…</pre>
-							<h2>Declarations</h2>
-							<div id="outline"></div>
-							<pre id="docs"></pre>
+							<div class="panel">
+								@panelBar("output", "Rendered prompt", "Copy rendered prompt", "M4 5h16M4 12h16M4 19h10")
+								<p id="error" role="alert"></p>
+								<pre id="output" aria-live="polite">Loading preview…</pre>
+								<small id="size"></small>
+							</div>
+							<div class="panel">
+								@panelBar("docs", "Declarations", "Copy declarations", "M4 4v12a2 2 0 0 0 2 2h4M4 8h6m3-3h7v6h-7zM13 15h7v6h-7z")
+								<div id="outline"></div>
+								<pre id="docs"></pre>
+							</div>
 						</div>
 					</div>
 					</div>
@@ -137,30 +145,36 @@ templ page(files []File, public bool) {
 
 templ snippet(id, label, content string) {
 	<div class="snippet">
-		<div class="snippet-bar">
-			<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-				if id == "code" {
-					<path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"></path>
-				} else {
-					<path d="m4 5 7 7-7 7m9 0h7"></path>
-				}
-			</svg>
-			if id == "code" {
-				Go
-			} else {
-				Terminal
-			}
-			<span role="status"></span>
-			<button type="button" hidden aria-label={ label }>
-				<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-					<g>
-						<rect x="8" y="8" width="13" height="13" rx="3"></rect>
-						<path d="M15 5a3 3 0 0 0-3-3H5a3 3 0 0 0-3 3v7a3 3 0 0 0 3 3"></path>
-					</g>
-					<path d="m5 12 5 5L20 7"></path>
-				</svg>
-			</button>
-		</div>
+		if id == "code" {
+			@panelBar(id, "Go", label, "m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16")
+		} else {
+			@panelBar(id, "Terminal", label, "m4 5 7 7-7 7m9 0h7")
+		}
 		<pre id={ id }>{ content }</pre>
+	</div>
+}
+
+templ panelBar(id, title, label, icon string) {
+	<div class="snippet-bar">
+		<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+			<path d={ icon }></path>
+		</svg>
+		if id == "source" || id == "values" {
+			<label for={ id }>{ title }</label>
+		} else if id == "output" || id == "docs" {
+			<h2>{ title }</h2>
+		} else {
+			{ title }
+		}
+		<span role="status"></span>
+		<button type="button" hidden data-copy={ id } aria-label={ label }>
+			<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+				<g>
+					<rect x="8" y="8" width="13" height="13" rx="3"></rect>
+					<path d="M15 5a3 3 0 0 0-3-3H5a3 3 0 0 0-3 3v7a3 3 0 0 0 3 3"></path>
+				</g>
+				<path d="m5 12 5 5L20 7"></path>
+			</svg>
+		</button>
 	</div>
 }

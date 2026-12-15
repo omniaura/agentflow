@@ -5,6 +5,7 @@ function show(result) {
   const actual = result.Error || !result.Code || !result.Titles?.length ? undefined : result.Output
   clearTimeout(timer)
   el('error').textContent = result.Error || ''
+  el('output').toggleAttribute('data-rendered', !!actual)
   el('output').textContent = result.Output || ''
   el('docs').textContent = (result.Docs || []).join('\n')
   el('code').textContent = result.Code || ''
@@ -60,35 +61,49 @@ document.querySelector('.bar a').onclick = () => { el('generated').open = true }
 if (location.hash === '#generated') el('generated').open = true
 
 if (navigator.clipboard?.writeText) {
-  for (const snippet of document.querySelectorAll('.snippet')) {
-    const block = snippet.querySelector('pre')
-    const button = snippet.querySelector('button')
-    const status = snippet.querySelector('[role=status]')
+  for (const button of document.querySelectorAll('[data-copy]')) {
+    const block = el(button.dataset.copy)
+    const status = button.previousElementSibling
+    const editor = block instanceof HTMLTextAreaElement
+    const content = () => editor ? block.value : block.textContent
     let timer, attempt = 0
     function reset() {
       attempt++
       clearTimeout(timer)
       status.textContent = ''
       button.classList.remove('copied')
-      button.hidden = !block.textContent
+      button.hidden = !content() ||
+        (block.id === 'output' && !block.hasAttribute('data-rendered')) ||
+        (block.id === 'values' && !!el('validation').textContent)
     }
     reset()
-    if (block.id === 'code') document.addEventListener('preview', reset)
+    if (editor) {
+      block.addEventListener('input', reset)
+      block.addEventListener('refresh', reset)
+    } else if (['code', 'docs', 'output'].includes(block.id)) {
+      document.addEventListener('preview', reset)
+    }
     button.onclick = async () => {
       reset()
       const current = attempt
       try {
-        await navigator.clipboard.writeText(block.textContent)
+        await navigator.clipboard.writeText(content())
         if (current !== attempt) return
         button.classList.add('copied')
         status.textContent = 'Copied'
       } catch {
         if (current !== attempt) return
-        const range = document.createRange()
-        range.selectNodeContents(block)
-        const selection = window.getSelection()
-        selection.removeAllRanges()
-        selection.addRange(range)
+        if (editor) {
+          if (block.id === 'values' && el('raw').hidden) el('json').click()
+          block.focus({preventScroll:true})
+          block.select()
+        } else {
+          const range = document.createRange()
+          range.selectNodeContents(block)
+          const selection = window.getSelection()
+          selection.removeAllRanges()
+          selection.addRange(range)
+        }
         status.textContent = 'Copy manually'
       }
       timer = setTimeout(reset, 2000)

@@ -34,6 +34,11 @@ func TestEditorAssets(t *testing.T) {
 			}
 			html = rest
 		}
+		for _, id := range []string{"source", "values", "output", "docs", "code", "install", "generate", "tokens"} {
+			if strings.Count(html, `data-copy="`+id+`"`) != 1 || strings.Count(html, `id="`+id+`"`) != 1 {
+				t.Fatalf("expected a single copy control and target for %s (public=%v)", id, public)
+			}
+		}
 		for _, id := range []string{"source", "values"} {
 			if !strings.Contains(html, `<textarea id="`+id+`"`) {
 				t.Fatalf("missing native editor %s", id)
