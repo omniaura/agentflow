@@ -16,7 +16,7 @@ function controlsForFile() {
   el('saveCase').disabled = writing || modified || !!conflict || !el('prompt').value ||
     !rendered || !!caseError || !el('caseName').value.trim()
   el('reload').hidden = !conflict?.Revision
-  el('status').textContent = conflict ?
+  el('status').textContent = message.includes('Previous version retained') ? message : conflict ?
     (conflict.Revision ? 'Changed on disk. Your draft is preserved. Copy it before reloading.' :
       'Removed on disk. Your draft is preserved in this tab.') :
     message || (modified ? 'Unsaved changes' : !el('prompt').value && el('prompt').options.length > 2 ? 'Choose a prompt to save a case.' : 'Up to date')

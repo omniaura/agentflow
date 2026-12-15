@@ -138,3 +138,29 @@ func TestLineEndings(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallCheckedPreservesRacingEditor(t *testing.T) {
+	for _, afterMove := range []bool{false, true} {
+		_, p := fixture(t)
+		write := func(name, text string) {
+			t.Helper()
+			if err := p.root.WriteFile(name, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("pending", "browser draft")
+		if afterMove {
+			write("captured", "original")
+			write("prompt.af", "editor")
+		} else {
+			write("captured", "editor")
+		}
+		err := installChecked(p.root, "prompt.af", "pending", "captured", revision([]byte("original")), 1024)
+		if !errors.Is(err, conflict) {
+			t.Fatal(err)
+		}
+		if data, err := p.root.ReadFile("prompt.af"); err != nil || string(data) != "editor" {
+			t.Fatal("lost editor save", string(data), err)
+		}
+	}
+}

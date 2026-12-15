@@ -45,8 +45,8 @@ func readRegular(root *os.Root, name string, limit int) ([]byte, error) {
 	return data, err
 }
 
-// Stage beside the destination. A revision check before rename protects
-// drafts from stale browser tabs and editor saves since the last refresh.
+// Stage beside the destination. Never rename over a path another editor can
+// create. Keep the displaced file until we have checked its actual contents.
 func replace(root *os.Root, name, base string, data []byte, limit int) error {
 	dir, err := root.OpenRoot(path.Dir(name))
 	if err != nil {
@@ -91,7 +91,49 @@ func replace(root *os.Root, name, base string, data []byte, limit int) error {
 	if err != nil || revision(old) != base {
 		return conflict
 	}
-	return dir.Rename(tmp, target)
+	// Make sure this filesystem supports create-only hard links before
+	// moving the original. The private directory doubles as a recovery
+	// location if an editor takes the destination during the commit.
+	recovery := tmp + ".recovery"
+	if err := dir.Mkdir(recovery, 0700); err != nil {
+		return err
+	}
+	defer dir.Remove(recovery) // Only succeeds if empty.
+	probe := path.Join(recovery, "probe")
+	if err := dir.Link(tmp, probe); err != nil {
+		return err
+	}
+	if err := dir.Remove(probe); err != nil {
+		return err
+	}
+	backup := path.Join(recovery, target)
+	if err := dir.Rename(target, backup); err != nil {
+		return err
+	}
+	return installChecked(dir, target, tmp, backup, base, limit)
+}
+
+// An external rename before the move is detected by reading the captured
+// file. A rename after the move wins because Link never replaces a file.
+func installChecked(dir *os.Root, target, tmp, backup, base string, limit int) error {
+	captured, err := readRegular(dir, backup, limit)
+	if err != nil || revision(captured) != base {
+		if err := dir.Link(backup, target); err != nil {
+			return fmt.Errorf("%w Previous version retained at %s", conflict, backup)
+		}
+		if err := dir.Remove(backup); err != nil {
+			return err
+		}
+		return conflict
+	}
+	if err := dir.Link(tmp, target); err != nil {
+		if !errors.Is(err, fs.ErrExist) && dir.Link(backup, target) == nil {
+			_ = dir.Remove(backup)
+			return err
+		}
+		return fmt.Errorf("%w Previous version retained at %s", conflict, backup)
+	}
+	return dir.Remove(backup)
 }
 
 type diskRequest struct {
