@@ -49,7 +49,7 @@ func newRootCommand() *cobra.Command {
 	root.PersistentFlags().StringVar(&cfg.FlagLogLevel, "log", "debug", "Log level")
 	root.AddCommand(check.CMD())
 	root.AddCommand(demo.CMD())
-	root.AddCommand(dev.CMD())
+	root.AddCommand(dev.CMD(),dev.TestCMD())
 	addPromptCommands(root)
 	root.AddCommand(eject.CMD())
 	root.AddCommand(fmtcmd.CMD())

@@ -9,19 +9,42 @@ A powerful template engine for AI prompt engineering with type-safe variable int
 
 Try the [AgentFlow playground](https://agentflow.systems/) in your browser
 or run `af dev ./prompts` to serve a local documentation and test site.
-Use the printed loopback URL. The server reads a snapshot of regular .af
+Use the printed loopback URL. The server watches regular .af
 files in that tree, skipping hidden entries, symlinks, testdata, vendor and node_modules.
 Search by path or prompt text, or drop UTF-8 .af files into the browser.
 Each file keeps its own draft for the tab session. Edit the generated fields
 or switch to JSON. Fill sample replaces the fixture with example values.
 The editor shares its semantic token classifier with the AgentFlow language
 server and uses a lightweight grammar while the compiler is busy.
-The optional expected text checks the rendered prompt character for character.
-Restart to pick up disk changes. The bench never writes files, executes
-generated code, invokes tools or sends prompts to a model.
+
+In `af dev`, **Save** or Ctrl/⌘+S writes the selected project file. The
+visible tab checks for disk changes about every two seconds and on focus.
+Clean files reload in place. If an external edit conflicts with your draft,
+copy the draft before discarding it and reloading. The public playground,
+examples and dropped files never write to your project. Neither mode runs
+generated code, invokes tools or calls a model.
+
+### Save and run prompt cases
+
+Select a project file, save any edits, then choose a prompt by its unique
+`.title`. Set the JSON inputs, inspect the output, name the case and click
+**Save case**. This appends the inputs and rendered text to a JSON array
+beside the source, for example `prompts/greeting.af.test.json`. Use
+synthetic fixtures because both inputs and output are stored in plain text.
+
+```json
+[{"name":"first visit","prompt":"Greeting","inputs":{"name":"Ada"},"want":"Hello Ada!"}]
+```
+
+Reload saved inputs from **Cases**. To intentionally change a baseline,
+review and edit its `want` value in the JSON file. A name must be unique
+within its prompt. Run `af test` from the project root, `af test ./prompts`
+for one directory tree or `af test prompts/greeting.af` for a single file.
+The runner compares exact text with browser-style LF line endings and exits
+nonzero on mismatches, missing prompts, invalid fixtures or no cases.
 
 The preview interprets scalar variables, nested fields, literal comparisons and bounded loops.
-Each title renders in order with a blank line between prompts. The local server resolves tools and patterns from the same directory in the startup snapshot. Declarations are indexed even when a
+Each title renders in order with a blank line between prompts. The local server resolves tools and patterns from the same directory in the project. Declarations are indexed even when a
 standalone file needs external SQL or sibling definitions to generate. Use
 `af gen prompts` and package tests for complete project bindings.
 

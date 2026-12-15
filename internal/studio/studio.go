@@ -13,7 +13,7 @@ import (
 //go:embed assets
 var Assets embed.FS
 
-type File struct{ Name, Source string }
+type File struct{ Name, Source, Revision string }
 
 func Page(files []File, public bool) http.Handler { return templ.Handler(page(files, public)) }
 

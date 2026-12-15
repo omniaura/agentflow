@@ -75,8 +75,8 @@ func TestNewRootCommandDefaults(t *testing.T) {
 	if _, _, err := cmd.Find([]string{"dev"}); err != nil {
 		t.Fatalf("expected dev subcommand, got error %v", err)
 	}
-	if len(cmd.Commands()) != 15 {
-		t.Fatalf("expected 15 subcommands, got %d", len(cmd.Commands()))
+	if len(cmd.Commands()) != 16 {
+		t.Fatalf("expected 16 subcommands, got %d", len(cmd.Commands()))
 	}
 }
 

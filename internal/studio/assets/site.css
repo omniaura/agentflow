@@ -56,8 +56,6 @@ footer{border-top:1px solid var(--rule);border-bottom:0}
  #output{min-height:0}
 }
 
-details label,details textarea,details output{display:block;padding:.7rem 1.4rem}
-details output{color:var(--lime)}
 @media(max-width:760px){.hero h1{font-size:clamp(2.1rem,10vw,4rem)}}
 
 .editor{position:relative;margin-bottom:1rem;border-bottom:1px solid var(--rule)}
@@ -102,7 +100,6 @@ summary:hover{background:#30382d}
  .hero h1{font-size:3.2rem}
  .edit,.read,.bar{padding:.85rem 1.2rem}
 }
-#run{scroll-margin-top:1rem}
 
 @media(max-width:360px){
  .bar label{gap:.4rem}
@@ -170,3 +167,18 @@ button[aria-pressed=true],#browse[aria-expanded=true]{background:var(--lime);col
 #size{display:block;min-height:1.5em}
 .bench.dragging{outline:3px dashed var(--lime);outline-offset:4px}
 #tree summary{overflow-wrap:anywhere}
+
+#local{border-bottom:1px solid var(--rule);padding:.75rem 1rem}
+.tools{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}
+.tools label{gap:.4rem;min-width:0}
+.tools select{padding:.35rem .5rem;max-width:min(18rem,55vw)}
+#caseName{color:inherit;background:#111512;padding:.45rem;border:1px solid #62695b;font-size:16px;min-width:0;max-width:100%}
+#status,#caseStatus{margin:.45rem 0 0;font-size:.86rem;overflow-wrap:anywhere}
+#caseStatus:empty{display:none}
+#reload{margin-top:.5rem}
+@media(max-width:760px){
+ #save{padding:.4rem .5rem}
+ #current[data-project]{order:4;flex-basis:100%}
+ .tools label{width:100%;justify-content:space-between}
+ #caseName{flex:1}
+}

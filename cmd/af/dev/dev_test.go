@@ -21,11 +21,16 @@ func TestProject(t *testing.T) {
 	if err := os.Symlink("greeting.af", filepath.Join(dir, "link.af")); err != nil {
 		t.Fatal(err)
 	}
-	files, err := catalog(dir)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	files, err := catalog(root)
 	if err != nil || len(files) != 1 || files[0].Name != "greeting.af" {
 		t.Fatal(files, err)
 	}
-	h := handler("127.0.0.1:7331", files)
+	h := handler("127.0.0.1:7331", root, files)
 	for _, tc := range []struct {
 		url, method, origin string
 		want                int

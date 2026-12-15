@@ -1,17 +1,8 @@
 const el = id => document.getElementById(id)
 let worker, sequence = 0, timer
 
-let actual
-function compare() {
-  const expected = el('expected').value
-  el('comparison').textContent = !expected || actual === undefined ? '' :
-    actual === expected ? 'Pass · exact match' : 'Mismatch · compare the rendered text above'
-}
-el('expected').oninput = compare
-
 function show(result) {
-  actual = result.Error || !result.Code || !result.Titles?.length ? undefined : result.Output
-  compare()
+  const actual = result.Error || !result.Code || !result.Titles?.length ? undefined : result.Output
   clearTimeout(timer)
   el('error').textContent = result.Error || ''
   el('output').textContent = result.Output || ''
@@ -48,6 +39,7 @@ async function run() {
       return
     }
     input.Name = el('current').dataset.project
+    input.Title = input.Name ? el('prompt').value : ''
     const res = await fetch('/preview', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(input)})
     const result = res.ok ? await res.json() :
       { Error: (await res.text()).trim() || 'Preview request failed (' + res.status + ').' }
@@ -57,10 +49,7 @@ async function run() {
   }
 }
 
-el('run').onclick = () => {
-  run()
-  if (matchMedia('(max-width:760px)').matches) el('run').scrollIntoView({block:'start'})
-}
+el('run').onclick = run
 document.querySelector('.edit').addEventListener('keydown', event => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing) {
     event.preventDefault()

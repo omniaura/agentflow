@@ -27,6 +27,9 @@ edit the values and run `af render prompt.af --inputs fixture.json`. Pass
 the rendered text to `af tokens --json` on stdin to count text tokens offline
 (default o200k_base). Check each command's exit status. Use `af dev .` to
 browse the project, test fixtures and inspect generated Go interactively.
+Local saves write the selected .af file. Save named examples with **Save case**
+and run `af test` to compare their output with the saved .af.test.json files.
+Use synthetic inputs and review output changes before updating baselines.
 
 ## The syntax is light: declare nothing up front
 

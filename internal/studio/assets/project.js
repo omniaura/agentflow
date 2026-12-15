@@ -1,8 +1,9 @@
-// Files and fixtures are per-tab drafts. No storage or server writes.
+// Project files are written only by the local Save action.
 const source = el('source'), values = el('values')
+const normalize = text => text.replace(/\r\n?/g, '\n')
 const catalog = Array.from(el('catalog').content.querySelectorAll('option'))
 const files = catalog.map((option, i) => ({
-  name: option.textContent, source: option.value,
+  name: option.textContent, source: normalize(option.value), disk: normalize(option.value), revision: option.dataset.revision,
   group: i < catalog.length - 3 ? 'Project' : 'Examples',
   values: [values.defaultValue, '{"project":{"name":"AgentFlow"}}', '{}'][i - catalog.length + 3]
 }))
@@ -54,12 +55,12 @@ function tree() {
 el('filter').oninput = tree
 
 function choose(file) {
-  if (active) Object.assign(active, {source:source.value, values:fillNext ? undefined : values.value, expected:el('expected').value})
+  if (active) Object.assign(active, {source:source.value, values:fillNext ? undefined : values.value})
   active = file
   el('current').textContent = file.name
   if (file.group === 'Project') el('current').dataset.project = file.name
   else delete el('current').dataset.project
-  el('expected').value = file.expected || ''
+  document.dispatchEvent(new Event('filechange'))
   source.value = file.source
   values.value = file.values ?? '{}'
   fillNext = file.values === undefined
@@ -244,4 +245,4 @@ function changed() {
 }
 values.oninput = () => { inputs(false); changed() }
 source.oninput = () => { outline(); changed() }
-choose(files[0])
+if (el('wasm')) choose(files[0])
