@@ -352,3 +352,79 @@ func TestDifficultyRouterEqualTimestampStaleCommitRejected(t *testing.T) {
 		t.Fatalf("state after equal-timestamp stale commit = %+v (ok=%v), want vendor/strong (D4) preserved", st, ok)
 	}
 }
+
+func TestDifficultyRouterClearAndRestoreRejectsStaleCommit(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	r := NewDifficultyRouter(testDifficultyPolicy(func() time.Time { return now }, true))
+	r.Decide(DifficultyRequest{ThreadKey: "t-cr", Difficulty: 1})
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan DifficultyDecision, 1)
+	var enterOnce sync.Once
+
+	go func() {
+		done <- r.Decide(DifficultyRequest{
+			ThreadKey:  "t-cr",
+			Difficulty: 2,
+			Usable: func(string) bool {
+				enterOnce.Do(func() { close(entered) })
+				<-release
+				return true
+			},
+		})
+	}()
+	<-entered
+
+	// Delete and recreate with an older LastTurnAt while Decide is paused.
+	r.Clear("t-cr")
+	restored := ThreadCacheState{
+		Model:          "vendor/strong",
+		Effort:         "high",
+		LastDifficulty: 4,
+		EnteredAt:      now.Add(-2 * time.Minute),
+		LastTurnAt:     now.Add(-1 * time.Minute),
+		HotUntil:       now.Add(4 * time.Minute),
+	}
+	r.Restore("t-cr", restored)
+
+	close(release)
+	<-done
+
+	st, ok := r.State("t-cr")
+	if !ok || st.Model != "vendor/strong" || st.Effort != "high" {
+		t.Fatalf("state after Clear+Restore = %+v (ok=%v), want restored vendor/strong@high preserved", st, ok)
+	}
+}
+
+func TestDifficultyRouterClearRejectsStaleRecreate(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	r := NewDifficultyRouter(testDifficultyPolicy(func() time.Time { return now }, true))
+	r.Decide(DifficultyRequest{ThreadKey: "t-clr", Difficulty: 4})
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan DifficultyDecision, 1)
+	var enterOnce sync.Once
+
+	go func() {
+		done <- r.Decide(DifficultyRequest{
+			ThreadKey:  "t-clr",
+			Difficulty: 2,
+			Usable: func(string) bool {
+				enterOnce.Do(func() { close(entered) })
+				<-release
+				return true
+			},
+		})
+	}()
+	<-entered
+
+	r.Clear("t-clr")
+	close(release)
+	<-done
+
+	if st, ok := r.State("t-clr"); ok {
+		t.Fatalf("stale commit recreated cleared thread state: %+v", st)
+	}
+}

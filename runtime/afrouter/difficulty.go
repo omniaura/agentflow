@@ -149,6 +149,7 @@ type DifficultyRouter struct {
 	now          func() time.Time
 
 	mu      sync.Mutex
+	nextGen uint64
 	threads map[string]threadCacheEntry
 }
 
@@ -274,13 +275,11 @@ func (r *DifficultyRouter) Restore(threadKey string, state ThreadCacheState) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var nextGen uint64 = 1
-	if cur, exists := r.threads[threadKey]; exists {
-		nextGen = cur.gen + 1
-	} else {
+	if _, exists := r.threads[threadKey]; !exists {
 		r.evictIfFullLocked(now)
 	}
-	r.threads[threadKey] = threadCacheEntry{state: state, gen: nextGen}
+	r.nextGen++
+	r.threads[threadKey] = threadCacheEntry{state: state, gen: r.nextGen}
 }
 
 // Clear removes sticky cache state for threadKey.
@@ -320,11 +319,14 @@ func (r *DifficultyRouter) updateState(threadKey string, chosen ModelPair, diff 
 	if cur, exists := r.threads[threadKey]; exists {
 		// Reject a stale concurrent commit whenever another decision or Restore
 		// has already advanced this thread's generation (including equal-timestamp
-		// overlaps) or recorded a later timestamp.
+		// overlaps or Clear+Restore) or recorded a later timestamp.
 		if cur.gen != prevGen || cur.state.LastTurnAt.After(now) {
 			return cur.state.HotUntil
 		}
 	} else {
+		if prevGen != 0 {
+			return time.Time{}
+		}
 		r.evictIfFullLocked(now)
 	}
 
@@ -339,6 +341,7 @@ func (r *DifficultyRouter) updateState(threadKey string, chosen ModelPair, diff 
 	if cur, exists := r.threads[threadKey]; exists && cur.state.Model == chosen.Model && cur.state.HotUntil.After(hotUntil) {
 		hotUntil = cur.state.HotUntil
 	}
+	r.nextGen++
 	r.threads[threadKey] = threadCacheEntry{
 		state: ThreadCacheState{
 			Model:          chosen.Model,
@@ -348,7 +351,7 @@ func (r *DifficultyRouter) updateState(threadKey string, chosen ModelPair, diff 
 			LastTurnAt:     now,
 			HotUntil:       hotUntil,
 		},
-		gen: prevGen + 1,
+		gen: r.nextGen,
 	}
 	return hotUntil
 }
