@@ -95,3 +95,29 @@ func TestDeviceDeadlines(t *testing.T) {
 		}
 	})
 }
+
+func TestDeviceStoppedAfterClaim(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, want := range []aftool.DeviceResult{aftool.DeviceCanceled, aftool.DeviceExpired} {
+			ctx, cancel := context.WithCancel(t.Context())
+			a := aftool.DeviceAction{Account: "one", ID: "test", Tool: def.Name, Arguments: `{"view":"plans"}`, Expires: time.Now().Add(time.Minute)}
+			r := &aftool.DeviceRunner[args]{
+				Approve: func(context.Context, aftool.DeviceAction) bool { return true },
+				Claim: func(ctx context.Context, _ aftool.DeviceAction) bool {
+					if want == aftool.DeviceCanceled {
+						cancel()
+					} else {
+						<-ctx.Done()
+					}
+					return true
+				},
+				Execute: func(context.Context, args) error { t.Fatal("unexpected execution"); return nil },
+			}
+			got := def.RunOnDevice(ctx, "one", a, r)
+			cancel()
+			if got != want {
+				t.Fatalf("got %s want %s", got, want)
+			}
+		}
+	})
+}

@@ -67,6 +67,9 @@ func (d *Def[Args]) RunOnDevice(ctx context.Context, account string, action Devi
 	if err != nil {
 		return DeviceRejected
 	}
+	if result := stopped(); result != "" {
+		return result
+	}
 	if runner == nil {
 		return DeviceWaiting
 	}
@@ -89,7 +92,10 @@ func (d *Def[Args]) RunOnDevice(ctx context.Context, account string, action Devi
 		}
 		return DeviceClaimLost
 	}
-	if stopped() != "" || runner.Execute(ctx, args) != nil {
+	if result := stopped(); result != "" {
+		return result
+	}
+	if runner.Execute(ctx, args) != nil {
 		return DeviceFailed
 	}
 	return DeviceCompleted
