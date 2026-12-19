@@ -1368,6 +1368,31 @@ if ok {
 
 A lone message after a quiet channel waits a random delay between `LoneDelayMin` and `LoneDelayMax`. A burst waits until the channel pauses for `Debounce`; debouncing never postpones it past `MaxWait` from its first message, though the rate limits below can. One turn gets at most `MaxBatch` messages, the newest; `Batch.Dropped` counts the rest. A newer message a person wrote from the watched account (`Self`) marks everything before it handled, while the agent's own posts (`Echo`) are skipped without clearing what it has not seen. Primed history stays handled by time, even after the ID cache evicts it. Turns are spaced by `MinInterval` and capped at `MaxPerHour`. `State` is JSON, so a host can store it per channel and resume after a restart. The package does no I/O.
 
+### Difficulty-based cache-aware model routing
+
+`runtime/afrouter.DifficultyRouter` maps a single ordered difficulty level onto concrete `(model, reasoning_effort)` pairs while keeping the model sticky across a hot provider prompt cache:
+
+```go
+r := afrouter.NewDifficultyRouter(afrouter.DifficultyPolicy{
+	Rungs: []afrouter.DifficultyRung{
+		{Difficulty: 1, Pair: afrouter.ModelPair{Model: "fast-model", Effort: "none"}},
+		{Difficulty: 2, Pair: afrouter.ModelPair{Model: "mid-model", Effort: "low"}},
+		{Difficulty: 3, Pair: afrouter.ModelPair{Model: "strong-model", Effort: "high"}},
+	},
+	Profiles: map[string]afrouter.EffortProfile{
+		"strong-model": {
+			Supported:    []string{"low", "medium", "high"},
+			ByDifficulty: map[afrouter.Difficulty]string{1: "low", 2: "medium", 3: "high"},
+		},
+	},
+	CacheTTL:     5 * time.Minute,
+	SlidingCache: true,
+})
+decision := r.Decide(afrouter.DifficultyRequest{ThreadKey: threadID, Difficulty: 2})
+```
+
+While a thread's prompt cache is hot (`now <= HotUntil`), `Decide` never switches models (avoiding an uncached full-prefix rewrite) unless the sticky model becomes unusable, `MaxDifficulty` drops below it, or `ForceModelChange` is set. Instead, it adjusts `Effort` up or down on the sticky model and clamps to `EffortProfile.Supported` so reasoning-mandatory models never receive unsupported levels such as `"none"`. `State` and `Restore` expose JSON-serializable per-thread cache state.
+
 ## Examples
 
 ### Basic Variables
