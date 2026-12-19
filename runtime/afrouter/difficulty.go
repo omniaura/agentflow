@@ -212,7 +212,7 @@ func (r *DifficultyRouter) Decide(req DifficultyRequest) DifficultyDecision {
 		effortAdjusted bool
 	)
 
-	if cacheHot && !req.ForceModelChange && isUsable(prev.Model, req.Usable) && r.modelAllowedByCap(rungs, prev.Model, req.MaxDifficulty) {
+	if cacheHot && !req.ForceModelChange && isUsable(prev.Model, req.Usable) && r.modelAllowedInActiveLadder(rungs, prev.Model, req.MaxDifficulty, req.Fallback.Model, len(req.OverrideRungs) > 0) {
 		chosen = ModelPair{
 			Model:  prev.Model,
 			Effort: r.effortForHotModel(prev.Model, effDiff, targetPair.Effort),
@@ -305,7 +305,16 @@ func (r *DifficultyRouter) updateState(threadKey string, chosen ModelPair, diff 
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.evictIfFullLocked(now)
+
+	if cur, exists := r.threads[threadKey]; exists {
+		// Reject a stale concurrent commit from an earlier timestamp so overlapping
+		// Decide calls never clobber a newer turn's model or sliding cache refresh.
+		if cur.LastTurnAt.After(now) {
+			return cur.HotUntil
+		}
+	} else {
+		r.evictIfFullLocked(now)
+	}
 
 	enteredAt := now
 	hotUntil := now.Add(r.cacheTTL)
@@ -314,6 +323,9 @@ func (r *DifficultyRouter) updateState(threadKey string, chosen ModelPair, diff 
 		if !r.slidingCache {
 			hotUntil = prev.HotUntil
 		}
+	}
+	if cur, exists := r.threads[threadKey]; exists && cur.Model == chosen.Model && cur.HotUntil.After(hotUntil) {
+		hotUntil = cur.HotUntil
 	}
 	r.threads[threadKey] = ThreadCacheState{
 		Model:          chosen.Model,
@@ -330,13 +342,22 @@ func (r *DifficultyRouter) evictIfFullLocked(now time.Time) {
 	if len(r.threads) < r.maxThreads {
 		return
 	}
+	var (
+		oldestKey      string
+		oldestHotUntil time.Time
+	)
 	for k, v := range r.threads {
 		if now.After(v.HotUntil) {
 			delete(r.threads, k)
+			continue
+		}
+		if oldestKey == "" || v.HotUntil.Before(oldestHotUntil) {
+			oldestKey = k
+			oldestHotUntil = v.HotUntil
 		}
 	}
-	if len(r.threads) >= r.maxThreads {
-		clear(r.threads)
+	if len(r.threads) >= r.maxThreads && oldestKey != "" {
+		delete(r.threads, oldestKey)
 	}
 }
 
@@ -359,25 +380,25 @@ func (r *DifficultyRouter) clampEffort(model, requested string) string {
 	return clampEffortToSupported(requested, prof.Supported)
 }
 
-// modelAllowedByCap reports whether model appears in at least one rung at or
-// below maxDiff (or when maxDiff <= 0, any model is allowed). If a user lowers
-// MaxDifficulty below the sticky model's lowest rung, the router steps down
-// rather than holding an over-budget model.
-func (r *DifficultyRouter) modelAllowedByCap(rungs []DifficultyRung, model string, maxDiff Difficulty) bool {
-	if maxDiff <= 0 || len(rungs) == 0 {
+// modelAllowedInActiveLadder reports whether a sticky model may be retained
+// under the active rungs, MaxDifficulty cap, and fallback model. When
+// maxDiff > 0 or overrideActive is true, a model absent from rungs is only
+// allowed if it matches the request's explicit fallbackModel.
+func (r *DifficultyRouter) modelAllowedInActiveLadder(rungs []DifficultyRung, model string, maxDiff Difficulty, fallbackModel string, overrideActive bool) bool {
+	if len(rungs) == 0 {
+		return fallbackModel != "" && model == fallbackModel
+	}
+	if maxDiff <= 0 && !overrideActive {
 		return true
 	}
-	inAnyRung := false
 	for _, rung := range rungs {
 		if rung.Pair.Model == model {
-			inAnyRung = true
-			if rung.Difficulty <= maxDiff {
+			if maxDiff <= 0 || rung.Difficulty <= maxDiff {
 				return true
 			}
 		}
 	}
-	// If model came from Fallback (not in the ladder), allow holding it.
-	return !inAnyRung
+	return fallbackModel != "" && model == fallbackModel
 }
 
 func selectPair(rungs []DifficultyRung, diff Difficulty, usable func(string) bool, fallback ModelPair) (ModelPair, bool) {
@@ -403,7 +424,7 @@ func selectPair(rungs []DifficultyRung, diff Difficulty, usable func(string) boo
 	if fallback.Model != "" {
 		return fallback, false
 	}
-	return rungs[0].Pair, false
+	return ModelPair{}, false
 }
 
 func isUsable(model string, usable func(string) bool) bool {
