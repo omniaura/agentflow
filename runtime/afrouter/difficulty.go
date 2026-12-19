@@ -130,6 +130,11 @@ type ThreadCacheState struct {
 	HotUntil       time.Time  `json:"hotUntil"`
 }
 
+type threadCacheEntry struct {
+	state ThreadCacheState
+	gen   uint64
+}
+
 // DifficultyRouter maps a single difficulty level onto concrete (model, effort)
 // pairs while preserving provider prompt caches: while a thread's cache is hot,
 // the router may adjust reasoning effort up or down on the sticky model, but it
@@ -144,7 +149,7 @@ type DifficultyRouter struct {
 	now          func() time.Time
 
 	mu      sync.Mutex
-	threads map[string]ThreadCacheState
+	threads map[string]threadCacheEntry
 }
 
 // NewDifficultyRouter constructs a DifficultyRouter from policy.
@@ -182,7 +187,7 @@ func NewDifficultyRouter(policy DifficultyPolicy) *DifficultyRouter {
 		slidingCache: policy.SlidingCache,
 		maxThreads:   maxThreads,
 		now:          clock,
-		threads:      make(map[string]ThreadCacheState),
+		threads:      make(map[string]threadCacheEntry),
 	}
 }
 
@@ -199,11 +204,11 @@ func (r *DifficultyRouter) Decide(req DifficultyRequest) DifficultyDecision {
 		effDiff = req.MaxDifficulty
 	}
 
+	prev, prevGen, hasPrev := r.getState(req.ThreadKey, now)
+	cacheHot := hasPrev && !now.After(prev.HotUntil)
+
 	targetPair, targetAsPlanned := selectPair(rungs, effDiff, req.Usable, req.Fallback)
 	targetPair.Effort = r.clampEffort(targetPair.Model, targetPair.Effort)
-
-	prev, hasPrev := r.getState(req.ThreadKey, now)
-	cacheHot := hasPrev && !now.After(prev.HotUntil)
 
 	var (
 		chosen         ModelPair
@@ -238,7 +243,7 @@ func (r *DifficultyRouter) Decide(req DifficultyRequest) DifficultyDecision {
 		}
 	}
 
-	hotUntil := r.updateState(req.ThreadKey, chosen, effDiff, prev, hasPrev && cacheHot && !modelSwitched, now)
+	hotUntil := r.updateState(req.ThreadKey, chosen, effDiff, prev, prevGen, hasPrev && cacheHot && !modelSwitched, now)
 
 	return DifficultyDecision{
 		Pair:           chosen,
@@ -254,7 +259,8 @@ func (r *DifficultyRouter) Decide(req DifficultyRequest) DifficultyDecision {
 
 // State returns the current sticky cache state for threadKey, if any and not expired.
 func (r *DifficultyRouter) State(threadKey string) (ThreadCacheState, bool) {
-	return r.getState(threadKey, r.now())
+	st, _, ok := r.getState(threadKey, r.now())
+	return st, ok
 }
 
 // Restore loads a persisted ThreadCacheState for threadKey (no-op if empty or expired).
@@ -268,8 +274,13 @@ func (r *DifficultyRouter) Restore(threadKey string, state ThreadCacheState) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.evictIfFullLocked(now)
-	r.threads[threadKey] = state
+	var nextGen uint64 = 1
+	if cur, exists := r.threads[threadKey]; exists {
+		nextGen = cur.gen + 1
+	} else {
+		r.evictIfFullLocked(now)
+	}
+	r.threads[threadKey] = threadCacheEntry{state: state, gen: nextGen}
 }
 
 // Clear removes sticky cache state for threadKey.
@@ -282,24 +293,24 @@ func (r *DifficultyRouter) Clear(threadKey string) {
 	delete(r.threads, threadKey)
 }
 
-func (r *DifficultyRouter) getState(threadKey string, now time.Time) (ThreadCacheState, bool) {
+func (r *DifficultyRouter) getState(threadKey string, now time.Time) (ThreadCacheState, uint64, bool) {
 	if threadKey == "" {
-		return ThreadCacheState{}, false
+		return ThreadCacheState{}, 0, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	st, ok := r.threads[threadKey]
+	entry, ok := r.threads[threadKey]
 	if !ok {
-		return ThreadCacheState{}, false
+		return ThreadCacheState{}, 0, false
 	}
-	if now.After(st.HotUntil) {
+	if now.After(entry.state.HotUntil) {
 		delete(r.threads, threadKey)
-		return ThreadCacheState{}, false
+		return ThreadCacheState{}, 0, false
 	}
-	return st, true
+	return entry.state, entry.gen, true
 }
 
-func (r *DifficultyRouter) updateState(threadKey string, chosen ModelPair, diff Difficulty, prev ThreadCacheState, stayedHot bool, now time.Time) time.Time {
+func (r *DifficultyRouter) updateState(threadKey string, chosen ModelPair, diff Difficulty, prev ThreadCacheState, prevGen uint64, stayedHot bool, now time.Time) time.Time {
 	if threadKey == "" || chosen.Model == "" {
 		return time.Time{}
 	}
@@ -307,10 +318,11 @@ func (r *DifficultyRouter) updateState(threadKey string, chosen ModelPair, diff 
 	defer r.mu.Unlock()
 
 	if cur, exists := r.threads[threadKey]; exists {
-		// Reject a stale concurrent commit from an earlier timestamp so overlapping
-		// Decide calls never clobber a newer turn's model or sliding cache refresh.
-		if cur.LastTurnAt.After(now) {
-			return cur.HotUntil
+		// Reject a stale concurrent commit whenever another decision or Restore
+		// has already advanced this thread's generation (including equal-timestamp
+		// overlaps) or recorded a later timestamp.
+		if cur.gen != prevGen || cur.state.LastTurnAt.After(now) {
+			return cur.state.HotUntil
 		}
 	} else {
 		r.evictIfFullLocked(now)
@@ -324,16 +336,19 @@ func (r *DifficultyRouter) updateState(threadKey string, chosen ModelPair, diff 
 			hotUntil = prev.HotUntil
 		}
 	}
-	if cur, exists := r.threads[threadKey]; exists && cur.Model == chosen.Model && cur.HotUntil.After(hotUntil) {
-		hotUntil = cur.HotUntil
+	if cur, exists := r.threads[threadKey]; exists && cur.state.Model == chosen.Model && cur.state.HotUntil.After(hotUntil) {
+		hotUntil = cur.state.HotUntil
 	}
-	r.threads[threadKey] = ThreadCacheState{
-		Model:          chosen.Model,
-		Effort:         chosen.Effort,
-		LastDifficulty: diff,
-		EnteredAt:      enteredAt,
-		LastTurnAt:     now,
-		HotUntil:       hotUntil,
+	r.threads[threadKey] = threadCacheEntry{
+		state: ThreadCacheState{
+			Model:          chosen.Model,
+			Effort:         chosen.Effort,
+			LastDifficulty: diff,
+			EnteredAt:      enteredAt,
+			LastTurnAt:     now,
+			HotUntil:       hotUntil,
+		},
+		gen: prevGen + 1,
 	}
 	return hotUntil
 }
@@ -347,13 +362,13 @@ func (r *DifficultyRouter) evictIfFullLocked(now time.Time) {
 		oldestHotUntil time.Time
 	)
 	for k, v := range r.threads {
-		if now.After(v.HotUntil) {
+		if now.After(v.state.HotUntil) {
 			delete(r.threads, k)
 			continue
 		}
-		if oldestKey == "" || v.HotUntil.Before(oldestHotUntil) {
+		if oldestKey == "" || v.state.HotUntil.Before(oldestHotUntil) {
 			oldestKey = k
-			oldestHotUntil = v.HotUntil
+			oldestHotUntil = v.state.HotUntil
 		}
 	}
 	if len(r.threads) >= r.maxThreads && oldestKey != "" {

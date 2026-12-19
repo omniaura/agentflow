@@ -312,3 +312,43 @@ func TestDifficultyRouterConcurrentSlidingCachePreservesNewerRefresh(t *testing.
 		t.Fatalf("state after out-of-order commit = %+v (ok=%v), want HotUntil=%v preserved", st, ok, wantHotUntil)
 	}
 }
+
+func TestDifficultyRouterEqualTimestampStaleCommitRejected(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	r := NewDifficultyRouter(testDifficultyPolicy(func() time.Time { return fixedNow }, true))
+
+	// Both overlapping calls observe an empty thread at the exact same timestamp.
+	// The first call pauses inside Usable while the second commits a D4 model.
+	// When the first (D1) resumes and attempts to commit, the generation guard
+	// must reject the stale commit rather than overwriting vendor/strong with vendor/fast.
+	enteredFirst := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	firstDone := make(chan DifficultyDecision, 1)
+	var enterOnce sync.Once
+
+	go func() {
+		firstDone <- r.Decide(DifficultyRequest{
+			ThreadKey:  "t-eq",
+			Difficulty: 1,
+			Usable: func(string) bool {
+				enterOnce.Do(func() { close(enteredFirst) })
+				<-releaseFirst
+				return true
+			},
+		})
+	}()
+	<-enteredFirst
+
+	dNewer := r.Decide(DifficultyRequest{ThreadKey: "t-eq", Difficulty: 4})
+	if dNewer.Pair.Model != "vendor/strong" {
+		t.Fatalf("newer commit = %+v, want vendor/strong", dNewer)
+	}
+
+	close(releaseFirst)
+	<-firstDone
+
+	st, ok := r.State("t-eq")
+	if !ok || st.Model != "vendor/strong" || st.LastDifficulty != 4 {
+		t.Fatalf("state after equal-timestamp stale commit = %+v (ok=%v), want vendor/strong (D4) preserved", st, ok)
+	}
+}
