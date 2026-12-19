@@ -280,6 +280,7 @@ func TestDifficultyRouterConcurrentSlidingCachePreservesNewerRefresh(t *testing.
 	enteredOlder := make(chan struct{})
 	releaseOlder := make(chan struct{})
 	olderDone := make(chan DifficultyDecision, 1)
+	var enterOnce sync.Once
 
 	setNow(tOlder)
 	go func() {
@@ -287,7 +288,7 @@ func TestDifficultyRouterConcurrentSlidingCachePreservesNewerRefresh(t *testing.
 			ThreadKey:  "t-race",
 			Difficulty: 1,
 			Usable: func(string) bool {
-				close(enteredOlder)
+				enterOnce.Do(func() { close(enteredOlder) })
 				<-releaseOlder
 				return true
 			},
