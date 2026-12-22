@@ -73,18 +73,61 @@ func (a *Adaptive[K]) Snapshot(k K, now time.Time) Stats {
 // on completion. After cooldown only one real request probes the route.
 // Concurrent successes from before a failure cannot clear its cooldown.
 func (a *Adaptive[K]) Acquire(k K, now time.Time, initial, ceiling int) func(time.Time, Result) {
+	done, _ := a.AcquireWithOverflow(k, now, initial, ceiling, false)
+	return done
+}
+
+// AcquireWithOverflow reserves capacity like Acquire, and when allowOverflow is
+// true permits an untracked dispatch if the lane's concurrency window is full
+// (never while the lane is cooling down or probing). The returned callback
+// records cooldowns on failure without mutating the tracked Active count.
+func (a *Adaptive[K]) AcquireWithOverflow(k K, now time.Time, initial, ceiling int, allowOverflow bool) (func(time.Time, Result), bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	w := a.lookup(k, now)
 	if ceiling < 1 {
-		return nil
+		return nil, false
 	}
 	if w == nil {
 		w = &window{Stats: Stats{Limit: max(1, min(initial, ceiling))}}
 		a.routes[k] = w
+	} else if w.Limit == 0 {
+		w.Limit = max(1, min(initial, ceiling))
 	}
-	if now.Before(w.Until) || w.Probing || w.Active >= min(w.Limit, ceiling) {
-		return nil
+	if now.Before(w.Until) || w.Probing {
+		return nil, false
+	}
+	if w.Active >= min(w.Limit, ceiling) {
+		if !allowOverflow {
+			return nil, false
+		}
+		w.updated = now
+		gen := w.generation
+		return func(end time.Time, r Result) {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			w.updated = end
+			if r.Ignore {
+				return
+			}
+			good := r.Status >= 200 && r.Status < 300
+			if good {
+				return
+			}
+			delay := backoff(r, w.failures, end)
+			if delay == 0 {
+				return
+			}
+			if gen == w.generation {
+				w.generation++
+				w.failures++
+				w.credit = 0
+				w.Limit = max(1, w.Limit/2)
+			}
+			if until := end.Add(delay); until.After(w.Until) {
+				w.Until = until
+			}
+		}, true
 	}
 	probe := !w.Until.IsZero()
 	w.Probing = probe
@@ -147,6 +190,48 @@ func (a *Adaptive[K]) Acquire(k K, now time.Time, initial, ceiling int) func(tim
 		if until := end.Add(delay); until.After(w.Until) {
 			w.Until = until
 		}
+	}, false
+}
+
+// RecordOutcome records a completed attempt without imposing a concurrency
+// limit. Use it for cooldown-only tracking (such as sticky multi-key drain)
+// where exhausted or rate-limited keys should cool down and recover cleanly.
+func (a *Adaptive[K]) RecordOutcome(k K, now time.Time, r Result) {
+	if r.Ignore {
+		return
+	}
+	good := r.Status >= 200 && r.Status < 300
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	w := a.lookup(k, now)
+	if w == nil {
+		w = &window{}
+		a.routes[k] = w
+	}
+	delay := time.Duration(0)
+	if !good {
+		delay = backoff(r, w.failures, now)
+		if delay == 0 {
+			return
+		}
+	}
+	w.updated = now
+	alpha := 0.2
+	if w.Samples == 0 {
+		alpha = 1
+	}
+	w.Samples++
+	w.Quality *= 1 - alpha
+	if good {
+		w.Quality += alpha
+		w.Until = time.Time{}
+		w.failures = 0
+		return
+	}
+	w.generation++
+	w.failures++
+	if until := now.Add(delay); until.After(w.Until) {
+		w.Until = until
 	}
 }
 
