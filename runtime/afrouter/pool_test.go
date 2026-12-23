@@ -227,3 +227,26 @@ func TestAdaptiveAcquireWithOverflow(t *testing.T) {
 		t.Fatalf("active count leaked: %d", s.Active)
 	}
 }
+
+func TestRecordOutcomePreservesActiveCooldown(t *testing.T) {
+	var ctrl Adaptive[string]
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	ctrl.RecordOutcome("k1", now, Result{Status: http.StatusTooManyRequests, RetryAfter: "30"})
+	wantUntil := now.Add(30 * time.Second)
+
+	// An out-of-order success from an already-dispatched request arriving before
+	// cooldown expiry must not clear the cooldown or reset failures.
+	ctrl.RecordOutcome("k1", now.Add(5*time.Second), Result{Status: http.StatusOK})
+	snap := ctrl.Snapshot("k1", now.Add(5*time.Second))
+	if !snap.Until.Equal(wantUntil) {
+		t.Fatalf("cooldown cleared early: got Until=%v, want %v", snap.Until, wantUntil)
+	}
+
+	// Once cooldown has elapsed, a success clears it cleanly.
+	ctrl.RecordOutcome("k1", wantUntil, Result{Status: http.StatusOK})
+	snap = ctrl.Snapshot("k1", wantUntil)
+	if !snap.Until.IsZero() {
+		t.Fatalf("expected cooldown cleared at/after expiry, got Until=%v", snap.Until)
+	}
+}

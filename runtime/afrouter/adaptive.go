@@ -224,8 +224,10 @@ func (a *Adaptive[K]) RecordOutcome(k K, now time.Time, r Result) {
 	w.Quality *= 1 - alpha
 	if good {
 		w.Quality += alpha
-		w.Until = time.Time{}
-		w.failures = 0
+		if !now.Before(w.Until) {
+			w.Until = time.Time{}
+			w.failures = 0
+		}
 		return
 	}
 	w.generation++
