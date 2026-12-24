@@ -7,6 +7,36 @@
 * **agent:** coding agents. `.computer` (or `.computer virtual [size [files]]`) gives an agent a `Computer afcomputer.Computer`, and the Pi-style built-ins `read`, `write`, `edit`, `bash`, `ls`, `grep` and `glob` (all of them: `.tools coding`) run on it. `bash` is offered only when the computer is an `afcomputer.Shell`. Subagents with `.computer` share their caller's computer. New lint error AF014 for a coding built-in without `.computer`; LSP completion and hover for both.
 * **runtime:** `afcomputer`, with `Local` (a directory whose file tools are jailed to it, with a process-group-killed, env-allowlisted, non-login bash that runs as the host user and is not sandboxed) and `Virtual` (in memory), the coding tool funcs generated code calls, and `afcomputer/conformance.Run` for host sandboxes.
 
+## [0.16.0](https://github.com/omniaura/agentflow/compare/v0.15.0...v0.16.0) (2026-12-24)
+
+
+### Features
+
+* **afbudget:** reserve weekly workflow compute and inference allowances ([#206](https://github.com/omniaura/agentflow/issues/206)) ([f5718f7](https://github.com/omniaura/agentflow/commit/f5718f7541675a92c9ebb6d336c27827cc91e4e1))
+* **afchain:** multi-chain provider, flow ledger, and watcher runtime contracts ([#209](https://github.com/omniaura/agentflow/issues/209)) ([47c30e0](https://github.com/omniaura/agentflow/commit/47c30e03b8496b4f4117da42a15eddaf828d97f4))
+* **affleet:** select eligible workers by quota and machine load ([#205](https://github.com/omniaura/agentflow/issues/205)) ([81d3572](https://github.com/omniaura/agentflow/commit/81d3572078226d77363d3fb92b6a1182fe183f5a))
+* **afinbox:** pace agent turns for watched chat channels [DITTO-4052] ([#221](https://github.com/omniaura/agentflow/issues/221)) ([9b3083c](https://github.com/omniaura/agentflow/commit/9b3083caa575587ef02c1c86c215cff55d6c981a))
+* **afmcp:** preserve bounded inline text in tool results ([#204](https://github.com/omniaura/agentflow/issues/204)) ([c29176e](https://github.com/omniaura/agentflow/commit/c29176e001a31959f2278ddba9a98f442ebc6a89))
+* **afrouter:** add difficulty-to-pair prompt-cache-aware sticky router ([#222](https://github.com/omniaura/agentflow/issues/222)) ([65268ce](https://github.com/omniaura/agentflow/commit/65268ce58af7b50a12669cd5446094c34149b313))
+* **aftool:** support device-only execution for generated tools [DITTO-3566] ([#223](https://github.com/omniaura/agentflow/issues/223)) ([75ee7f1](https://github.com/omniaura/agentflow/commit/75ee7f1f605f608e9728871ffe9267b821953512))
+* **afvfs:** open portable text folders as isolated agent workspaces ([#211](https://github.com/omniaura/agentflow/issues/211)) ([9a8ae6d](https://github.com/omniaura/agentflow/commit/9a8ae6dcbe9b9bb86576448c6e1862a7dfb06c65))
+* browse AgentFlow prompts and test fixtures offline ([#215](https://github.com/omniaura/agentflow/issues/215)) ([3252653](https://github.com/omniaura/agentflow/commit/32526536f53e2ccb081c76892c201903f666ea23))
+* coding agents with .computer, afcomputer and coding built-ins ([#203](https://github.com/omniaura/agentflow/issues/203)) ([1635e37](https://github.com/omniaura/agentflow/commit/1635e3775f350f49886716c7e431d6ecdce83372))
+* generate a portable artifact tool schema and validate JSON documents ([#224](https://github.com/omniaura/agentflow/issues/224)) ([61646ef](https://github.com/omniaura/agentflow/commit/61646efe1a7b40aa0dbec7312716947ef5d708ce))
+* generate MCP servers from AgentFlow toolsets ([#207](https://github.com/omniaura/agentflow/issues/207)) ([fed4fc6](https://github.com/omniaura/agentflow/commit/fed4fc6ae9776caa05735b174a05195cbfff7a1d))
+* highlight AgentFlow and JSON in the shared playground ([#213](https://github.com/omniaura/agentflow/issues/213)) ([12d7c11](https://github.com/omniaura/agentflow/commit/12d7c112e4ef3688b9a1f55fdab63c463fcaa7b9))
+* **pattern:** native tokenizer prompt pattern matching and tool calls ([#201](https://github.com/omniaura/agentflow/issues/201)) ([57be19c](https://github.com/omniaura/agentflow/commit/57be19c714df8ddc5a19dabc3d7396babd05c84e))
+* preview AgentFlow prompts in a local server and web playground ([#210](https://github.com/omniaura/agentflow/issues/210)) ([2d07233](https://github.com/omniaura/agentflow/commit/2d07233ee932681fefebfed17e6c27cd7f94aa21))
+* project public creator profiles for artifact apps ([#228](https://github.com/omniaura/agentflow/issues/228)) ([ef0ff5a](https://github.com/omniaura/agentflow/commit/ef0ff5a18ae1c9579010cc8620108e03f4656c87))
+* run subagents as parallel tasks with a shared workspace, per-task tools and resumable approvals ([#196](https://github.com/omniaura/agentflow/issues/196)) ([75b8017](https://github.com/omniaura/agentflow/commit/75b8017995094273d54fc503b37159c20ae7f129))
+* **runtime/afrouter:** standardize generic multi-provider Router[T] with failover, circuit breaker, and event hooks ([#198](https://github.com/omniaura/agentflow/issues/198)) ([928c944](https://github.com/omniaura/agentflow/commit/928c944e130209d9737f4fa73c8e435b24cb7a8c))
+* save and reload project prompts and run named JSON cases ([#216](https://github.com/omniaura/agentflow/issues/216)) ([6513ae9](https://github.com/omniaura/agentflow/commit/6513ae97c5522f370ae1206959b1ad085ce4adfe))
+
+
+### Bug Fixes
+
+* **afrouter:** conservative failover default, provider-fault classifier & last-known-good rule retention ([#199](https://github.com/omniaura/agentflow/issues/199)) ([57b3ae2](https://github.com/omniaura/agentflow/commit/57b3ae23249fe83e749d3fb3060a198f21f6aec5))
+
 ## [0.15.0](https://github.com/omniaura/agentflow/compare/v0.14.0...v0.15.0) (2026-11-30)
 
 
