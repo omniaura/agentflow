@@ -273,6 +273,14 @@ func (w *walker) redact(ctx context.Context, roots ...*node) error {
 	for _, n := range roots {
 		s.dropStale(n)
 	}
+	w.replace(roots)
+	return nil
+}
+
+// replace puts placeholders in all texts.
+func (w *walker) replace(roots []*node) {
+	s := w.s
+	changed := map[signedText]bool{}
 	for _, sl := range w.slots {
 		switch {
 		case sl.n.kind == 0:
@@ -280,7 +288,11 @@ func (w *walker) redact(ctx context.Context, roots ...*node) error {
 				*sl.n = *stringNode(out)
 			}
 		case sl.signature != "":
-			sl.n.setStr(s.replayed(signedText{sl.signature, sl.n.str}))
+			out, ok := s.replayed(signedText{sl.signature, sl.n.str})
+			sl.n.setStr(out)
+			if !ok {
+				changed[signedText{sl.signature, out}] = true
+			}
 		case sl.encode != nil:
 			if out := s.replaceAny(sl.text, false); out != sl.text {
 				sl.n.setStr(sl.encode(out))
@@ -293,19 +305,25 @@ func (w *walker) redact(ctx context.Context, roots ...*node) error {
 			sl.n.setStr(s.replaceAny(sl.n.str, sl.answer))
 		}
 	}
-	return nil
+	if len(changed) > 0 {
+		// Another request of this session has found a value since dropStale.
+		for _, n := range roots {
+			dropRoot(n, func(t signedText) bool { return changed[t] })
+		}
+	}
 }
 
-// replayed returns what the model wrote for a restored text it signed.
-// dropStale has removed the ones that can't be sent.
-func (s *Session) replayed(t signedText) string {
+// replayed returns what the model wrote for a restored text it signed, and
+// whether that can be sent as it was signed.
+func (s *Session) replayed(t signedText) (string, bool) {
 	s.mu.Lock()
 	raw, ok := s.replay[t]
 	s.mu.Unlock()
 	if ok {
 		t.text = raw
 	}
-	return s.replaceAny(t.text, true)
+	out := s.replaceAny(t.text, true)
+	return out, out == t.text
 }
 
 // learnNode learns a string, or a number such as {"phone": 4155550123}, for

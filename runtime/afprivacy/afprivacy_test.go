@@ -964,6 +964,25 @@ func TestValuesThatTouch(t *testing.T) {
 	}
 }
 
+// Another request can find a value after a signed text was checked.
+func TestValueFoundAfterTheSignedCheck(t *testing.T) {
+	s := newSession(t)
+	n, err := parseJSON(`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"ask maria@mail.test","signature":"a"},{"type":"thinking","thinking":"ok","signature":"b"},{"type":"text","text":"done"}]}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &walker{s: s}
+	w.walk(n, "", nil)
+	s.dropStale(n)
+	if err := s.Prime(context.Background(), "maria@mail.test"); err != nil {
+		t.Fatal(err)
+	}
+	w.replace([]*node{n})
+	if got, want := n.String(), `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"ok","signature":"b"},{"type":"text","text":"done"}]}]}`; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
