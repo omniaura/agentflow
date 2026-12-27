@@ -88,7 +88,7 @@ func (x *exchange) body(ctx context.Context, path string, body []byte) ([]byte, 
 	x.jsonText = structured(root)
 	var slots []slot
 	x.s.collect(root, "", false, &slots, &x.docs)
-	if err := x.s.redactSlots(ctx, slots); err != nil {
+	if err := x.s.redactSlots(ctx, slots, root); err != nil {
 		return nil, err
 	}
 	if !x.s.cfg.NoNote && !strings.Contains(path, "/embeddings") {

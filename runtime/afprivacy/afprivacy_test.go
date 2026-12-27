@@ -364,14 +364,45 @@ func TestAgentLoopSendsToTheRealAddressAndSavesRealText(t *testing.T) {
 	if !strings.Contains(sent, "not EMAIL_zq22") || strings.Contains(sent, "maria") {
 		t.Error(sent)
 	}
-	// A new process reads the saved thread and sends the same bytes, except
-	// for an invented placeholder, which is gone for good.
-	m2 := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
-	if _, err := newSession(t).Wrap(m2).Complete(context.Background(), afagent.Request{Messages: res.Messages[:3], Tools: loop.Tools}); err != nil {
-		t.Fatal(err)
+	// Another process gets the saved thread. The signed block can't be sent
+	// from there, and the rest is byte for byte the same.
+	portable := s.Portable(res.Messages[:3])
+	saved, _ = json.Marshal(portable)
+	if strings.Contains(string(saved), "sig") || !strings.Contains(string(saved), "tool_use") || !strings.Contains(string(saved), v) {
+		t.Errorf("saved %s", saved)
 	}
-	if got, want := wire(t, m2.seen[0]), strings.ReplaceAll(sent, "EMAIL_zq22", "[private email]"); got != want {
-		t.Errorf("resumed:\n%s\nwant\n%s", got, want)
+	block := `{"type":"thinking","thinking":"use ` + token.FindString(sent) + ` not EMAIL_zq22","signature":"sig"},`
+	for _, messages := range [][]afagent.Message{portable, res.Messages[:3]} {
+		m2 := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
+		if _, err := newSession(t).Wrap(m2).Complete(context.Background(), afagent.Request{Messages: messages, Tools: loop.Tools}); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := wire(t, m2.seen[0]), strings.Replace(sent, block, "", 1); got != want {
+			t.Errorf("resumed:\n%s\nwant\n%s", got, want)
+		}
+	}
+}
+
+// Reasoning without private values keeps its signature everywhere. If one of
+// its words becomes private later, the block is left out, not altered.
+func TestSignedReasoningIsNeverAltered(t *testing.T) {
+	const block = `{"type":"thinking","thinking":"Dana may know","signature":"sig"}`
+	native := `{"content":[` + block + `,{"type":"text","text":"Ask Dana"}]}`
+	for name, want := range map[string]bool{"Omar": true, "Dana": false} {
+		s := newSession(t, func(c *Config) { c.Detectors = []Detector{KnownNames(name)} })
+		m := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
+		req := afagent.Request{Messages: []afagent.Message{{Role: afagent.Assistant, Native: &afagent.Native{Provider: "p", Data: json.RawMessage(native)}}}}
+		if _, err := s.Wrap(m).Complete(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		if sent := wire(t, m.seen[0]); strings.Contains(sent, block) != want || strings.Contains(sent, `"sig"`) != want {
+			t.Errorf("with %s: %s", name, sent)
+		}
+	}
+	only, _ := parseJSON(`{"content":[` + block + `]}`)
+	dropSigned(only, func(string) bool { return true })
+	if got := only.String(); got != `{"content":[{"type":"text","text":"(reasoning left out)"}]}` {
+		t.Error(got)
 	}
 }
 

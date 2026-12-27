@@ -29,6 +29,7 @@ func (s *Session) Wrap(m afagent.Model) afagent.Model {
 
 func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Request, error) {
 	var slots []slot
+	var natives []*node
 	var done []func() error
 	str := func(p *string) {
 		if *p != "" {
@@ -78,7 +79,10 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 		if m.Native != nil {
 			native := *m.Native
 			m.Native = &native
-			if err := raw(&native.Data, "Message.Native", func(n *node) { x.s.collect(n, "", false, &slots, &x.docs) }); err != nil {
+			if err := raw(&native.Data, "Message.Native", func(n *node) {
+				natives = append(natives, n)
+				x.s.collect(n, "", false, &slots, &x.docs)
+			}); err != nil {
 				return req, err
 			}
 			done = append(done, func() error { m.Native.Data = native.Data; return nil })
@@ -100,7 +104,7 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 			return req, err
 		}
 	}
-	if err := x.s.redactSlots(ctx, slots); err != nil {
+	if err := x.s.redactSlots(ctx, slots, natives...); err != nil {
 		return req, err
 	}
 	for _, f := range done {

@@ -87,12 +87,15 @@ func (s *Session) opaque() {
 }
 
 // redactSlots learns every string first, so a value found in one place is
-// replaced in all of them.
-func (s *Session) redactSlots(ctx context.Context, slots []slot) error {
+// replaced in all of them. roots are the JSON values that hold the slots.
+func (s *Session) redactSlots(ctx context.Context, slots []slot, roots ...*node) error {
 	for _, sl := range slots {
 		if err := s.learnNode(ctx, sl.n); err != nil {
 			return err
 		}
+	}
+	for _, n := range roots {
+		s.dropStale(n)
 	}
 	for _, sl := range slots {
 		switch {

@@ -1270,6 +1270,7 @@ The model reads `EMAIL_zqk7m2x4a9` where the user wrote an email. `send_email` r
 - **Tools.** `Config.Tool` picks what each tool gets: the real values, a description such as `[private email]`, or a refusal. `CheckToolCall` refuses a call with a placeholder the model altered or made up.
 - **SDK clients.** Code that calls the OpenAI or Anthropic SDK directly passes `session.Middleware` to `option.WithMiddleware`. It reads Chat Completions, Responses, Messages and Embeddings requests, and refuses to send others. Use it or `Wrap`, not both.
 - **Schemas.** A placeholder can't match `"format": "email"`, so such limits are left out of the schemas sent to the provider. Check the restored values yourself.
+- **Saved threads.** Signed reasoning is only valid with the exact text the model wrote. Save `session.Portable(messages)`, which leaves out blocks that only this session can send back.
 - **Trimmed text.** If provider state you can't read, such as encrypted reasoning, may mention a value that is no longer in the messages, call `session.Prime` with the trimmed text.
 
 It is not anonymity. It doesn't find names you didn't supply, or indirect descriptions, and images, PDFs and audio pass through (`Stats().Opaque` counts them). The model can't read a hidden value, so it can't spell it, sort by it or count its characters; `Config.Allow` exempts values a task must read. A value is replaced as it is written, so two spellings of one phone number get two placeholders. A real value given to a tool goes wherever that tool sends it.
