@@ -1,6 +1,7 @@
 package afprivacy
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -34,13 +35,27 @@ type addressScan struct {
 	image   bool   // in the paragraph of a Markdown image
 	ref     refState
 	html    htmlScan
-	blank   bool // only space since the last line's end
-	cr      bool // the last byte was "\r"
-	images  bool // a Markdown image came
-	valued  bool // a value came, or a block's result
-	json    bool // the text is decoded JSON, with stringEdge at its quotes
-	whole   bool // in a JSON string that starts with an address
-	begun   int  // how many characters but space the JSON string has so far
+	blank   bool   // only space since the last line's end
+	cr      bool   // the last byte was "\r"
+	images  bool   // a Markdown image came
+	valued  bool   // a value came, or a block's result
+	json    bool   // the text is decoded JSON, with stringEdge at its quotes
+	whole   bool   // in a JSON string that starts with an address
+	begun   string // the start of the JSON string, as browsers read an address
+}
+
+// loadable starts an address that a browser may load from another host. A
+// browser takes a backslash for a slash.
+var loadable = regexp.MustCompile(`^(?:https?:|wss?:|ftp:|file:|data:|blob:|javascript:|[/\\\\]{2})`)
+
+// begin adds c to the start of a JSON string. Browsers skip controls and space
+// before an address, and tabs and line ends anywhere in it.
+func (s *addressScan) begin(c byte) {
+	if s.whole || len(s.begun) >= len("javascript:") || c == '\t' || c == '\n' || c == '\r' || c <= ' ' && s.begun == "" {
+		return
+	}
+	s.begun += string(rune(c))
+	s.whole = loadable.MatchString(s.begun)
 }
 
 // stringEdge stands for a quote around a JSON string in its decoded text.
@@ -93,16 +108,15 @@ func (s *addressScan) next(c byte) {
 
 	edge := s.json && c == stringEdge
 	if edge {
-		s.whole, s.begun = false, 0
-	} else if !space(c) {
-		s.begun++
+		s.whole, s.begun = false, ""
+	} else if s.json {
+		s.begin(c)
 	}
 	switch {
 	case edge || space(c) || c == '<' || c == '>':
 		s.address = false
 	case four == 'h'<<24|'t'<<16|'t'<<8|'p', four == 'w'<<24|'w'<<16|'w'<<8|'.', two == '/'<<8|'/', two == '&'<<8|'#':
 		s.address = true
-		s.whole = s.whole || s.json && s.begun <= 4
 	}
 
 	paragraph := false // the paragraph ends here

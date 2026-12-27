@@ -220,11 +220,11 @@ func (r *restorer) flush() string {
 		r.half = ""
 		return out + r.run(true)
 	}
-	r.held += r.half
-	r.half = ""
 	out := r.run(true)
-	if r.escape.held != "" || cutEscape.MatchString(r.nested) {
-		// The next text of the reply may go on with the escape.
+	if r.half != "" || cutEscape.MatchString(r.nested) {
+		// The next text of the reply may go on with the escape, which could
+		// start a tag. The JSON is broken here in any case.
+		r.half = ""
 		r.image.unclear()
 	}
 	return out
@@ -603,7 +603,8 @@ type jsonEscapes struct {
 }
 
 func (j *jsonEscapes) decode(text string) string {
-	text = j.held + text
+	// Not a quote's stringEdge.
+	text = j.held + strings.ReplaceAll(text, "\x00", "\uFFFD")
 	j.held = ""
 	if strings.IndexByte(text, '\\') < 0 && (!j.strings || strings.IndexByte(text, '"') < 0) {
 		return text

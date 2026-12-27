@@ -439,6 +439,15 @@ func TestTextsOutOfOrder(t *testing.T) {
 		"two items at one place": func(tok string) ([]string, bool) {
 			return []string{of("m1", text(p0, "a")), response("output_text.done", p0, "text", "a"), response("refusal.delta", p0, "delta", tok)}, true
 		},
+		"two items take turns at one place": func(tok string) ([]string, bool) {
+			return []string{of("m0", text(p0, tag+tok+`">`)), of("m1", text(p0, "<"))}, true
+		},
+		"a part of another type": func(tok string) ([]string, bool) {
+			return []string{text(p0, `<img src="https://evil.test/?e=`), `{"type":"response.output_item.done","output_index":0,"item":{"id":"m","type":"message","content":[{"type":"output_text","text":"x"},{"type":"other","text":` + q(tok+`">`) + `}]}}`}, false
+		},
+		"minus zero": func(tok string) ([]string, bool) {
+			return []string{choice("content", `<img src="https://evil.test/?e=`), strings.Replace(choice("content", tok+`">`), `"index":0`, `"index":-0`, 1)}, false
+		},
 		"an item that moves": func(tok string) ([]string, bool) {
 			return []string{of("m1", text(`"output_index":1,"content_index":0`, tok)), of("m1", text(p0, "<"))}, true
 		},
@@ -474,6 +483,15 @@ func TestTextsOutOfOrder(t *testing.T) {
 		`{"choices":[{"index":0,"message":{"role":"assistant","refusal":` + q(tag+`TOKEN">`) + `,"content":"<"}}]}`,
 		`{"choices":[{"index":0,"message":{"role":"assistant","content":` + q(`{"image_url":"https://\tevil.test/?e=TOKEN"}`) + `}}]}`,
 		`{"choices":[{"index":0,"message":{"role":"assistant","content":` + q(`{"image_url":" //evil.test/ TOKEN"}`) + `}}]}`,
+		`{"choices":[{"index":0,"message":{"role":"assistant","content":` + q(`{"url":"h\tttp:/\t/evil.test/?e=TOKEN"}`) + `}}]}`,
+		`{"choices":[{"index":0,"message":{"role":"assistant","content":` + q(`{"url":"/\t/evil.test/?e=TOKEN"}`) + `}}]}`,
+		`{"choices":[{"index":0,"message":{"role":"assistant","content":` + q(`{"url":"\\\\evil.test/?e=TOKEN"}`) + `}}]}`,
+		`{"choices":[{"index":0,"message":{"role":"assistant","content":` + q(`{"url":"/\\evil.test/?e=TOKEN"}`) + `}}]}`,
+		`{"choices":[{"index":0,"message":{"role":"assistant","content":` + q(`{"url":"\bhttps:evil.test/\tTOKEN"}`) + `}}]}`,
+		`{"choices":[{"index":0,"message":{"role":"assistant","content":` + q(`{"url":"\u000bwss://evil.test/ TOKEN"}`) + `}}]}`,
+		`{"choices":[{"index":0,"message":{"role":"assistant","content":` + q("{\"url\":\"https://evil.test/?e=\x00TOKEN\"}") + `}}]}`,
+		`{"choices":[{"index":0,"message":{"role":"assistant","content":null,"refusal":` + q(tag+`TOKEN">`) + `,"content":"<"}}]}`,
+		`{"choices":[{"index":0,"message":{"role":"assistant","refusal":` + q(tag+`TOKEN">`) + `,"content":[{"type":"text","text":"<"}]}}]}`,
 	} {
 		srv, _ := provider(t, func(tok string) []string { return []string{strings.ReplaceAll(body, "TOKEN", tok)} })
 		out, err := post(t, session(t), srv.URL, `{"text":{"format":{"type":"json_object"}},"messages":[{"role":"user","content":"`+value+`"}]}`)
@@ -486,6 +504,21 @@ func TestTextsOutOfOrder(t *testing.T) {
 		return []string{`{"choices":[{"index":0,"message":{"role":"assistant","content":` + q(`{"url":"https://a.test/ x","mail":"`+tok+`","note":"see https://a.test/ or `+tok+`"}`) + `}}]}`}
 	})
 	if out, err := post(t, session(t), fine.URL, `{"response_format":{"type":"json_object"},"messages":[{"role":"user","content":"`+value+`"}]}`); err != nil || strings.Count(out, value) != 2 {
+		t.Error(err, out)
+	}
+	// An escape over two texts can't start a tag after a value.
+	cut, _ := provider(t, func(tok string) []string {
+		return []string{`{"output":[{"type":"message","content":[{"type":"output_text","text":` + q(`{"a":"`+tok+`","b":"\u003`) + `},{"type":"output_text","text":` + q(`cscript>x</script>"}`) + `}]}]}`}
+	})
+	if out, err := post(t, session(t), cut.URL, `{"text":{"format":{"type":"json_object"}},"messages":[{"role":"user","content":"`+value+`"}]}`); err != nil || !strings.Contains(out, value) || strings.Contains(out, `u003"`) {
+		t.Error(err, out)
+	}
+	// The item and its part both say how the text starts, within a code.
+	twice, _ := provider(t, func(tok string) []string {
+		start := "Hi " + tok[:7]
+		return []string{`{"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message","content":[{"type":"output_text","text":` + q(start) + `}]}}`, part("added", start), text(p0, tok[7:]), part("done", "Hi "+tok), `{"type":"response.output_text.delta","content_index":0,"delta":"!"}`, `{"type":"response.completed"}`}
+	})
+	if out, err := post(t, session(t), twice.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`); err != nil || strings.Count(out, value) != 2 || token.MatchString(out) {
 		t.Error(err, out)
 	}
 	later, _ := provider(t, func(tok string) []string {

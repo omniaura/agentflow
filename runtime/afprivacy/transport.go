@@ -338,6 +338,8 @@ type replyText struct {
 	scan  addressScan
 	id    string
 	place []int
+	// item is the ID of the last text's item, if the provider gives one.
+	item string
 }
 
 // follow moves the reply called name on to the text id, and returns the
@@ -370,7 +372,7 @@ const replyName = "reply"
 // the events about it.
 func partText(part *node) (text *node, prefix string) {
 	switch part.text("type") {
-	case "output_text", "response.output_text.done":
+	case "output_text", "text", "response.output_text.done":
 		text, prefix = part.get("text"), "response.output_text"
 	case "refusal", "response.refusal.done":
 		text, prefix = part.get("refusal"), "response.refusal"
@@ -419,7 +421,7 @@ func (x *exchange) repeats(n *node, skip map[*node]bool) (before []namedEvent, e
 		case added && c.raw.String() != t.str:
 			// It would stand before what came already.
 			return ErrOrder
-		case slices.Contains(x.open, c):
+		case !added && slices.Contains(x.open, c):
 			before = append(before, x.closeOpen(func(o *channel) bool { return o == c })...)
 		}
 		// Whatever it says, the client keeps what it was shown.
@@ -481,6 +483,13 @@ func (x *exchange) event(name string, n *node) ([]namedEvent, error) {
 			if reply, last, err = x.follow(p.reply, p.id, p.place); err != nil {
 				return nil, err
 			}
+			if id := n.text("item_id"); id != "" {
+				if last == nil && reply.item != "" && reply.item != id && x.texts[p.id] != nil {
+					// Two items at one place: a client may keep them apart.
+					return nil, ErrOrder
+				}
+				reply.item = id
+			}
 			if last != nil {
 				// The text before this one is over.
 				rest := x.closeOpen(func(c *channel) bool { return c == last })
@@ -523,7 +532,12 @@ func (x *exchange) event(name string, n *node) ([]namedEvent, error) {
 			return nil, err
 		}
 		before = append(before, ended...)
-		x.restore(n, "", nil, skip, &addressScan{})
+		scan := &addressScan{}
+		if n.get("item").text("type") == "message" || n.get("part") != nil {
+			// All texts of a reply that are known are handled by now.
+			scan.unclear()
+		}
+		x.restore(n, "", nil, skip, scan)
 	}
 	return before, nil
 }
@@ -551,15 +565,17 @@ func index(n *node) string {
 	return digits(n.get("index"))
 }
 
-// digits is n as it was written, or "0" if it isn't a number.
+// digits is n, or "0" if it isn't a whole number.
 func digits(n *node) string {
 	if n == nil {
 		return "0"
 	}
-	if _, err := strconv.Atoi(n.raw); n.kind != 0 || err != nil {
+	// "-0" is a number too.
+	i, err := strconv.Atoi(n.raw)
+	if n.kind != 0 || err != nil {
 		return "0"
 	}
-	return n.raw
+	return strconv.Itoa(i)
 }
 
 // places are numbers that give the order of a reply's texts.
@@ -582,10 +598,16 @@ func (x *exchange) item(id string, index *node) (int, error) {
 			return 0, ErrOrder
 		}
 		at = given
+	} else if id == "" {
+		// It goes on with the last one.
+		at = max(x.lastItem, 0)
 	} else if !known {
 		at = x.lastItem + 1
 	}
-	x.items[id], x.lastItem = at, max(at, x.lastItem)
+	if id != "" {
+		x.items[id] = at
+	}
+	x.lastItem = max(at, x.lastItem)
 	return at, nil
 }
 

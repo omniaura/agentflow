@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -636,9 +635,14 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 		}
 		x.mapCitation(n)
 		signed := n.text("signature") != ""
-		if keys := n.keys; n.text("content") != "" && n.text("refusal") != "" && slices.IndexFunc(keys, func(k *node) bool { return k.str == "refusal" }) < slices.IndexFunc(keys, func(k *node) bool { return k.str == "content" }) {
-			// A client shows the content first.
-			scan.unclear()
+		refused := false
+		for i, k := range n.keys {
+			v := n.vals[i]
+			if refused && k.str == "content" && (v.kind != 0 && (v.kind != '"' || v.str != "")) {
+				// A client shows the content first.
+				scan.unclear()
+			}
+			refused = refused || k.str == "refusal" && v.kind == '"' && v.str != ""
 		}
 		var off position
 		var annotated *node
