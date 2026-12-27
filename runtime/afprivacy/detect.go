@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // Span is one private value in a text: text[Start:End].
@@ -69,10 +70,14 @@ func Known(kind Kind, values ...string) Detector {
 // placeholder, so "Ana Ruiz" and "Ana" read as the same person. A part that
 // is also a common word, such as "May", is found only within the full name,
 // which then has one placeholder.
+//
+// Names may come from strangers, such as a contact's own profile, and a
+// restored value can end up in code a tool runs. So words with anything but
+// letters, digits, apostrophes, hyphens and periods are ignored.
 func KnownNames(names ...string) Detector {
 	var full, parts []string
 	for _, name := range names {
-		words := strings.Fields(name)
+		words := slices.DeleteFunc(strings.Fields(name), func(w string) bool { return strings.ContainsFunc(w, notInName) })
 		if len(words) > 1 {
 			full = append(full, strings.Join(words, " "))
 		}
@@ -100,6 +105,10 @@ func KnownNames(names ...string) Detector {
 		}
 		return spans, nil
 	})
+}
+
+func notInName(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) && !strings.ContainsRune("'’-.", r)
 }
 
 // plain reports a part of a name that can't be hidden on its own.

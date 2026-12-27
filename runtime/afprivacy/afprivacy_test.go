@@ -152,6 +152,14 @@ func TestKnownNames(t *testing.T) {
 	}
 }
 
+func TestNamesCantCarryCode(t *testing.T) {
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{KnownNames("Eve');steal('", "Bob`${x}` Marley", "Siobhan O'Connor")} })
+	out := redact(t, s, "Eve');steal(' and `${x}` and Marley and Siobhan O'Connor")
+	if !strings.HasPrefix(out, "Eve');steal(' and `${x}` and PERSON_zq") || strings.Contains(out, "O'Connor") {
+		t.Error(out)
+	}
+}
+
 func TestAllowAndCustomKinds(t *testing.T) {
 	s := newSession(t, func(c *Config) {
 		c.Kinds = []Kind{"BADGE"}
