@@ -25,7 +25,7 @@ import (
 
 const value = "maria@mail.test"
 
-var token = regexp.MustCompile(`EMAIL_zq[a-z2-9]{8}`)
+var token = regexp.MustCompile(`EMAIL_zq[a-z2-9]{5}`)
 
 func session(t *testing.T) *afprivacy.Session {
 	t.Helper()
@@ -122,7 +122,7 @@ func TestChatCompletionsStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(t, &got, resp)
-	if !strings.Contains((*bodies)[0], "Never invent") {
+	if !strings.Contains((*bodies)[0], "copy its code exactly") {
 		t.Error("no note")
 	}
 }
@@ -133,7 +133,7 @@ func TestStreamThatStopsInsideAPlaceholder(t *testing.T) {
 		c := func(s string) string {
 			return `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":` + q(s) + `},"finish_reason":null}]}`
 		}
-		return []string{c("Hi "), c(tok[:12])}
+		return []string{c("Hi "), c(tok[:11])}
 	})
 	client := openai.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("k"), option.WithMiddleware(session(t).Middleware))
 	var got streamed
@@ -164,7 +164,7 @@ func TestResponsesStream(t *testing.T) {
 		return []string{
 			d("reasoning_summary_text", "r", "They are "+tok[:5]), d("reasoning_summary_text", "r", tok[5:]),
 			`{"type":"response.reasoning_summary_text.done","item_id":"r","text":` + q("They are "+tok) + `}`,
-			d("output_text", "m", "Hi "+tok[:15]), d("output_text", "m", tok[15:]),
+			d("output_text", "m", "Hi "+tok[:11]), d("output_text", "m", tok[11:]),
 			`{"type":"response.output_text.annotation.added","item_id":"m","output_index":0,"content_index":0,"annotation":{"type":"url_citation","url":"https://a.test","start_index":3,"end_index":19}}`,
 			`{"type":"response.output_item.added","item":{"type":"function_call","id":"f","call_id":"1","name":"send","arguments":""}}`,
 			d("function_call_arguments", "f", `{"to":"`+tok[:8]), d("function_call_arguments", "f", tok[8:]+`"}`),
@@ -241,7 +241,7 @@ func TestCitationsPointIntoTheRealText(t *testing.T) {
 		start := len([]rune("Contact é: " + tok))
 		return []string{fmt.Sprintf(`{"content":[{"type":"text","text":%s,"citations":[{"type":"char_location","document_index":1,"cited_text":" for the plan","start_char_index":%d,"end_char_index":%d}]},`+
 			`{"type":"output_text","text":%s,"annotations":[{"type":"url_citation","start_index":%d,"end_index":%d}]}]}`,
-			q("Ask "+tok), start, start+13, q(tok+" says hi"), 17, 21)}
+			q("Ask "+tok), start, start+13, q(tok+" says hi"), len(tok)+1, len(tok)+5)}
 	})
 	out, err := post(t, session(t), srv.URL+"/v1/messages", `{"system":"x","messages":[{"role":"user","content":[`+
 		`{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"QUJD"}},`+

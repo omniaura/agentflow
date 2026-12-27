@@ -322,7 +322,7 @@ func rejectsPlaceholder(pattern string) bool {
 	if err != nil {
 		return strings.Contains(pattern, "@")
 	}
-	if re.MatchString("EMAIL_zqk7m2x4a9") {
+	if re.MatchString("EMAIL_zqk7m2x") {
 		return false
 	}
 	for _, sample := range []string{"ana.ruiz@mail.test", "+14155550123", "415-555-0123", "(415) 555-0123", "4155550123",

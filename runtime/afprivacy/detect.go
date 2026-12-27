@@ -13,6 +13,9 @@ import (
 type Span struct {
 	Start, End int
 	Kind       Kind
+	// Of is the full name that the span is the first or last word of, if it
+	// is known to be that person's.
+	Of string
 }
 
 // Detector finds private values. Detect runs before every request on text it
@@ -58,7 +61,7 @@ func Known(kind Kind, values ...string) Detector {
 		folded := fold(text)
 		for i := 0; i < len(folded); i++ {
 			if n, v := x.at(folded, i); n > 0 && (n >= 5 || text[i:i+n] == v) {
-				spans = append(spans, Span{i, i + n, kind})
+				spans = append(spans, Span{Start: i, End: i + n, Kind: kind})
 				i += n - 1
 			}
 		}
@@ -67,24 +70,28 @@ func Known(kind Kind, values ...string) Detector {
 }
 
 // KnownNames finds people the host knows, such as the user and their
-// contacts, by full name and by each part of it. Each part has its own
-// placeholder, so "Ana Ruiz" and "Ana" read as the same person. A part that
-// is also a common word, such as "May", is found only within the full name,
-// which then has one placeholder.
+// contacts, by full name and by each part of it. "Ana Ruiz" and "Ana" read as
+// the same person, as PERSON_zqk7m2x and PERSON_zqk7m2x_first, unless two
+// people share the part. A part that is also a common word, such as "May", is
+// found only within the full name.
 //
 // Names may come from strangers, such as a contact's own profile, and a
 // restored value can end up in code a tool runs. So words with anything but
 // letters, digits, apostrophes, hyphens and periods are ignored.
 func KnownNames(names ...string) Detector {
 	var full, parts []string
+	owners := map[string][]string{}
 	for _, name := range names {
 		words := slices.DeleteFunc(strings.Fields(name), func(w string) bool { return strings.ContainsFunc(w, notInName) })
-		if len(words) > 1 {
-			full = append(full, strings.Join(words, " "))
+		name = strings.Join(words, " ")
+		if len(words) > 1 && !slices.Contains(full, name) {
+			full = append(full, name)
+			for _, w := range slices.Compact([]string{words[0], words[len(words)-1]}) {
+				owners[w] = append(owners[w], name)
+			}
 		}
 		for _, w := range words {
-			w = strings.Trim(w, ".,()\"'")
-			if !plain(w) {
+			if w = strings.Trim(w, ".-'’"); !plain(w) {
 				parts = append(parts, w)
 			}
 		}
@@ -92,19 +99,13 @@ func KnownNames(names ...string) Detector {
 	whole, part := Known(Person, full...), Known(Person, parts...)
 	return DetectorFunc(func(ctx context.Context, text string) ([]Span, error) {
 		spans, _ := part.Detect(ctx, text)
-		found, _ := whole.Detect(ctx, text)
-		for _, sp := range found {
-			at := sp.Start
-			if slices.ContainsFunc(strings.Fields(text[sp.Start:sp.End]), plain) {
-				spans = append(spans, sp)
-				continue
-			}
-			for _, w := range strings.SplitAfter(text[sp.Start:sp.End], " ") {
-				spans = append(spans, Span{at, at + len(strings.TrimSpace(w)), Person})
-				at += len(w)
+		for i, sp := range spans {
+			if of := owners[text[sp.Start:sp.End]]; len(of) == 1 {
+				spans[i].Of = of[0]
 			}
 		}
-		return spans, nil
+		found, _ := whole.Detect(ctx, text)
+		return append(spans, found...), nil
 	})
 }
 
@@ -114,7 +115,6 @@ func notInName(r rune) bool {
 
 // plain reports a part of a name that can't be hidden on its own.
 func plain(word string) bool {
-	word = strings.Trim(word, ".,()\"'")
 	return len(word) < 3 || commonWords[strings.ToLower(word)]
 }
 
@@ -157,7 +157,7 @@ func alnum(c byte) bool  { return digit(c) || letter(c) }
 func scan(text string) []Span {
 	var spans []Span
 	found := func(start, end int, k Kind) int {
-		spans = append(spans, Span{start, end, k})
+		spans = append(spans, Span{Start: start, End: end, Kind: k})
 		return end - 1
 	}
 	for i := 0; i < len(text); i++ {

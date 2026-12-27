@@ -1262,7 +1262,7 @@ session, err := afprivacy.New(afprivacy.Config{
 agent := &SupportAgent{Model: session.Wrap(model), Tools: impl, ValidateToolCall: session.CheckToolCall}
 ```
 
-The model reads `EMAIL_zqk7m2x4a9` where the user wrote an email. `send_email` runs with the real address, and the user sees the real address.
+The model reads `EMAIL_zqk7m2x` where the user wrote an email. A known person is `PERSON_zq` and a code, and their first name alone is the same code with `_first`. `send_email` runs with the real address, and the user sees the real address.
 
 - **Nothing to store.** A placeholder is a keyed hash of its value, so a value has the same one in every request with the same key, and prompt caching still works. The map is rebuilt in memory from each request. Messages the agent returns hold real values, so what you save does too.
 - **The key** is derived from a secret you already keep for the user. Never log or send it: whoever has it can test guesses against placeholders. Rotating it changes the placeholders, which costs one prompt-cache miss.

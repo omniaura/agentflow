@@ -42,7 +42,7 @@ func redact(t testing.TB, s *Session, text string) string {
 	return out
 }
 
-var token = regexp.MustCompile(`[A-Z]+_zq[a-z2-9]{8}`)
+var token = regexp.MustCompile(`[A-Z]+_zq[a-z2-9]{5}`)
 
 func TestRules(t *testing.T) {
 	cases := []struct {
@@ -156,7 +156,7 @@ func TestNumbersInArraysAndShortValues(t *testing.T) {
 	s := newSession(t, func(c *Config) {
 		c.Detectors = append(c.Detectors, Rules(), Known("BADGE", "Zq7"), DetectorFunc(func(_ context.Context, text string) ([]Span, error) {
 			if i := strings.Index(text, "room 7B"); i >= 0 {
-				return []Span{{i + 5, i + 7, Private}}, nil
+				return []Span{{Start: i + 5, End: i + 7, Kind: Private}}, nil
 			}
 			return nil, nil
 		}))
@@ -191,13 +191,48 @@ func TestKnownNames(t *testing.T) {
 			t.Errorf("%q left in %q", leak, out)
 		}
 	}
-	for _, keep := range []string{"in May;", "Marianne", "met PERSON"} {
+	for _, keep := range []string{"in May;", "Marianne"} {
 		if !strings.Contains(out, keep) {
 			t.Errorf("%q gone from %q", keep, out)
 		}
 	}
 	if back := s.Restore(out); back != text {
 		t.Errorf("got %q", back)
+	}
+}
+
+func TestNameParts(t *testing.T) {
+	s := newSession(t, func(c *Config) {
+		c.Detectors = []Detector{KnownNames("Maria Lopez", "Ana Ruiz", "Ana Vega", "May Chen")}
+	})
+	full := redact(t, s, "Maria Lopez")
+	for text, want := range map[string]string{
+		"Maria": full + "_first", "Lopez": full + "_last", "Maria Lopez's": full + "'s",
+	} {
+		if got := redact(t, s, text); got != want {
+			t.Errorf("%q is %q, want %q", text, got, want)
+		}
+	}
+	// Two people are called Ana, so "Ana" alone is neither of them.
+	if got := redact(t, s, "Ana"); strings.HasPrefix(got, redact(t, s, "Ana Ruiz")) || strings.HasPrefix(got, redact(t, s, "Ana Vega")) {
+		t.Error(got)
+	}
+	may := redact(t, s, "May Chen")
+	for in, want := range map[string]string{
+		"Hi " + may + "_first!": "Hi May!", may + "_LAST": "Chen", may + `\_first`: "May", may + "_firs": "May Chen_firs", "x " + full: "x Maria Lopez",
+	} {
+		r := s.restorer(modeText, RestoreArgs)
+		got := ""
+		for i := range in {
+			got += r.push(in[i : i+1])
+		}
+		if got += r.flush(); got != want || s.Restore(in) != want {
+			t.Errorf("%q became %q and %q, want %q", in, got, s.Restore(in), want)
+		}
+	}
+	const file = "Maria Lopez_first.pdf"
+	if got := s.Restore(redact(t, s, file)); got != file {
+		t.Error(got)
 	}
 }
 
@@ -245,7 +280,7 @@ func TestAlteredAndInventedPlaceholders(t *testing.T) {
 		{"plural", tok + "s", "maria@mail.tests"},
 		{"in punctuation", "**" + tok + "**, (" + tok + ")", "**maria@mail.test**, (maria@mail.test)"},
 		{"short code", tok[:len(tok)-2] + ".", "[private email]."},
-		{"changed code", "EMAIL_zq" + strings.Repeat("a", 8) + "!", "[private email]!"},
+		{"changed code", "EMAIL_zq" + strings.Repeat("a", 5) + "!", "[private email]!"},
 		{"other kind", "PHONE_zq" + code, "[private phone number]"},
 		{"no code", "EMAIL_zq", "[private email]"},
 		{"ordinary names", "EMAIL_FROM, email_address, TEXT, IPADDR_", "EMAIL_FROM, email_address, TEXT, IPADDR_"},
@@ -639,11 +674,12 @@ func FuzzRoundTrip(f *testing.F) {
 	for _, s := range []string{"maria@mail.test +1 415 555 0123", "EMAIL_zqabcdefgh a@b.test", `{"a":"x@y.test","phone":4155550123}`, "12 Elm St, 4111 1111 1111 1111", "é@é.test\\_zq", "::", "+", "IPADDR_zqIPADDR_zq"} {
 		f.Add(s, uint8(3))
 	}
+	f.Add("Maria Lopez_first.pdf Maria_last Lopez Ana Ana Ruiz\\_FIRST Maria Lopez_f", uint8(1))
 	f.Fuzz(func(t *testing.T, text string, step uint8) {
 		if !utf8.ValidString(text) {
 			t.Skip()
 		}
-		s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Maria Lopez")} })
+		s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Maria Lopez", "Ana Ruiz", "Ana Vega")} })
 		out := redact(t, s, text)
 		for v := range s.index.all {
 			if len(v) < 3 {

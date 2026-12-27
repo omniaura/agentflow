@@ -74,6 +74,29 @@ func (s *Session) match(text string, i int) (Kind, int, matchState) {
 	return "", 0, partial
 }
 
+const (
+	partNone    = -1
+	partUnknown = -2
+)
+
+// partAt reports which of nameParts is at text[i:]. With more, text may go
+// on, and it is partUnknown while that could still make one.
+func partAt(text string, i int, more bool) int {
+	rest := text[i:]
+	for n := 0; n < 2 && strings.HasPrefix(rest, `\`); n++ {
+		rest = rest[1:]
+	}
+	for p, part := range nameParts {
+		if len(rest) >= len(part) && strings.EqualFold(rest[:len(part)], part) {
+			return p
+		}
+		if more && len(rest) < len(part) && strings.EqualFold(rest, part[:len(rest)]) {
+			return partUnknown
+		}
+	}
+	return partNone
+}
+
 func isCode(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
@@ -137,6 +160,23 @@ func (r *restorer) run(final bool) string {
 			r.s.mu.Unlock()
 			if known {
 				value, end = e.value, code+codeLen
+				if kind == Person {
+					switch p := partAt(text, end, !final); p {
+					case partNone:
+					case partUnknown:
+						emit(i)
+						r.held = text[i:]
+						return b.String()
+					default:
+						r.s.mu.Lock()
+						part, ok := r.s.byToken[token+nameParts[p]]
+						r.s.mu.Unlock()
+						if ok {
+							value = part.value
+							end += strings.Index(text[end:], "_") + len(nameParts[p])
+						}
+					}
+				}
 			}
 		}
 		if !known && !final && end == len(text) && end-code < maxCode {

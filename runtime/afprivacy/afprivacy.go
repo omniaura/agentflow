@@ -1,7 +1,7 @@
 // Package afprivacy keeps private values out of model requests. Before a
 // request leaves for a provider it replaces emails, phone numbers, cards,
 // keys and other private values with placeholders such as
-// EMAIL_zqk7m2x4a9, and it puts the real values back in the answer, in
+// EMAIL_zqk7m2x, and it puts the real values back in the answer, in
 // streamed text and in tool calls.
 //
 //	key, err := afprivacy.DeriveKey(userKey, "chat", threadID)
@@ -114,12 +114,12 @@ type Config struct {
 
 // Note is added to the system prompt, so the model copies placeholders and
 // doesn't guess at what they hide.
-const Note = "Some private values in this conversation were replaced with placeholders, " +
-	"such as EMAIL_zq followed by 8 characters. Each one stands for one real value and the user sees the real value. " +
-	"Use a placeholder exactly as written wherever you would use the value, including in tool calls. " +
-	"Never invent or change one, and don't mention placeholders to the user. " +
-	"Answer normally in every other way. Only when a task depends on the hidden characters themselves, " +
-	"such as spelling a value, say that you can't read that value instead of guessing."
+const Note = "Private values in this conversation, such as names and emails, are written as codes like PERSON_zq or EMAIL_zq plus 5 characters. " +
+	"A person's code is their full name; the code with _first or _last after it is that part of the name. " +
+	"Each code stands for one real value, and the user sees the real value in its place. " +
+	"To mention a person or value, or pass it to a tool, copy its code exactly. " +
+	"Never write a name or value of your own instead of a code, never make up a code, and don't talk about codes. " +
+	"Answer normally in every other way. If a task depends on the hidden letters or digits themselves, such as an area code or alphabetical order, say you can't do that part."
 
 // DeriveKey derives a conversation's Config.Key from a secret the host
 // already keeps for the user. scope names the conversation. Nothing needs
@@ -165,6 +165,7 @@ type Session struct {
 
 	mu      sync.Mutex
 	byToken map[string]entry
+	aliases map[string]string
 	index   valueIndex
 	// scanned holds hashes of the texts already read, not the texts.
 	scanned map[[16]byte]struct{}
@@ -193,7 +194,7 @@ func New(cfg Config) (*Session, error) {
 	}
 	s := &Session{
 		cfg: cfg, key: slices.Clone(cfg.Key), kinds: kinds,
-		byToken: map[string]entry{},
+		byToken: map[string]entry{}, aliases: map[string]string{},
 		scanned: map[[16]byte]struct{}{}, replay: map[string]string{},
 	}
 	s.cfg.Key = nil
@@ -292,7 +293,7 @@ func (s *Session) learn(ctx context.Context, text string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, sp := range merge(spans) {
-		s.add(entry{value: text[sp.Start:sp.End], kind: sp.Kind}, !bounded(text, sp.Start, sp.End))
+		s.add(entry{value: text[sp.Start:sp.End], kind: sp.Kind}, sp.Of, !bounded(text, sp.Start, sp.End))
 	}
 	s.scanned[id] = struct{}{}
 	return nil
@@ -313,7 +314,7 @@ func merge(spans []Span) []Span {
 				if sp.End-sp.Start > last.End-last.Start {
 					last.Kind = sp.Kind
 				}
-				last.End = sp.End
+				last.End, last.Of = sp.End, ""
 			}
 			continue
 		}
@@ -323,7 +324,9 @@ func merge(spans []Span) []Span {
 }
 
 const (
-	codeLen = 8
+	// 5 characters are 33 million codes: enough that a changed code is not
+	// another value's, and short because each one costs tokens.
+	codeLen = 5
 	// maxCode bounds how much of a malformed code is swallowed.
 	maxCode = 24
 	marker  = "_zq"
@@ -332,14 +335,40 @@ const (
 // The alphabet leaves out l, o, 0 and 1.
 var codes = base32.NewEncoding("abcdefghijkmnpqrstuvwxyz23456789").WithPadding(base32.NoPadding)
 
-// add gives e a placeholder. inWord means e was found as part of a longer
+// add gives e a placeholder. of is the full name e is a part of, or empty,
+// and inWord means e was found as part of a longer
 // word, so it is replaced there too. The caller holds mu.
-func (s *Session) add(e entry, inWord bool) {
+func (s *Session) add(e entry, of string, inWord bool) {
 	// One value has one placeholder, whatever kind it is found as later.
 	if known := s.index.all[e.value]; known != nil {
 		known.inWord = known.inWord || inWord
 		return
 	}
+	if of != "" {
+		s.add(entry{value: of, kind: e.kind}, "", false)
+		for _, part := range nameParts {
+			token := s.index.all[of].token + part
+			if s.byToken[token] == e {
+				s.index.add(e.value, token, inWord)
+				return
+			}
+		}
+	}
+	token := s.token(e)
+	s.byToken[token] = e
+	s.index.add(e.value, token, inWord)
+	s.stats.Values[e.kind]++
+	if words := strings.Fields(e.value); e.kind == Person && len(words) > 1 {
+		s.byToken[token+nameParts[0]] = entry{words[0], e.kind}
+		s.byToken[token+nameParts[1]] = entry{words[len(words)-1], e.kind}
+	}
+}
+
+// nameParts follow a full name's placeholder to mean a part of the name.
+var nameParts = [2]string{"_first", "_last"}
+
+// token returns a placeholder for e that is not in use.
+func (s *Session) token(e entry) string {
 	for n := byte(0); ; n++ {
 		m := hmac.New(sha256.New, s.key)
 		m.Write([]byte{n})
@@ -347,13 +376,9 @@ func (s *Session) add(e entry, inWord bool) {
 		m.Write([]byte{0})
 		io.WriteString(m, e.value)
 		token := string(e.kind) + marker + codes.EncodeToString(m.Sum(nil))[:codeLen]
-		if _, taken := s.byToken[token]; taken {
-			continue
+		if _, taken := s.byToken[token]; !taken {
+			return token
 		}
-		s.byToken[token] = e
-		s.index.add(e.value, token, inWord)
-		s.stats.Values[e.kind]++
-		return
 	}
 }
 
@@ -378,6 +403,12 @@ func (s *Session) replaceMapped(text string, mapped bool) (string, offsets) {
 			i++
 			continue
 		}
+		if partAt(text, i+n, false) != partNone {
+			if _, name := s.byToken[token+nameParts[0]]; name {
+				// "Ana Ruiz_first.pdf" is not about Ana's first name.
+				token = s.alias(text[i:i+n], token)
+			}
+		}
 		b.WriteString(text[last:i])
 		if mapped {
 			off.add(text[last:i], token, text[i:i+n])
@@ -392,6 +423,18 @@ func (s *Session) replaceMapped(text string, mapped bool) (string, offsets) {
 	}
 	b.WriteString(text[last:])
 	return b.String(), off
+}
+
+// alias returns another placeholder for a full name, which has no parts.
+// The caller holds mu.
+func (s *Session) alias(value, token string) string {
+	if a := s.aliases[token]; a != "" {
+		return a
+	}
+	e := entry{value, literal}
+	a := s.token(e)
+	s.byToken[a], s.aliases[token] = e, a
+	return a
 }
 
 // valueIndex finds known values in text without a pass per value.
