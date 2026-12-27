@@ -125,9 +125,9 @@ const Note = "Private values in this conversation, such as names and emails, are
 	"To mention a value, or pass it to a tool, copy its code exactly. A person's code is their full name. " +
 	"Never write a name or value of your own instead of a code, never make up a code, and don't talk about codes. " +
 	"You can't read what a code hides, but you can write a form of it, and the user sees the result: add _first, _last or _initials to a person, " +
-	"_area, _last4 or _digits to a phone, _domain to an email, and _length or _spelled to any code. " +
+	"_area, _last4, _digits, _dashed, _dotted or _intl to a phone, _domain to an email, and _length or _spelled to any code. " +
 	"To put lines in order, write [[sort last]] on a line, then the lines, then [[end]]: they are sorted by the first code in each line. " +
-	"Use [[sort first]] for first names, [[sort text]] for other values, and add a number to keep only that many lines, as in [[sort last 1]]. " +
+	"Use [[sort first]] for first names and [[sort text]] for other values. For only the top line, or the top 3, write [[sort last 1]] or [[sort last 3]]. " +
 	"Write [[same CODE CODE]] to say whether two values are the same, and [[count TEXT: CODE CODE]] for how many values contain a text. " +
 	"Use these whenever the answer depends on hidden letters or digits, and answer normally in every other way."
 
@@ -375,12 +375,21 @@ func (s *Session) add(e entry, of string, inWord bool) {
 			}
 		}
 	}
+	if d := usPhone(e); d != "" {
+		if plain := phoneStyles[""](d); e.value != plain {
+			s.add(entry{plain, e.kind}, "", false)
+			if known := s.index.all[e.value]; known != nil {
+				known.inWord = known.inWord || inWord
+				return
+			}
+		}
+	}
 	token := s.token(e)
 	s.byToken[strings.ToLower(token)] = e
 	s.index.add(e.value, token, inWord)
 	s.stats.Values[e.kind]++
 	// Other ways to write the whole value give it away too.
-	for _, part := range []string{"_spelled", "_digits"} {
+	for _, part := range []string{"_spelled", "_digits", "_dashed", "_dotted", "_intl"} {
 		if v := e.part(part); len(v) >= 7 && s.index.all[v] == nil {
 			s.index.add(v, token+part, false)
 		}

@@ -18,11 +18,11 @@ import (
 //	[[same CODE CODE]]                "the same" or "different"
 //	[[count gmail.com: CODE CODE]]    how many contain the text
 //
-// The result is never sent to the model. Blocks work in an answer's text, not
-// in tool arguments.
+// The result is never sent to the model.
 var (
 	blockHead = regexp.MustCompile(`^\[\[(sort|same|count)(?: ([^\[\]\n]*))?\]\]`)
 	placed    = regexp.MustCompile(`(?i)([a-z]{2,12})\\{0,2}_(\d{6})`)
+	codeRun   = regexp.MustCompile(`(?i)[a-z]{2,12}\\{0,2}_\d{6}(?:_[a-z]+\d?)*`)
 	numbered  = regexp.MustCompile(`^(\s*)\d+([.)] )`)
 )
 
@@ -40,6 +40,8 @@ var blockStarts = []string{"[[sort", "[[same", "[[count", blockEnd}
 type blocks struct {
 	s    *Session
 	held string
+	// newline is how the text writes a line's end: escaped, in JSON.
+	newline string
 }
 
 func (b *blocks) push(text string, final bool) string {
@@ -54,7 +56,7 @@ func (b *blocks) push(text string, final bool) string {
 		}
 		out.WriteString(b.held[:i])
 		b.held = b.held[i:]
-		n, result, wait := b.s.block(b.held, final)
+		n, result, wait := b.s.block(b.held, b.newline, final)
 		if wait {
 			return out.String()
 		}
@@ -66,7 +68,7 @@ func (b *blocks) push(text string, final bool) string {
 // block works out the block at the start of text, which starts with "[". It
 // returns how much of text it read and what to put there, or that it needs
 // more text.
-func (s *Session) block(text string, final bool) (int, string, bool) {
+func (s *Session) block(text, newline string, final bool) (int, string, bool) {
 	start := ""
 	for _, b := range blockStarts {
 		if strings.HasPrefix(text, b) {
@@ -95,20 +97,24 @@ func (s *Session) block(text string, final bool) (int, string, bool) {
 	case "count":
 		return len(m[0]), s.count(m[2]), false
 	}
+	// A model may write the head twice: the last one counts.
+	for next := blockHead.FindStringSubmatch(text[len(m[0]):]); next != nil && next[1] == "sort"; next = blockHead.FindStringSubmatch(text[len(m[0]):]) {
+		m[0], m[2] = text[:len(m[0])+len(next[0])], next[2]
+	}
 	end := strings.Index(text, blockEnd)
 	if end < 0 {
 		if !final && len(text) < maxBlock {
 			return 0, "", true
 		}
 		// No end came: the lines go on to the first empty one.
-		rest := strings.TrimLeft(text[len(m[0]):], "\n")
-		body, after, more := strings.Cut(rest, "\n\n")
+		rest := strings.TrimPrefix(text[len(m[0]):], newline)
+		body, after, more := strings.Cut(rest, newline+newline)
 		if more {
-			after = "\n\n" + after
+			after = newline + newline + after
 		}
-		return len(text) - len(after), s.sorted(m[2], body), false
+		return len(text) - len(after), s.sorted(m[2], body, newline), false
 	}
-	return end + len(blockEnd), s.sorted(m[2], text[len(m[0]):end]), false
+	return end + len(blockEnd), s.sorted(m[2], text[len(m[0]):end], newline), false
 }
 
 // codes returns the known values of the placeholders in text.
@@ -130,12 +136,11 @@ func (s *Session) same(args string) string {
 		return "unknown"
 	}
 	norm := func(e entry) string {
-		if e.kind == Phone || e.kind == Card || e.kind == SSN {
-			d := digitsOf(e.value)
-			if e.kind == Phone && len(d) == 11 {
-				d = strings.TrimPrefix(d, "1")
-			}
+		if d := usPhone(e); d != "" {
 			return d
+		}
+		if e.kind == Phone || e.kind == Card || e.kind == SSN {
+			return digitsOf(e.value)
 		}
 		return strings.ToLower(strings.Join(strings.Fields(e.value), " "))
 	}
@@ -168,7 +173,7 @@ func (s *Session) count(args string) string {
 
 // sorted orders lines by their first placeholder. Lines without one, such as
 // a table's head, stay in front.
-func (s *Session) sorted(args, body string) string {
+func (s *Session) sorted(args, body, newline string) string {
 	by, limit, desc := "text", 0, false
 	for _, a := range strings.Fields(strings.ToLower(args)) {
 		if n, err := strconv.Atoi(a); err == nil && n > 0 {
@@ -183,7 +188,18 @@ func (s *Session) sorted(args, body string) string {
 	var out []string
 	var lines []line
 	renumber := true
-	for _, l := range strings.Split(strings.Trim(body, "\n"), "\n") {
+	for strings.HasPrefix(body, newline) {
+		body = body[len(newline):]
+	}
+	for strings.HasSuffix(body, newline) {
+		body = body[:len(body)-len(newline)]
+	}
+	all := strings.Split(body, newline)
+	if codes := codeRun.FindAllString(body, -1); len(all) == 1 && len(codes) > 1 {
+		// Codes in a row instead of on lines of their own.
+		all = codes
+	}
+	for _, l := range all {
 		es := s.codes(l)
 		if len(es) == 0 {
 			if strings.TrimSpace(l) != "" {
@@ -209,7 +225,7 @@ func (s *Session) sorted(args, body string) string {
 		}
 		out = append(out, l.text)
 	}
-	return strings.Join(out, "\n")
+	return strings.Join(out, newline)
 }
 
 func sortKey(e entry, by string) string {

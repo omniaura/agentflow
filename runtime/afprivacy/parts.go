@@ -10,7 +10,7 @@ import (
 // partNames follow a placeholder to mean a form of its value, worked out here
 // and seen only by the user or a tool: the model can ask for an area code
 // without learning it. Longer ones come before their own starts.
-var partNames = []string{"_first", "_last4", "_last", "_initials", "_area", "_domain", "_digits", "_length", "_spelled"}
+var partNames = []string{"_first", "_last4", "_last", "_initials", "_area", "_domain", "_digits", "_length", "_spelled", "_dashed", "_dotted", "_intl"}
 
 const partUnknown = "?"
 
@@ -71,6 +71,10 @@ func (e entry) part(name string) string {
 				return d
 			}
 		}
+	case "_dashed", "_dotted", "_intl":
+		if d := usPhone(e); d != "" {
+			return phoneStyles[name](d)
+		}
 	case "_last4":
 		if d := digitsOf(e.value); len(d) > 4 && e.kind != Email && e.kind != Person {
 			return d[len(d)-4:]
@@ -94,6 +98,31 @@ func digitsOf(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// usPhone returns the 10 digits of a North American phone number, or "".
+func usPhone(e entry) string {
+	if e.kind != Phone {
+		return ""
+	}
+	d := digitsOf(e.value)
+	if len(d) == 11 && d[0] == '1' {
+		d = d[1:]
+	}
+	if len(d) != 10 || d[0] < '2' || strings.HasPrefix(e.value, "+") && digitsOf(e.value)[0] != '1' {
+		return ""
+	}
+	return d
+}
+
+// phoneStyles are the ways one number is written. They share a placeholder,
+// so the model can tell that they are the same number.
+var phoneStyles = map[string]func(d string) string{
+	"":        func(d string) string { return "(" + d[:3] + ") " + d[3:6] + "-" + d[6:] },
+	"_dashed": func(d string) string { return d[:3] + "-" + d[3:6] + "-" + d[6:] },
+	"_dotted": func(d string) string { return d[:3] + "." + d[3:6] + "." + d[6:] },
+	"_digits": func(d string) string { return d },
+	"_intl":   func(d string) string { return "+1" + d },
 }
 
 func (e entry) area() string {

@@ -89,11 +89,15 @@ type restorer struct {
 }
 
 func (s *Session) restorer(m mode, a ToolAction) *restorer {
-	return &restorer{s: s, mode: m, action: a, blocks: blocks{s: s}}
+	newline := "\n"
+	if m == modeArgs {
+		newline = `\n`
+	}
+	return &restorer{s: s, mode: m, action: a, blocks: blocks{s: s, newline: newline}}
 }
 
 func (r *restorer) push(text string) string {
-	if r.mode == modeText {
+	if r.mode != modeJSON {
 		text = r.blocks.push(text, false)
 	}
 	r.held += text
@@ -102,7 +106,7 @@ func (r *restorer) push(text string) string {
 
 // flush ends the text and returns what was held back.
 func (r *restorer) flush() string {
-	if r.mode == modeText {
+	if r.mode != modeJSON {
 		r.held += r.blocks.push("", true)
 	}
 	return r.run(true)
@@ -152,7 +156,7 @@ func (r *restorer) run(final bool) string {
 			if ok {
 				known, value, end = true, e.value, code+codeLen
 				// Forms can follow each other, as in _last_spelled.
-				for e.kind != literal {
+				for whole := e; whole.kind != literal; {
 					p, n := partAt(text, end, !final)
 					if p == partUnknown {
 						emit(i)
@@ -163,6 +167,9 @@ func (r *restorer) run(final bool) string {
 						break
 					}
 					end += n
+					if p == "_first" || p == "_last" {
+						e = whole
+					}
 					if value = e.part(p); value == "" {
 						value = "unknown"
 						break

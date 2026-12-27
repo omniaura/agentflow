@@ -325,7 +325,7 @@ func TestFormsOfValues(t *testing.T) {
 	}
 	p, e, us, uk, card := toks[0], toks[1], toks[2], toks[3], toks[4]
 	for in, want := range map[string]string{
-		p + "_spelled": "M-a-r-i-a  L-o-p-e-z", p + "_initials": "M.L.", p + "_last_spelled": "L-o-p-e-z", p + "_FIRST_length_x": "5_x", p + "_length": "11", e + "_domain": "mail.test",
+		p + "_spelled": "M-a-r-i-a  L-o-p-e-z", p + "_initials": "M.L.", p + "_first_last_spelled": "L-o-p-e-z", us + "_dotted": "415.555.0123", p + "_last_spelled": "L-o-p-e-z", p + "_FIRST_length_x": "5_x", p + "_length": "11", e + "_domain": "mail.test",
 		us + "_area": "415", uk + "_area": "7700", us + "_digits": "4155550123", us + `\\_LAST4`: "0123", card + "_last4": "1111", e + "_area": "unknown",
 	} {
 		// Said by the model, and saved with the real answer.
@@ -356,6 +356,48 @@ func TestFormsOfValues(t *testing.T) {
 	}
 }
 
+// One number written in several ways is one placeholder with forms.
+func TestPhoneStyles(t *testing.T) {
+	const text = "(415) 555-0123, 415-555-0123, 415.555.0123, +14155550123, phone 4155550123, 1-415-555-0123"
+	s := newSession(t)
+	out := redact(t, s, text)
+	codes := map[string]bool{}
+	for _, m := range token.FindAllString(out, 5) {
+		codes[m] = true
+	}
+	if len(codes) != 1 || !strings.Contains(out, "_dashed") || !strings.Contains(out, "_intl") {
+		t.Error(out)
+	}
+	if back := s.Restore(out); back != text {
+		t.Error(back)
+	}
+	// Whichever comes first, the placeholder is the same.
+	other := redact(t, newSession(t), "415.555.0123")
+	if !codes[strings.TrimSuffix(other, "_dotted")] {
+		t.Errorf("%s, not in %v", other, codes)
+	}
+}
+
+func TestBlocksInToolArguments(t *testing.T) {
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{KnownNames("Zed Abbot", "Ana Young")} })
+	z, a := redact(t, s, "Zed Abbot"), redact(t, s, "Ana Young")
+	in := `{"body":"Hi\n[[sort last]]\n- ` + a + `\n- ` + z + `\n[[end]]\nBye"}`
+	want := `{"body":"Hi\n- Zed Abbot\n- Ana Young\nBye"}`
+	r, got := s.restorer(modeArgs, RestoreArgs), ""
+	for i := range in {
+		got += r.push(in[i : i+1])
+	}
+	if got += r.flush(); got != want {
+		t.Error(got)
+	}
+	x := s.exchange()
+	n, _ := parseJSON(`{"name":"send","input":` + in + `}`)
+	x.restore(n, "", nil, nil)
+	if n.get("input").String() != want {
+		t.Error(n)
+	}
+}
+
 func TestBlocks(t *testing.T) {
 	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Zed Abbot", "Ana Young", "Bo Kim")} })
 	var tok []string
@@ -372,6 +414,8 @@ func TestBlocks(t *testing.T) {
 		{"same", "They are [[same " + p1 + " " + p2 + "]], [[same " + x + " " + y + "]].", "They are the same, different."},
 		{"count", "[[count b.test: " + x + " " + y + "]] of 2", "1 of 2"},
 		{"no end", "[[sort last]]\n" + a + "\n" + b + "\n\nThat is all.", "Bo Kim\nAna Young\n\nThat is all."},
+		{"head twice", "[[sort last]][[sort last 1]]" + a + "\n" + b + "[[end]]", "Bo Kim"},
+		{"in a row", "[[sort first 2]] " + z + ", " + b + ", " + a + " [[end]]", "Ana Young\nBo Kim"},
 		{"other brackets", "[a](b) [[ -f x ]] [[wiki]] [[sorted]] [[end]] [", "[a](b) [[ -f x ]] [[wiki]] [[sorted]]  ["},
 	}
 	for _, c := range cases {
