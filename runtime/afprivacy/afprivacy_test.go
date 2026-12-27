@@ -873,6 +873,44 @@ func TestSignedTextsThatReadTheSame(t *testing.T) {
 	}
 }
 
+// One block held a code and the other the value itself, so both read the same
+// once restored. The first goes back as it was signed; the second can't be sent
+// as it was signed, so it is left out, whichever came first.
+func TestSignedTextsRestoredAndUnchangedReadTheSame(t *testing.T) {
+	block := func(text, signature string) string {
+		return `{"type":"thinking","thinking":"` + text + `","signature":"` + signature + `"}`
+	}
+	for _, codeFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("code first %v", codeFirst), func(t *testing.T) {
+			s := newSession(t)
+			tok := redact(t, s, "maria@mail.test")
+			blocks := []string{block(tok, "code"), block("maria@mail.test", "plain")}
+			if !codeFirst {
+				blocks[0], blocks[1] = blocks[1], blocks[0]
+			}
+			native := `{"content":[` + strings.Join(blocks, ",") + `,{"type":"text","text":"done"}]}`
+			m := &echo{f: func(afagent.Request) afagent.Response {
+				return afagent.Response{Message: afagent.Message{Role: afagent.Assistant, Native: &afagent.Native{Data: json.RawMessage(native)}}}
+			}}
+			model := s.Wrap(m)
+			reply, err := model.Complete(context.Background(), afagent.Request{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			shown := string(reply.Message.Native.Data)
+			if strings.Count(shown, `"thinking":"maria@mail.test"`) != 2 {
+				t.Fatalf("the blocks should read the same: %s", shown)
+			}
+			if _, err := model.Complete(context.Background(), afagent.Request{Messages: []afagent.Message{reply.Message}}); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := string(m.seen[1].Messages[0].Native.Data), `{"content":[`+block(tok, "code")+`,{"type":"text","text":"done"}]}`; got != want {
+				t.Errorf("sent %s, want %s", got, want)
+			}
+		})
+	}
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
