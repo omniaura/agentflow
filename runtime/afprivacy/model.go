@@ -201,11 +201,13 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 	}
 	if onCall != nil {
 		req.OnToolCallDone = func(id, name string) {
-			for _, c := range calls {
+			// A later call may have the same ID, or none.
+			calls = slices.DeleteFunc(calls, func(c *args) bool {
 				if c.id == id {
 					endCall(c)
 				}
-			}
+				return c.id == id
+			})
 			onCall(id, name)
 		}
 	}

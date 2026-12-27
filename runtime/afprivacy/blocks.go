@@ -49,8 +49,7 @@ type blocks struct {
 	// args means a tool's arguments, where blocks are refused.
 	args  bool
 	image imageScan
-	// done counts the blocks worked out, and endless means that no more
-	// ends come.
+	// done counts the blocks worked out.
 	done int
 	// noEnd is how much of held is known to hold no block's end.
 	noEnd int
@@ -154,6 +153,7 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 		read = len(m[0]) + end
 	}
 	if refused {
+		// The lines as the model wrote them, in its order.
 		return read, strings.Trim(body[:end], "\n"), false
 	}
 	b.done++
