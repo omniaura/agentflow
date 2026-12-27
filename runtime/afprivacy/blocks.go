@@ -16,9 +16,13 @@ import (
 //	- Person_110394
 //	[[end]]
 //	[[same CODE CODE]]                "the same" or "different"
-//	[[count gmail.com: CODE CODE]]    how many contain the text
+//	[[count gmail.com: CODE CODE]]    how many have that domain, name or area code
 //
-// The result is never sent to the model.
+// The result is never sent to the model in the same turn. So that an answer
+// can't be used to work out a value in later ones, blocks don't read secrets
+// or numbers of cards and accounts, count only whole parts of a value, and
+// work only maxBlocks times in an answer. They don't work in tool arguments,
+// which a tool may repeat, or in an image's address.
 var (
 	blockHead = regexp.MustCompile(`^\[\[(sort|same|count)(?: ([^\[\]\n]*))?\]\]`)
 	placed    = regexp.MustCompile(`(?i)([a-z]{2,12})\\{0,2}_(\d{6})`)
@@ -31,6 +35,8 @@ const (
 	// maxBlock and maxHead bound how much text waits for its end.
 	maxBlock = 64 << 10
 	maxHead  = 4 << 10
+	// maxBlocks bounds the blocks of an answer.
+	maxBlocks = 8
 )
 
 var blockStarts = []string{"[[sort", "[[same", "[[count", blockEnd}
@@ -40,27 +46,36 @@ var blockStarts = []string{"[[sort", "[[same", "[[count", blockEnd}
 type blocks struct {
 	s    *Session
 	held string
-	// newline is how the text writes a line's end: escaped, in JSON.
-	newline string
+	// args means a tool's arguments, where blocks are refused.
+	args  bool
+	image imageScan
+	// done counts the blocks worked out, and endless means that no more
+	// ends come.
+	done    int
+	endless bool
 }
 
 func (b *blocks) push(text string, final bool) string {
 	b.held += text
 	var out strings.Builder
+	write := func(s string) {
+		b.image.feed(s)
+		out.WriteString(s)
+	}
 	for {
 		i := strings.IndexByte(b.held, '[')
 		if i < 0 {
-			out.WriteString(b.held)
+			write(b.held)
 			b.held = ""
 			return out.String()
 		}
-		out.WriteString(b.held[:i])
+		write(b.held[:i])
 		b.held = b.held[i:]
-		n, result, wait := b.s.block(b.held, b.newline, final)
+		n, result, wait := b.block(b.held, final)
 		if wait {
 			return out.String()
 		}
-		out.WriteString(result)
+		write(result)
 		b.held = b.held[n:]
 	}
 }
@@ -68,53 +83,76 @@ func (b *blocks) push(text string, final bool) string {
 // block works out the block at the start of text, which starts with "[". It
 // returns how much of text it read and what to put there, or that it needs
 // more text.
-func (s *Session) block(text, newline string, final bool) (int, string, bool) {
+func (b *blocks) block(text string, final bool) (int, string, bool) {
 	start := ""
-	for _, b := range blockStarts {
-		if strings.HasPrefix(text, b) {
-			start = b
-		} else if !final && strings.HasPrefix(b, text) {
+	for _, w := range blockStarts {
+		if strings.HasPrefix(text, w) {
+			start = w
+		} else if !final && strings.HasPrefix(w, text) {
 			return 0, "", true
 		}
 	}
-	switch start {
-	case "":
+	switch {
+	case start == "":
 		return 1, "[", false
-	case blockEnd:
+	case b.args:
+		return len(start), withheldPrefix + "block]", false
+	case start == blockEnd:
 		// An end without a start.
 		return len(blockEnd), "", false
 	}
-	m := blockHead.FindStringSubmatch(text)
+	m := blockHead.FindStringSubmatch(text[:min(len(text), maxHead)])
 	if m == nil {
 		if rest := text[len(start):]; !final && len(text) < maxHead && (!strings.ContainsAny(rest, "[]\n") || strings.IndexByte(rest, ']') == len(rest)-1) {
 			return 0, "", true
 		}
 		return 1, "[", false
 	}
-	switch m[1] {
-	case "same":
-		return len(m[0]), s.same(m[2]), false
-	case "count":
-		return len(m[0]), s.count(m[2]), false
+	refused := b.done >= maxBlocks || b.image.inside()
+	switch {
+	case m[1] != "sort" && refused:
+		return len(m[0]), "unknown", false
+	case m[1] == "same":
+		b.done++
+		return len(m[0]), b.s.same(m[2]), false
+	case m[1] == "count":
+		b.done++
+		return len(m[0]), b.s.count(m[2]), false
 	}
 	// A model may write the head twice: the last one counts.
-	for next := blockHead.FindStringSubmatch(text[len(m[0]):]); next != nil && next[1] == "sort"; next = blockHead.FindStringSubmatch(text[len(m[0]):]) {
+	for next := blockHead.FindStringSubmatch(text[len(m[0]):min(len(text), len(m[0])+maxHead)]); next != nil && next[1] == "sort" && len(m[0]) < maxHead; {
 		m[0], m[2] = text[:len(m[0])+len(next[0])], next[2]
+		next = blockHead.FindStringSubmatch(text[len(m[0]):min(len(text), len(m[0])+maxHead)])
 	}
-	end := strings.Index(text, blockEnd)
+	body := text[len(m[0]):min(len(text), maxBlock)]
+	end := -1
+	if !b.endless {
+		end = strings.Index(body, blockEnd)
+	}
+	read := len(m[0]) + end + len(blockEnd)
 	if end < 0 {
 		if !final && len(text) < maxBlock {
 			return 0, "", true
 		}
+		b.endless = b.endless || final && len(text) < maxBlock
 		// No end came: the lines go on to the first empty one.
-		rest := strings.TrimPrefix(text[len(m[0]):], newline)
-		body, after, more := strings.Cut(rest, newline+newline)
-		if more {
-			after = newline + newline + after
+		lead := len(body) - len(strings.TrimLeft(body, "\n"))
+		end = len(body)
+		if i := strings.Index(body[lead:], "\n\n"); i >= 0 {
+			end = lead + i
 		}
-		return len(text) - len(after), s.sorted(m[2], body, newline), false
+		read = len(m[0]) + end
 	}
-	return end + len(blockEnd), s.sorted(m[2], text[len(m[0]):end], newline), false
+	if refused {
+		return read, strings.Trim(body[:end], "\n"), false
+	}
+	b.done++
+	return read, b.s.sorted(m[2], body[:end]), false
+}
+
+// comparable reports the kinds that blocks may read.
+func (e entry) comparable() bool {
+	return e.kind != Secret && e.kind != SSN && e.kind != Card && e.kind != Account && e.kind != literal
 }
 
 // codes returns the known values of the placeholders in text.
@@ -123,7 +161,7 @@ func (s *Session) codes(text string) []entry {
 	defer s.mu.Unlock()
 	var out []entry
 	for _, m := range placed.FindAllStringSubmatch(text, -1) {
-		if e, ok := s.byToken[strings.ToLower(m[1]+"_"+m[2])]; ok {
+		if e, ok := s.byToken[strings.ToLower(m[1]+"_"+m[2])]; ok && e.comparable() {
 			out = append(out, e)
 		}
 	}
@@ -139,7 +177,7 @@ func (s *Session) same(args string) string {
 		if d := usPhone(e); d != "" {
 			return d
 		}
-		if e.kind == Phone || e.kind == Card || e.kind == SSN {
+		if e.kind == Phone {
 			return digitsOf(e.value)
 		}
 		return strings.ToLower(strings.Join(strings.Fields(e.value), " "))
@@ -154,7 +192,7 @@ func (s *Session) same(args string) string {
 
 func (s *Session) count(args string) string {
 	want, list, ok := strings.Cut(args, ":")
-	want = strings.ToLower(strings.Trim(want, " \"'`"))
+	want = strings.ToLower(strings.Trim(want, " @\"'`"))
 	if !ok || want == "" {
 		return "unknown"
 	}
@@ -164,8 +202,11 @@ func (s *Session) count(args string) string {
 	}
 	n := 0
 	for _, e := range s.codes(list) {
-		if strings.Contains(strings.ToLower(e.value), want) {
-			n++
+		for _, v := range []string{e.value, e.part("_first"), e.part("_last"), e.part("_domain"), e.part("_area")} {
+			if strings.ToLower(v) == want {
+				n++
+				break
+			}
 		}
 	}
 	return strconv.Itoa(n)
@@ -173,7 +214,7 @@ func (s *Session) count(args string) string {
 
 // sorted orders lines by their first placeholder. Lines without one, such as
 // a table's head, stay in front.
-func (s *Session) sorted(args, body, newline string) string {
+func (s *Session) sorted(args, body string) string {
 	by, limit, desc := "text", 0, false
 	for _, a := range strings.Fields(strings.ToLower(args)) {
 		if n, err := strconv.Atoi(a); err == nil && n > 0 {
@@ -188,13 +229,8 @@ func (s *Session) sorted(args, body, newline string) string {
 	var out []string
 	var lines []line
 	renumber := true
-	for strings.HasPrefix(body, newline) {
-		body = body[len(newline):]
-	}
-	for strings.HasSuffix(body, newline) {
-		body = body[:len(body)-len(newline)]
-	}
-	all := strings.Split(body, newline)
+	body = strings.Trim(body, "\n")
+	all := strings.Split(body, "\n")
 	if codes := codeRun.FindAllString(body, -1); len(all) == 1 && len(codes) > 1 {
 		// Codes in a row instead of on lines of their own.
 		all = codes
@@ -225,7 +261,7 @@ func (s *Session) sorted(args, body, newline string) string {
 		}
 		out = append(out, l.text)
 	}
-	return strings.Join(out, newline)
+	return strings.Join(out, "\n")
 }
 
 func sortKey(e entry, by string) string {

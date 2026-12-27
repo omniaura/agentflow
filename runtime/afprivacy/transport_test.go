@@ -2,6 +2,7 @@ package afprivacy_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -284,6 +285,92 @@ func TestUnknownRequestsAreNotSent(t *testing.T) {
 	}
 	if len(*bodies) != 0 {
 		t.Error("sent")
+	}
+}
+
+// Every place in a request that can hold text.
+func TestNoPlaceInARequestIsMissed(t *testing.T) {
+	srv, bodies := provider(t, func(string) []string { return []string{`{}`} })
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	esc := `maria\u0040mail.test`
+	for name, body := range map[string]string{
+		"author's name":      `{"messages":[{"role":"user","name":"` + value + `","content":"hi"}]}`,
+		"metadata":           `{"metadata":{"name":"` + value + `","url":"https://x.test/?e=` + value + `","data":"` + value + `","` + value + `":"1"},"messages":[]}`,
+		"prompt variables":   `{"prompt":{"id":"p","variables":{"name":"` + value + `","id":{"type":"input_text","text":"` + value + `"}}},"input":"hi"}`,
+		"input examples":     `{"messages":[],"tools":[{"name":"t","input_examples":[{"name":"` + value + `","` + value + `":1}]}]}`,
+		"search result":      `{"messages":[{"role":"user","content":[{"type":"web_search_result","url":"https://x.test/` + value + `"}]}]}`,
+		"data":               `{"messages":[{"role":"user","content":[{"type":"text","data":"` + value + `"},{"data":"` + value + `"}]}]}`,
+		"two types":          `{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","type":"text","data":"` + value + `"}}]}]}`,
+		"escaped in a input": `{"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"t","input":{"p":"{\"e\":\"` + strings.ReplaceAll(esc, `\`, `\\`) + `\"}"}}]}]}`,
+		"JSON in JSON":       `{"messages":[{"role":"tool","content":` + q(`{"b":`+q(`{"e":"`+esc+`"}`)+`}`) + `}]}`,
+		"text file":          `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/csv;base64,` + b64("a,"+value) + `"}}]}]}`,
+		"schema":             `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"examples":[{"` + value + `":1}],"if":{"const":"` + value + `"},"$comment":"` + value + `"}}}]}`,
+	} {
+		if _, err := post(t, session(t), srv.URL, body); err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		sent := (*bodies)[len(*bodies)-1]
+		if strings.Contains(sent, "maria") || strings.Contains(sent, b64("a,"+value)) || !token.MatchString(sent) && name != "text file" {
+			t.Errorf("%s: sent %s", name, sent)
+		}
+	}
+	// Short numbers count too, when their key says what they are.
+	if _, err := post(t, session(t), srv.URL, `{"messages":[{"role":"tool","content":"{\"pin\":4821,\"cvv\":123,\"n\":77}"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if sent := (*bodies)[len(*bodies)-1]; strings.Contains(sent, "4821") || strings.Contains(sent, "123,") || !strings.Contains(sent, "77") {
+		t.Error(sent)
+	}
+	// Names of tools, and addresses of images, stay.
+	keep := `{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://x.test/a@b.test.png"}}]}],"tools":[{"name":"a@b.test","input_schema":{}}]}`
+	if _, err := post(t, session(t), srv.URL, keep); err != nil || token.MatchString((*bodies)[len(*bodies)-1]) {
+		t.Error((*bodies)[len(*bodies)-1], err)
+	}
+}
+
+// Other events come between the pieces of a text.
+func TestEventsBetweenThePieces(t *testing.T) {
+	for name, make := range map[string]func(tok string) []string{
+		"citation": func(tok string) []string {
+			d := func(s string) string { return `{"type":"content_block_delta","index":0,"delta":` + s + `}` }
+			return []string{`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`, d(`{"type":"text_delta","text":` + q("Hi "+tok[:8]) + `}`),
+				d(`{"type":"citations_delta","citation":{"type":"page_location"}}`), d(`{"type":"text_delta","text":` + q(tok[8:]) + `}`), `{"type":"content_block_stop","index":0}`}
+		},
+		"annotation": func(tok string) []string {
+			d := func(s string) string {
+				return `{"type":"response.output_text.delta","item_id":"m","content_index":0,"delta":` + q(s) + `}`
+			}
+			return []string{d("Hi " + tok[:8]), `{"type":"response.output_text.annotation.added","item_id":"m","content_index":0,"annotation":{}}`,
+				`{"type":"response.output_item.added","item":{"id":"z","type":"function_call","name":"t"}}`, d(tok[8:]), `{"type":"response.output_text.done","item_id":"m","text":` + q("Hi "+tok) + `}`}
+		},
+		"two calls": func(tok string) []string {
+			c := func(i int, s, fin string) string {
+				return fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"function":{"arguments":%s}}]},"finish_reason":%s}]}`, i, q(s), fin)
+			}
+			return []string{c(0, `{"to":"`+tok[:8], "null"), c(1, `{}`, "null"), c(0, tok[8:]+`"}`, "null"), `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, "[DONE]"}
+		},
+	} {
+		srv, _ := provider(t, make)
+		out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
+		if err != nil || strings.Contains(out, "Email_") || strings.Contains(out, "[private") || !strings.Contains(out, "aria@mail.test") {
+			t.Errorf("%s: %v\n%s", name, err, out)
+		}
+	}
+}
+
+func TestContentTypeInCapitals(t *testing.T) {
+	for _, kind := range []string{"TEXT/EVENT-STREAM; charset=utf-8", "text/plain"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", kind)
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"}}]}\n\n", token.FindString(string(b)))
+		}))
+		out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
+		srv.Close()
+		if err != nil || strings.Contains(out, "Email_") || !strings.Contains(out, value) {
+			t.Errorf("%s: %v %s", kind, err, out)
+		}
 	}
 }
 

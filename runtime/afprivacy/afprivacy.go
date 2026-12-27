@@ -118,6 +118,12 @@ type Config struct {
 	NoNote bool
 }
 
+// Format keeps the key out of logs, whatever the verb.
+func (Config) Format(f fmt.State, _ rune) { io.WriteString(f, "afprivacy.Config") }
+
+// MarshalJSON keeps the key out of JSON.
+func (Config) MarshalJSON() ([]byte, error) { return []byte(`"afprivacy.Config"`), nil }
+
 // Note is added to the system prompt, so the model copies placeholders and
 // doesn't guess at what they hide.
 const Note = "Private values in this conversation, such as names and emails, are written as codes: a type and 6 digits, like Person_ or Email_ and then the digits. " +
@@ -125,10 +131,11 @@ const Note = "Private values in this conversation, such as names and emails, are
 	"To mention a value, or pass it to a tool, copy its code exactly. A person's code is their full name. " +
 	"Never write a name or value of your own instead of a code, never make up a code, and don't talk about codes. " +
 	"You can't read what a code hides, but you can write a form of it, and the user sees the result: add _first, _last or _initials to a person, " +
-	"_area, _last4, _digits, _dashed, _dotted or _intl to a phone, _domain to an email, and _length or _spelled to any code. " +
+	"_area, _last4, _digits, _dashed, _dotted or _intl to a phone, _domain to an email, and _length or _spelled to any code, as in _last_spelled. " +
 	"To put lines in order, write [[sort last]] on a line, then the lines, then [[end]]: they are sorted by the first code in each line. " +
 	"Use [[sort first]] for first names and [[sort text]] for other values. For only the top line, or the top 3, write [[sort last 1]] or [[sort last 3]]. " +
-	"Write [[same CODE CODE]] to say whether two values are the same, and [[count TEXT: CODE CODE]] for how many values contain a text. " +
+	"Write [[same CODE CODE]] to say whether two values are the same, and [[count gmail.com: CODE CODE]] for how many have that domain, name or area code. " +
+	"These blocks work only in your reply, not in tool calls. " +
 	"Use these whenever the answer depends on hidden letters or digits, and answer normally in every other way."
 
 // DeriveKey derives a conversation's Config.Key from a secret the host
@@ -167,7 +174,7 @@ type entry struct {
 }
 
 // Session holds one conversation's map in memory. It is safe for concurrent
-// use. Keep it for as long as one agent run, or longer, and never store it.
+// use. Keep it for one agent run and never store it: it grows with what it reads.
 type Session struct {
 	cfg   Config
 	key   []byte
@@ -195,6 +202,7 @@ func New(cfg Config) (*Session, error) {
 	if cfg.Detectors == nil {
 		cfg.Detectors = []Detector{Rules()}
 	}
+	cfg.Detectors = slices.Clone(cfg.Detectors)
 	kinds := slices.Clone(builtinKinds)
 	for _, k := range cfg.Kinds {
 		if len(k) < 2 || len(k) > 12 || strings.Trim(string(k), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
@@ -315,12 +323,29 @@ func (s *Session) learn(ctx context.Context, text string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(spans) > 0 {
+		// What a detector finds may start or end inside a known value, as
+		// when digits stand before a phone number: hide both as one.
+		for i := 0; i < len(text); i++ {
+			if n, _ := s.index.at(text, i); n > 0 {
+				spans = append(spans, Span{Start: i, End: i + n, Kind: s.index.all[text[i:i+n]].kind})
+				i += n - 1
+			}
+		}
+	}
 	for _, sp := range merge(spans) {
 		s.add(entry{value: text[sp.Start:sp.End], kind: sp.Kind}, sp.Of, !bounded(text, sp.Start, sp.End))
+	}
+	if len(s.scanned) >= maxScanned {
+		clear(s.scanned)
 	}
 	s.scanned[id] = struct{}{}
 	return nil
 }
+
+// maxScanned bounds the memory of texts already read: a text that is
+// forgotten is only read again.
+const maxScanned = 1 << 16
 
 // merge joins overlapping spans, keeping the kind of the longer one.
 func merge(spans []Span) []Span {
@@ -357,8 +382,8 @@ const (
 )
 
 // add gives e a placeholder. of is the full name e is a part of, or empty,
-// and inWord means e was found as part of a longer
-// word, so it is replaced there too. The caller holds mu.
+// and inWord means e was found as part of a longer word, so it is replaced
+// there too. The caller holds mu.
 func (s *Session) add(e entry, of string, inWord bool) {
 	// One value has one placeholder, whatever kind it is found as later.
 	if known := s.index.all[e.value]; known != nil {
@@ -370,7 +395,7 @@ func (s *Session) add(e entry, of string, inWord bool) {
 		s.add(full, "", false)
 		for _, part := range []string{"_first", "_last"} {
 			if full.part(part) == e.value {
-				s.index.add(e.value, s.index.all[of].token+part, inWord)
+				s.index.add(e.value, s.index.all[of].token+part, e.kind, inWord)
 				return
 			}
 		}
@@ -386,22 +411,22 @@ func (s *Session) add(e entry, of string, inWord bool) {
 	}
 	token := s.token(e)
 	s.byToken[strings.ToLower(token)] = e
-	s.index.add(e.value, token, inWord)
+	s.index.add(e.value, token, e.kind, inWord)
 	s.stats.Values[e.kind]++
 	// Other ways to write the whole value give it away too.
 	for _, part := range []string{"_spelled", "_digits", "_dashed", "_dotted", "_intl"} {
-		if v := e.part(part); len(v) >= 7 && s.index.all[v] == nil {
-			s.index.add(v, token+part, false)
+		if v := e.part(part); v != "" && s.index.all[v] == nil {
+			s.index.add(v, token+part, e.kind, false)
 		}
 	}
 	for _, name := range []string{"_first", "_last"} {
-		if v := (entry{e.part(name), Private}).part("_spelled"); len(v) >= 5 && s.index.all[v] == nil {
-			s.index.add(v, token+name+"_spelled", false)
+		if v := (entry{e.part(name), Private}).part("_spelled"); v != "" && s.index.all[v] == nil {
+			s.index.add(v, token+name+"_spelled", e.kind, false)
 		}
 	}
 	for _, part := range partNames {
-		if v := e.part(part); part != "_length" && len(v) >= 2 && s.parts.all[v] == nil {
-			s.parts.add(v, token+part, false)
+		if v := e.part(part); part != "_length" && v != "" && s.parts.all[v] == nil {
+			s.parts.add(v, token+part, e.kind, false)
 		}
 	}
 }
@@ -437,9 +462,6 @@ func (s *Session) replaceMapped(text string, mapped bool) (string, offsets) {
 func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if raw, ok := s.replay[text]; ok {
-		return raw, nil
-	}
 	var b strings.Builder
 	var off offsets
 	last := 0
@@ -488,34 +510,33 @@ func (s *Session) alias(value, token string) string {
 // valueIndex finds known values in text without a pass per value.
 type valueIndex struct {
 	first [256]bool
-	by3   map[[3]byte][]*indexed
-	// short has the values of 1 or 2 bytes.
-	short map[string]*indexed
-	all   map[string]*indexed
+	// lengths has the lengths of the values that start with 3 bytes, longest
+	// first, so a full address wins over a part of it.
+	lengths map[[3]byte][]int
+	all     map[string]*indexed
 }
 
 type indexed struct {
 	value, token string
+	kind         Kind
 	inWord       bool
 }
 
-func (x *valueIndex) add(v, token string, inWord bool) {
+func (x *valueIndex) add(v, token string, kind Kind, inWord bool) {
 	if x.all == nil {
-		x.all, x.by3, x.short = map[string]*indexed{}, map[[3]byte][]*indexed{}, map[string]*indexed{}
+		x.all, x.lengths = map[string]*indexed{}, map[[3]byte][]int{}
 	}
 	// Only a plain word or number can be an accidental part of another.
-	inWord = inWord || strings.IndexFunc(v, func(r rune) bool { return !wordy(r) && r != ' ' }) >= 0
-	e := &indexed{v, token, inWord}
-	x.all[v] = e
+	x.all[v] = &indexed{v, token, kind, inWord || strings.IndexFunc(v, func(r rune) bool { return !wordy(r) && r != ' ' }) >= 0}
 	x.first[v[0]] = true
 	if len(v) < 3 {
-		x.short[v] = e
 		return
 	}
 	k := [3]byte{v[0], v[1], v[2]}
-	x.by3[k] = append(x.by3[k], e)
-	// Longest first, so a full address wins over a part of it.
-	slices.SortStableFunc(x.by3[k], func(a, b *indexed) int { return len(b.value) - len(a.value) })
+	at, found := slices.BinarySearchFunc(x.lengths[k], len(v), func(a, b int) int { return b - a })
+	if !found {
+		x.lengths[k] = slices.Insert(x.lengths[k], at, len(v))
+	}
 }
 
 // at returns the length and placeholder of the known value at text[i:].
@@ -523,37 +544,54 @@ func (x *valueIndex) at(text string, i int) (int, string) {
 	if !x.first[text[i]] {
 		return 0, ""
 	}
+	try := func(n int) string {
+		if i+n <= len(text) {
+			if c := x.all[text[i:i+n]]; c != nil && (c.inWord || bounded(text, i, i+n)) {
+				return c.token
+			}
+		}
+		return ""
+	}
 	if i+3 <= len(text) {
-		for _, c := range x.by3[[3]byte{text[i], text[i+1], text[i+2]}] {
-			if strings.HasPrefix(text[i:], c.value) && (c.inWord || bounded(text, i, i+len(c.value))) {
-				return len(c.value), c.token
+		for _, n := range x.lengths[[3]byte{text[i], text[i+1], text[i+2]}] {
+			if token := try(n); token != "" {
+				return n, token
 			}
 		}
 	}
-	for n := min(2, len(text)-i); n > 0 && len(x.short) > 0; n-- {
-		if c := x.short[text[i:i+n]]; c != nil && (c.inWord || bounded(text, i, i+n)) {
-			return n, c.token
+	for n := 2; n > 0; n-- {
+		if token := try(n); token != "" {
+			return n, token
 		}
 	}
 	return 0, ""
 }
 
-// bounded reports whether text[start:end] isn't part of a longer word.
+// bounded reports whether text[start:end] isn't part of a longer word. A
+// plural or possessive s doesn't make it one.
 func bounded(text string, start, end int) bool {
 	first, _ := utf8.DecodeRuneInString(text[start:end])
 	last, _ := utf8.DecodeLastRuneInString(text[start:end])
 	before, _ := utf8.DecodeLastRuneInString(text[:start])
 	after, _ := utf8.DecodeRuneInString(text[end:])
-	return (start == 0 || !wordy(first) || !wordy(before) || joiner(before) || joiner(first)) &&
-		(end == len(text) || !wordy(last) || !wordy(after) || joiner(after) || joiner(last))
+	if start > 0 && glued(before, first) {
+		return false
+	}
+	if end == len(text) || !glued(last, after) {
+		return true
+	}
+	next, _ := utf8.DecodeRuneInString(text[end+utf8.RuneLen(after):])
+	return after == 's' && (end+1 == len(text) || !wordy(next))
 }
+
+func glued(a, b rune) bool { return wordy(a) && wordy(b) && !joiner(a) && !joiner(b) }
 
 // CheckToolCall refuses a call whose arguments hold a placeholder that was
 // altered or made up, or that Config.Tool refuses. Use it as an agent's
 // ValidateToolCall: the model is told and can try again.
 func (s *Session) CheckToolCall(_ context.Context, call afagent.ToolCall) error {
 	if strings.Contains(call.Arguments, withheldPrefix) {
-		return errors.New("the call used a private value this tool can't have, or a placeholder that doesn't exist. Copy placeholders exactly as they appear in the conversation")
+		return errors.New("the call used a private value this tool can't have, a placeholder that doesn't exist, or a [[ ]] block. Copy placeholders exactly as they appear in the conversation, with nothing attached to them, and use blocks only in your reply")
 	}
 	return nil
 }

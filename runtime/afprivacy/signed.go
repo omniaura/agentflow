@@ -55,9 +55,12 @@ func (s *Session) PortableJSON(data []byte) ([]byte, error) {
 func (s *Session) dropStale(n *node) {
 	dropSigned(n, func(text string) bool {
 		s.mu.Lock()
-		_, exact := s.replay[text]
+		if raw, ok := s.replay[text]; ok {
+			// What the model wrote can hold a value it was never sent.
+			text = raw
+		}
 		s.mu.Unlock()
-		return !exact && s.replaceAny(text, true) != text
+		return s.replaceAny(text, true) != text
 	})
 }
 

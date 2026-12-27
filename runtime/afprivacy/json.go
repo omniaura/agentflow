@@ -152,8 +152,9 @@ func (n *node) get(key string) *node {
 	if n == nil || n.kind != '{' {
 		return nil
 	}
-	for i, k := range n.keys {
-		if k.str == key {
+	// Of two equal keys, JSON parsers take the last.
+	for i := len(n.keys) - 1; i >= 0; i-- {
+		if n.keys[i].str == key {
 			return n.vals[i]
 		}
 	}
@@ -169,18 +170,17 @@ func (n *node) text(key string) string {
 }
 
 func (n *node) remove(key string) {
-	for i, k := range n.keys {
-		if k.str == key {
+	for i := len(n.keys) - 1; i >= 0; i-- {
+		if n.keys[i].str == key {
 			n.keys = append(n.keys[:i:i], n.keys[i+1:]...)
 			n.vals = append(n.vals[:i:i], n.vals[i+1:]...)
-			return
 		}
 	}
 }
 
 func (n *node) put(key string, v *node) {
-	for i, k := range n.keys {
-		if k.str == key {
+	for i := len(n.keys) - 1; i >= 0; i-- {
+		if n.keys[i].str == key {
 			n.vals[i] = v
 			return
 		}

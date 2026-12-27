@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -47,7 +49,7 @@ func (s *Session) Middleware(req *http.Request, next func(*http.Request) (*http.
 		// more likely to be logged than shown.
 		return resp, err
 	}
-	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+	if kind, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); kind == "text/event-stream" {
 		resp.Body = &sseBody{x: x, src: resp.Body, r: bufio.NewReader(resp.Body)}
 	} else {
 		raw, err := io.ReadAll(resp.Body)
@@ -58,6 +60,9 @@ func (s *Session) Middleware(req *http.Request, next func(*http.Request) (*http.
 		if n, err := parseJSON(string(raw)); err == nil {
 			x.restore(n, "", nil, nil)
 			raw = []byte(n.String())
+		} else {
+			// Not JSON after all: at least no placeholder gets through.
+			raw = []byte(s.Restore(string(raw)))
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(raw))
 	}
@@ -86,11 +91,12 @@ func (x *exchange) body(ctx context.Context, path string, body []byte) ([]byte, 
 		return nil, ErrUnsupported
 	}
 	x.jsonText = structured(root)
-	var slots []slot
-	x.s.collect(root, "", false, &slots, &x.docs)
-	if err := x.s.redactSlots(ctx, slots, root); err != nil {
+	w := &walker{s: x.s}
+	w.walk(root, "", nil)
+	if err := w.redact(ctx, root); err != nil {
 		return nil, err
 	}
+	x.docs = w.docs
 	if !x.s.cfg.NoNote && !strings.Contains(path, "/embeddings") {
 		addNote(root, path)
 	}
@@ -149,7 +155,9 @@ func addNote(root *node, path string) {
 type channel struct {
 	*restorer
 	id, scope, event string
-	raw, out         strings.Builder
+	// signed means a signature may follow the text.
+	signed   bool
+	raw, out strings.Builder
 	// tail makes the event that carries text held back at the end.
 	tail func(text string) *node
 }
@@ -164,8 +172,8 @@ func (c *channel) add(text string) string {
 func (c *channel) close() string {
 	rest := c.flush()
 	c.out.WriteString(rest)
-	if raw, out := c.raw.String(), c.out.String(); raw != out {
-		c.s.remember(out, raw)
+	if c.signed {
+		c.s.remember(c.out.String(), c.raw.String())
 	}
 	return rest
 }
@@ -176,6 +184,7 @@ type piece struct {
 	id, scope string
 	mode      mode
 	tool      string
+	signed    bool
 	tail      func(string) *node
 }
 
@@ -292,57 +301,31 @@ func (x *exchange) closeOpen(pick func(*channel) bool) []namedEvent {
 // event restores one event in place and returns the events to send before
 // it: the held-back ends of texts that are over.
 func (x *exchange) event(name string, n *node) []namedEvent {
-	pieces, scopes, ended, over := x.pieces(n)
-	if len(pieces) == 0 && !over {
-		x.restore(n, "", nil, nil)
-		return nil
-	}
+	pieces, ends := x.pieces(n)
 	now, skip := map[string]bool{}, map[*node]bool{}
 	for _, p := range pieces {
 		now[p.id], skip[p.n] = true, true
 	}
-	before := x.closeOpen(func(c *channel) bool {
-		return !now[c.id] && (len(scopes) == 0 || scopes[c.scope])
-	})
+	before := x.closeOpen(func(c *channel) bool { return !now[c.id] && ends(c.scope) })
 	for _, p := range pieces {
 		c := x.texts[p.id]
 		if c == nil {
-			c = &channel{restorer: x.s.restorer(p.mode, x.s.action(p.tool)), id: p.id, scope: p.scope}
+			c = &channel{restorer: x.s.restorer(p.mode, x.s.action(p.tool)), id: p.id, scope: p.scope, signed: p.signed}
 			x.texts[p.id] = c
 		}
-		opened := false
-		for _, o := range x.open {
-			opened = opened || o == c
-		}
-		if !opened {
+		if !slices.Contains(x.open, c) {
 			x.open = append(x.open, c)
 		}
 		c.tail, c.event = p.tail, name
 		p.n.setStr(c.add(p.n.str))
-	}
-	if over {
-		// The event ends its own texts too, but not those of another choice.
-		x.closeOwn(pieces, ended)
+		if ends(p.scope) {
+			p.n.setStr(p.n.str + c.close())
+			x.open = slices.DeleteFunc(x.open, func(o *channel) bool { return o == c })
+		}
 	}
 	x.annotations(n)
 	x.restore(n, "", nil, skip)
 	return before
-}
-
-func (x *exchange) closeOwn(pieces []piece, ended map[string]bool) {
-	for _, p := range pieces {
-		if !ended[p.scope] {
-			continue
-		}
-		c := x.texts[p.id]
-		p.n.setStr(p.n.str + c.close())
-		for i, o := range x.open {
-			if o == c {
-				x.open = append(x.open[:i], x.open[i+1:]...)
-				break
-			}
-		}
-	}
 }
 
 // annotations moves the ranges of annotations that follow streamed text.
@@ -380,20 +363,29 @@ func responsesID(n *node, prefix string) string {
 	return id
 }
 
-// pieces finds the partial texts in an event. over reports that the event
-// ends the open texts of its scopes, or all of them when it has none, and
-// ended has the scopes, which are choices, that it ends for good.
-func (x *exchange) pieces(n *node) (out []piece, scopes, ended map[string]bool, over bool) {
+// noScope and allScopes say which texts an event ends.
+func noScope(string) bool   { return false }
+func allScopes(string) bool { return true }
+func scopeIs(id string) func(string) bool {
+	return func(scope string) bool { return scope == id }
+}
+
+// pieces finds the partial texts in an event, and which scopes' texts it
+// ends. Texts can take turns, and other events can come between the pieces of
+// one, so only an event that says so ends a text.
+func (x *exchange) pieces(n *node) ([]piece, func(scope string) bool) {
 	if choices := n.get("choices"); choices != nil {
 		return x.chatPieces(n, choices)
 	}
 	typ := n.text("type")
 	switch {
-	case typ == "ping", typ == "keepalive", typ == "message_start":
-		return nil, nil, nil, false
 	case typ == "content_block_start":
 		x.tools[index(n)] = n.get("content_block").text("name")
-		return nil, nil, nil, true
+	case typ == "content_block_stop":
+		return nil, scopeIs(index(n))
+	case typ == "message_delta", typ == "message_stop", typ == "error",
+		typ == "response.completed", typ == "response.incomplete", typ == "response.failed":
+		return nil, allScopes
 	case typ == "content_block_delta":
 		d := n.get("delta")
 		for _, k := range []string{"text", "thinking", "partial_json"} {
@@ -401,10 +393,12 @@ func (x *exchange) pieces(n *node) (out []piece, scopes, ended map[string]bool, 
 			if v == nil || v.kind != '"' {
 				continue
 			}
-			p := piece{n: v, id: index(n) + "." + k, mode: modeText}
+			p := piece{n: v, id: index(n) + "." + k, scope: index(n), mode: modeText}
 			switch k {
 			case "text":
 				p.mode = x.textMode()
+			case "thinking":
+				p.signed = true
 			case "partial_json":
 				p.mode, p.tool = modeArgs, x.tools[index(n)]
 			}
@@ -414,17 +408,19 @@ func (x *exchange) pieces(n *node) (out []piece, scopes, ended map[string]bool, 
 				e.get("delta").put(k, stringNode(rest))
 				return e
 			}
-			return []piece{p}, nil, nil, false
+			return []piece{p}, noScope
 		}
-		return nil, nil, nil, true
 	case typ == "response.output_item.added":
 		if item := n.get("item"); item != nil {
 			x.tools[item.text("id")] = item.text("name")
 		}
-		return nil, nil, nil, true
+	case typ == "response.output_item.done":
+		return nil, scopeIs(n.get("item").text("id"))
+	case strings.HasSuffix(typ, ".done") && n.text("item_id") != "":
+		return nil, scopeIs(n.text("item_id"))
 	case strings.HasSuffix(typ, ".delta") && n.get("delta") != nil && n.get("delta").kind == '"' && !strings.Contains(typ, "audio.delta"):
 		prefix := strings.TrimSuffix(typ, ".delta")
-		p := piece{n: n.get("delta"), id: responsesID(n, prefix), mode: modeText}
+		p := piece{n: n.get("delta"), id: responsesID(n, prefix), scope: n.text("item_id"), mode: modeText}
 		switch {
 		case prefix == "response.output_text":
 			p.mode = x.textMode()
@@ -437,21 +433,18 @@ func (x *exchange) pieces(n *node) (out []piece, scopes, ended map[string]bool, 
 			e.put("delta", stringNode(rest))
 			return e
 		}
-		return []piece{p}, nil, nil, false
+		return []piece{p}, noScope
 	}
-	return nil, nil, nil, true
+	return nil, noScope
 }
 
-func (x *exchange) chatPieces(n, choices *node) (out []piece, scopes, ended map[string]bool, over bool) {
-	if len(choices.vals) == 0 {
-		return nil, nil, nil, true
-	}
-	scopes, ended = map[string]bool{}, map[string]bool{}
+func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) bool) {
+	ended := map[string]bool{}
 	for _, ch := range choices.vals {
 		scope := index(ch)
 		delta := ch.get("delta")
 		if f := ch.get("finish_reason"); f != nil && f.kind == '"' {
-			over, scopes[scope], ended[scope] = true, true, true
+			ended[scope] = true
 		}
 		// tail builds a chunk with only the delta that set makes.
 		tail := func(set func(delta *node, rest string)) func(string) *node {
@@ -477,7 +470,6 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, scopes, ended map[
 				return
 			}
 			p.scope, p.id = scope, scope+"."+p.id
-			scopes[scope] = true
 			out = append(out, p)
 		}
 		for _, k := range []string{"content", "reasoning", "reasoning_content", "refusal"} {
@@ -495,7 +487,7 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, scopes, ended map[
 				}
 				for _, k := range []string{"text", "summary"} {
 					base := r.clone()
-					add(piece{n: r.get(k), id: "details." + at + "." + k, mode: modeText, tail: tail(func(d *node, rest string) {
+					add(piece{n: r.get(k), id: "details." + at + "." + k, mode: modeText, signed: true, tail: tail(func(d *node, rest string) {
 						item := base.clone()
 						item.put(k, stringNode(rest))
 						d.put("reasoning_details", &node{kind: '[', vals: []*node{item}})
@@ -521,5 +513,5 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, scopes, ended map[
 			}
 		}
 	}
-	return out, scopes, ended, over
+	return out, func(scope string) bool { return ended[scope] }
 }

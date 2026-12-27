@@ -1,11 +1,13 @@
 package afprivacy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/omniaura/agentflow/runtime/afagent"
 )
@@ -28,14 +30,14 @@ func (s *Session) Wrap(m afagent.Model) afagent.Model {
 }
 
 func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Request, error) {
-	var slots []slot
+	w := &walker{s: x.s}
 	var natives []*node
 	var done []func() error
 	answer := false
 	str := func(p *string) {
 		if *p != "" {
 			n := &node{kind: '"', str: *p}
-			slots = append(slots, slot{n: n, answer: answer})
+			w.add(slot{n: n, answer: answer})
 			done = append(done, func() error { *p = n.str; return nil })
 		}
 	}
@@ -51,7 +53,7 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 		done = append(done, func() error { *p = json.RawMessage(n.String()); return nil })
 		return nil
 	}
-	schema := func(n *node) { relaxSchema(n); collectSchema(n, &slots) }
+	schema := func(n *node) { relaxSchema(n); w.schema(n) }
 
 	str(&req.System)
 	req.Messages = slices.Clone(req.Messages)
@@ -70,11 +72,14 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 			str(&p.Text)
 			str(&p.Filename)
 			switch {
-			case p.Kind == afagent.PartFile && len(p.Data) > 0 && textual(p.MIMEType):
-				text := string(p.Data)
-				n := &node{kind: '"', str: text}
-				slots = append(slots, slot{n: n})
+			case p.Kind == afagent.PartFile && len(p.Data) > 0 && textFile(p.MIMEType, p.Data):
+				n := &node{kind: '"', str: string(p.Data)}
+				w.add(slot{n: n})
 				done = append(done, func() error { p.Data = []byte(n.str); return nil })
+			case p.Kind == afagent.PartFile && isTextURI(p.URL):
+				n := &node{kind: '"', str: p.URL}
+				w.add(slot{n: n, uri: true})
+				done = append(done, func() error { p.URL = n.str; return nil })
 			case p.Kind != afagent.PartText:
 				x.s.opaque()
 			}
@@ -84,10 +89,10 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 			m.Native = &native
 			if err := raw(&native.Data, "Message.Native", func(n *node) {
 				natives = append(natives, n)
-				from := len(slots)
-				x.s.collect(n, "", false, &slots, &x.docs)
-				for i := range slots[from:] {
-					slots[from+i].answer = slots[from+i].answer || m.Role == afagent.Assistant
+				from := len(w.slots)
+				w.walk(n, "", nil)
+				if m.Role == afagent.Assistant {
+					w.from(from, func(sl *slot) { sl.answer = true })
 				}
 			}); err != nil {
 				return req, err
@@ -111,9 +116,10 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 			return req, err
 		}
 	}
-	if err := x.s.redactSlots(ctx, slots, natives...); err != nil {
+	if err := w.redact(ctx, natives...); err != nil {
 		return req, err
 	}
+	x.docs = w.docs
 	for _, f := range done {
 		if err := f(); err != nil {
 			return req, err
@@ -124,6 +130,17 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 	}
 	return req, nil
 }
+
+// textFile reports a file that adapters send as text: one with a text type,
+// or with none that isn't a PDF.
+func textFile(mime string, data []byte) bool {
+	if strings.TrimSpace(mime) == "" {
+		return utf8.Valid(data) && !bytes.HasPrefix(data, []byte("%PDF-"))
+	}
+	return textual(mime)
+}
+
+func isTextURI(uri string) bool { _, _, ok := textURI(uri); return ok }
 
 func textual(mime string) bool {
 	mime, _, _ = strings.Cut(strings.ToLower(strings.TrimSpace(mime)), ";")
@@ -138,7 +155,8 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 		*restorer
 		id, name string
 	}
-	var call *args
+	// Texts can take turns, so each one ends only when it is over.
+	var calls []*args
 	onText, onReasoning, onDone := req.OnText, req.OnReasoning, req.OnReasoningDone
 	onDelta, onCall := req.OnToolCallDelta, req.OnToolCallDone
 	send := func(to func(string), s string) {
@@ -146,67 +164,63 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 			to(s)
 		}
 	}
-	endReasoning := func() { send(onReasoning, reasoning.flush()) }
-	endText := func() { send(onText, text.flush()) }
-	endCall := func() {
-		if call != nil {
-			if rest := call.flush(); rest != "" && onDelta != nil {
-				onDelta(call.id, call.name, rest)
-			}
-			call = nil
+	endCall := func(c *args) {
+		if rest := c.flush(); rest != "" && onDelta != nil {
+			onDelta(c.id, c.name, rest)
 		}
 	}
 	if onText != nil {
-		req.OnText = func(s string) {
-			if s != "" {
-				endReasoning()
-				endCall()
-				s = text.push(s)
-			}
-			// An empty text is a sign of life for a watchdog.
-			onText(s)
-		}
+		// An empty text is a sign of life for a watchdog.
+		req.OnText = func(s string) { onText(text.push(s)) }
 	}
 	if onReasoning != nil {
-		req.OnReasoning = func(s string) {
-			endText()
-			endCall()
-			onReasoning(reasoning.push(s))
-		}
+		req.OnReasoning = func(s string) { onReasoning(reasoning.push(s)) }
 	}
 	if onDone != nil {
-		req.OnReasoningDone = func() { endReasoning(); onDone() }
+		req.OnReasoningDone = func() { send(onReasoning, reasoning.flush()); onDone() }
 	}
 	if onDelta != nil {
 		req.OnToolCallDelta = func(id, name, delta string) {
-			endReasoning()
-			endText()
-			if call == nil || id != "" && id != call.id {
-				endCall()
-				call = &args{x.s.restorer(modeArgs, x.s.action(name)), id, name}
+			// A delta without an ID goes on with the latest call.
+			i := len(calls) - 1
+			if id != "" {
+				i = slices.IndexFunc(calls, func(c *args) bool { return c.id == id })
 			}
-			onDelta(id, name, call.push(delta))
+			if i < 0 {
+				calls = append(calls, &args{x.s.restorer(modeArgs, x.s.action(name)), id, name})
+				i = len(calls) - 1
+			}
+			onDelta(id, name, calls[i].push(delta))
 		}
 	}
 	if onCall != nil {
 		req.OnToolCallDone = func(id, name string) {
-			if call != nil && call.id == id {
-				endCall()
+			for _, c := range calls {
+				if c.id == id {
+					endCall(c)
+				}
 			}
 			onCall(id, name)
 		}
 	}
 	return func(cut bool) {
 		text.cut, reasoning.cut = cut, cut
-		endReasoning()
-		endText()
-		endCall()
+		send(onReasoning, reasoning.flush())
+		send(onText, text.flush())
+		for _, c := range calls {
+			c.cut = cut
+			endCall(c)
+		}
 	}
 }
 
 func (x *exchange) response(resp afagent.Response) afagent.Response {
 	m := &resp.Message
 	m.Content, _ = x.s.whole(m.Content, x.textMode(), RestoreArgs)
+	m.Parts = slices.Clone(m.Parts)
+	for i := range m.Parts {
+		m.Parts[i].Text, _ = x.s.whole(m.Parts[i].Text, modeText, RestoreArgs)
+	}
 	m.ToolCalls = slices.Clone(m.ToolCalls)
 	for i := range m.ToolCalls {
 		c := &m.ToolCalls[i]

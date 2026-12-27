@@ -47,24 +47,28 @@ func Rules(kinds ...Kind) Detector {
 // Known finds exact values the host already has, such as an account number.
 // Letter case is ignored for values of 5 characters or more.
 func Known(kind Kind, values ...string) Detector {
-	var x valueIndex
+	// Short values must match exactly: "ABC" may be private and "abc" not.
+	var exact, folded valueIndex
 	for _, v := range values {
-		if v = strings.TrimSpace(v); len(v) >= 3 && x.all[fold(v)] == nil {
-			x.add(fold(v), v, false)
+		switch v = strings.TrimSpace(v); {
+		case len(v) >= 5:
+			folded.add(fold(v), v, kind, false)
+		case len(v) >= 3:
+			exact.add(v, v, kind, false)
 		}
 	}
 	return DetectorFunc(func(_ context.Context, text string) ([]Span, error) {
 		var spans []Span
-		if x.all == nil {
-			return nil, nil
-		}
-		folded := fold(text)
-		for i := 0; i < len(folded); i++ {
-			if n, v := x.at(folded, i); n > 0 && (n >= 5 || text[i:i+n] == v) {
-				spans = append(spans, Span{Start: i, End: i + n, Kind: kind})
-				i += n - 1
+		find := func(x *valueIndex, text string) {
+			for i := 0; i < len(text) && x.all != nil; i++ {
+				if n, _ := x.at(text, i); n > 0 {
+					spans = append(spans, Span{Start: i, End: i + n, Kind: kind})
+					i += n - 1
+				}
 			}
 		}
+		find(&exact, text)
+		find(&folded, fold(text))
 		return spans, nil
 	})
 }

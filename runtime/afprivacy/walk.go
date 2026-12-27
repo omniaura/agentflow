@@ -2,102 +2,173 @@ package afprivacy
 
 import (
 	"context"
+	"encoding/base64"
 	"regexp"
 	"strconv"
 	"strings"
 )
 
 // fixed are the keys, outside tool arguments, whose strings a provider reads
-// as identifiers, enums, addresses or signed data rather than as text.
+// as identifiers, enums or signed data rather than as text. A name and an
+// address are fixed only in some places: see fixedAt.
 var fixed = func() map[string]bool {
 	m := map[string]bool{}
-	for _, k := range strings.Fields(`type role id tool_use_id tool_call_id call_id item_id model name signature
-		encrypted_content media_type mime_type format url image_url file_url file_uri file_id file_data
-		prompt_cache_key previous_response_id status object detail service_tier effort ttl
-		finish_reason stop_reason system_fingerprint provider`) {
+	for _, k := range strings.Fields(`type role id tool_use_id tool_call_id call_id item_id model signature
+		encrypted_content media_type mime_type format file_id prompt_cache_key previous_response_id
+		status object detail service_tier effort ttl finish_reason stop_reason system_fingerprint provider`) {
 		m[k] = true
 	}
 	return m
 }()
 
-var media = map[string]bool{"image_url": true, "file_url": true, "file_uri": true, "file_id": true, "file_data": true, "input_audio": true}
+// fixedAt reports whether the string at key in parent is not text.
+func fixedAt(key string, parent *node) bool {
+	switch key {
+	case "name":
+		// The name of a tool or a schema, but not of a message's author.
+		if parent.get("role") != nil {
+			return false
+		}
+		for _, k := range []string{"type", "arguments", "parameters", "input_schema", "schema", "input", "description", "strict"} {
+			if parent.get(k) != nil {
+				return true
+			}
+		}
+		return parent != nil && len(parent.keys) == 1
+	case "url":
+		// Where the provider fetches an image or a file.
+		switch parent.text("type") {
+		case "url", "image", "image_url", "input_image", "document", "file", "input_file":
+			return true
+		}
+		return false
+	}
+	return fixed[key]
+}
+
+var media = map[string]bool{"image_url": true, "file_url": true, "file_uri": true, "file_id": true, "input_audio": true}
 
 // slot is a string of a request to redact.
 type slot struct {
 	n *node
 	// doc, when set, records how the string's positions changed.
 	doc *offsets
-	// answer means the model wrote it.
-	answer bool
+	// answer means the model wrote it, signed that it is reasoning with a
+	// signature, and uri that it is a text file as a data URI.
+	answer, signed, uri bool
 }
 
-// collect lists the strings under n to redact. free is inside a tool's
-// arguments, where every string and key is the user's data.
-func (s *Session) collect(n *node, key string, free bool, slots *[]slot, docs *[]*offsets) {
-	if n.kind == '{' && !free && n.text("role") == "assistant" {
-		from := len(*slots)
-		defer func() {
-			for i := range (*slots)[from:] {
-				(*slots)[from+i].answer = true
-			}
-		}()
+// walker lists the strings of a request to redact.
+type walker struct {
+	s     *Session
+	slots []slot
+	docs  []*offsets
+}
+
+func (w *walker) add(sl slot) { w.slots = append(w.slots, sl) }
+
+// from marks the slots added since the walker had n.
+func (w *walker) from(n int, mark func(*slot)) {
+	for i := range w.slots[n:] {
+		mark(&w.slots[n+i])
 	}
+}
+
+// minNumber is the fewest digits of a JSON number that may be private, such
+// as a card's security code.
+const minNumber = 3
+
+// free lists everything under n: it is the user's data, such as a tool's
+// arguments. key labels it.
+func (w *walker) free(n *node, key string) {
 	switch n.kind {
 	case '{':
-		if !free && n.text("type") == "document" {
-			*docs = append(*docs, nil)
-			if src := n.get("source"); src != nil && src.text("type") == "text" {
-				if d := src.get("data"); d != nil && d.kind == '"' {
-					off := &offsets{}
-					(*docs)[len(*docs)-1] = off
-					*slots = append(*slots, slot{n: d, doc: off})
-				}
-			}
-		}
 		for i, k := range n.keys {
-			v := n.vals[i]
-			if free {
-				*slots = append(*slots, slot{n: k})
-			}
-			switch {
-			case !free && v.kind == '{' && (k.str == "input_schema" || k.str == "parameters" || k.str == "schema"):
-				relaxSchema(v)
-				collectSchema(v, slots)
-			case !free && v.kind == '{' && k.str == "input":
-				s.collect(v, "", true, slots, docs)
-			case !free && media[k.str]:
-				s.opaque()
-			case !free && k.str == "data" && v.kind == '"':
-				// Base64 media, or the plain text of a document.
-				if n.text("type") != "text" {
-					s.opaque()
-				}
-			case free && v.kind == 0 && len(v.raw) >= 7:
-				*slots = append(*slots, slot{n: v})
-				v.str = k.str
-			default:
-				if free {
-					v.label = k.str
-				}
-				s.collect(v, k.str, free, slots, docs)
-			}
+			w.add(slot{n: k})
+			w.free(n.vals[i], k.str)
 		}
 	case '[':
 		for _, v := range n.vals {
-			if free && v.kind == 0 && len(v.raw) >= 7 {
-				v.str = key
-				*slots = append(*slots, slot{n: v})
-				continue
-			}
-			if free {
-				v.label = key
-			}
-			s.collect(v, key, free, slots, docs)
+			w.free(v, key)
 		}
 	case '"':
-		if free || !fixed[key] {
-			*slots = append(*slots, slot{n: n})
+		n.label = key
+		w.add(slot{n: n})
+	default:
+		if len(n.raw) >= minNumber {
+			n.str = key
+			w.add(slot{n: n})
 		}
+	}
+}
+
+// walk lists the text under n, which is at key in parent.
+func (w *walker) walk(n *node, key string, parent *node) {
+	switch n.kind {
+	case '{':
+		start := len(w.slots)
+		if n.text("type") == "document" {
+			w.docs = append(w.docs, nil)
+		}
+		for i, k := range n.keys {
+			w.member(n, k.str, n.vals[i])
+		}
+		if n.text("role") == "assistant" {
+			w.from(start, func(sl *slot) { sl.answer = true })
+		}
+		if n.text("signature") != "" {
+			w.from(start, func(sl *slot) { sl.signed = true })
+		}
+	case '[':
+		for _, v := range n.vals {
+			w.walk(v, key, parent)
+		}
+	case '"':
+		if !fixedAt(key, parent) {
+			w.add(slot{n: n})
+		}
+	}
+}
+
+func (w *walker) member(n *node, key string, v *node) {
+	switch {
+	case v.kind == '{' && (key == "input_schema" || key == "parameters" || key == "schema"):
+		relaxSchema(v)
+		w.schema(v)
+	case v.kind == '{' && (key == "input" || key == "metadata"), key == "input_examples":
+		w.free(v, "")
+	case v.kind == '{' && key == "variables":
+		// A stored prompt's variables: names chosen by the host.
+		for i, k := range v.keys {
+			if v.vals[i].kind == '"' {
+				w.add(slot{n: v.vals[i]})
+			} else {
+				w.walk(v.vals[i], k.str, v)
+			}
+		}
+	case key == "file_data" && v.kind == '"':
+		if _, _, ok := textURI(v.str); ok {
+			w.add(slot{n: v, uri: true})
+		} else {
+			w.s.opaque()
+		}
+	case media[key]:
+		w.s.opaque()
+	case key == "data" && v.kind == '"':
+		switch n.text("type") {
+		case "base64", "redacted_thinking", "reasoning.encrypted":
+			w.s.opaque()
+		case "text":
+			off := &offsets{}
+			if len(w.docs) > 0 {
+				w.docs[len(w.docs)-1] = off
+			}
+			w.add(slot{n: v, doc: off})
+		default:
+			w.add(slot{n: v})
+		}
+	default:
+		w.walk(v, key, n)
 	}
 }
 
@@ -107,23 +178,48 @@ func (s *Session) opaque() {
 	s.mu.Unlock()
 }
 
-// redactSlots learns every string first, so a value found in one place is
+// textURI decodes a base64 data URI of a text file.
+func textURI(uri string) (head, text string, ok bool) {
+	head, data, found := strings.Cut(uri, ",")
+	mime, is64 := strings.CutSuffix(head, ";base64")
+	mime, isData := strings.CutPrefix(mime, "data:")
+	if !found || !is64 || !isData || !textual(mime) {
+		return "", "", false
+	}
+	b, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		return "", "", false
+	}
+	return head + ",", string(b), true
+}
+
+// redact learns every string first, so a value found in one place is
 // replaced in all of them. roots are the JSON values that hold the slots.
-func (s *Session) redactSlots(ctx context.Context, slots []slot, roots ...*node) error {
-	for _, sl := range slots {
-		if err := s.learnNode(ctx, sl.n); err != nil {
+func (w *walker) redact(ctx context.Context, roots ...*node) error {
+	s := w.s
+	for _, sl := range w.slots {
+		if err := s.learnNode(ctx, sl.n, sl.uri); err != nil {
 			return err
 		}
 	}
 	for _, n := range roots {
 		s.dropStale(n)
 	}
-	for _, sl := range slots {
+	for _, sl := range w.slots {
 		switch {
 		case sl.n.kind == 0:
-			s.redactNumber(sl.n)
+			if out := s.replace(sl.n.raw); out != sl.n.raw {
+				*sl.n = *stringNode(out)
+			}
+		case sl.signed:
+			sl.n.setStr(s.replayed(sl.n.str))
+		case sl.uri:
+			head, text, _ := textURI(sl.n.str)
+			if out := s.replaceAny(text, false); out != text {
+				sl.n.setStr(head + base64.StdEncoding.EncodeToString([]byte(out)))
+			}
 		case sl.doc != nil:
-			out, off := s.replaceMapped(sl.n.str, true)
+			out, off := s.replaceIn(sl.n.str, true, false)
 			sl.n.setStr(out)
 			*sl.doc = off
 		default:
@@ -133,22 +229,38 @@ func (s *Session) redactSlots(ctx context.Context, slots []slot, roots ...*node)
 	return nil
 }
 
-// learnNode learns a string, or a number such as {"phone": 4155550123}, for
-// which node.str is the key.
-func (s *Session) learnNode(ctx context.Context, n *node) error {
-	if n.kind == 0 {
-		return s.learn(ctx, n.str+": "+n.raw)
+// replayed returns what the model wrote for a restored text it signed.
+// dropStale has removed the ones that can't be sent.
+func (s *Session) replayed(text string) string {
+	s.mu.Lock()
+	raw, ok := s.replay[text]
+	s.mu.Unlock()
+	if ok {
+		return raw
 	}
-	if n.label != "" && len(n.str) <= 128 {
-		return s.learn(ctx, spaced(n.label)+": "+n.str)
-	}
-	return s.learnAny(ctx, n.str)
+	return s.replaceAny(text, true)
 }
 
-func (s *Session) redactNumber(n *node) {
-	if out := s.replace(n.raw); out != n.raw {
-		*n = *stringNode(out)
+// learnNode learns a string, or a number such as {"phone": 4155550123}, for
+// which node.str is the key.
+func (s *Session) learnNode(ctx context.Context, n *node, uri bool) error {
+	if n.kind == 0 {
+		return s.learn(ctx, spaced(n.str)+": "+n.raw)
 	}
+	if uri {
+		_, text, _ := textURI(n.str)
+		return s.learnAny(ctx, text)
+	}
+	return s.learnLabelled(ctx, n.label, n.str, 0)
+}
+
+// learnLabelled learns the string at a key, which may be the label of its
+// value: {"password": "..."}.
+func (s *Session) learnLabelled(ctx context.Context, label, text string, depth int) error {
+	if label != "" && len(text) <= 128 && embedded(text) == nil {
+		return s.learn(ctx, spaced(label)+": "+text)
+	}
+	return s.learnDeep(ctx, text, depth)
 }
 
 // embedded parses text that is JSON itself, such as most tool results and
@@ -165,36 +277,36 @@ func embedded(text string) *node {
 	return n
 }
 
-// leaves calls f for each string, key and long number under n.
-func leaves(n *node, f func(*node) error) error {
-	for i, k := range n.keys {
-		if err := f(k); err != nil {
-			return err
+// maxDepth bounds JSON in strings of JSON in strings.
+const maxDepth = 5
+
+// leaves calls f for each string, key and number under n, in the order of
+// the source. A string's label, and a number's str, are its key.
+func leaves(n *node, key string, f func(*node) error) error {
+	switch n.kind {
+	case '{':
+		for i, k := range n.keys {
+			if err := f(k); err != nil {
+				return err
+			}
+			if err := leaves(n.vals[i], k.str, f); err != nil {
+				return err
+			}
 		}
-		if v := n.vals[i]; v.kind == 0 {
-			v.str = k.str
-		} else {
-			v.label = k.str
-		}
-	}
-	for _, v := range n.vals {
-		if n.kind == '[' {
+	case '[':
+		for _, v := range n.vals {
 			// The items of {"phones": [...]} go by the array's key.
-			if v.kind == 0 {
-				v.str = n.label
-			} else {
-				v.label = n.label
+			if err := leaves(v, key, f); err != nil {
+				return err
 			}
 		}
-		switch {
-		case v.kind == '"' || v.kind == 0 && len(v.raw) >= 7:
-			if err := f(v); err != nil {
-				return err
-			}
-		case v.kind != 0:
-			if err := leaves(v, f); err != nil {
-				return err
-			}
+	case '"':
+		n.label = key
+		return f(n)
+	default:
+		if len(n.raw) >= minNumber {
+			n.str = key
+			return f(n)
 		}
 	}
 	return nil
@@ -212,52 +324,46 @@ func spaced(key string) string {
 	return b.String()
 }
 
-func (s *Session) learnAny(ctx context.Context, text string) error {
-	if n := embedded(text); n != nil {
-		return leaves(n, func(v *node) error {
-			if v.kind == 0 {
-				return s.learn(ctx, v.str+": "+v.raw)
-			}
-			// A key may be the label of a value: {"password": "..."}.
-			if v.label != "" && len(v.str) <= 128 {
-				return s.learn(ctx, spaced(v.label)+": "+v.str)
-			}
-			return s.learn(ctx, v.str)
-		})
+func (s *Session) learnAny(ctx context.Context, text string) error { return s.learnDeep(ctx, text, 0) }
+
+func (s *Session) learnDeep(ctx context.Context, text string, depth int) error {
+	n := embedded(text)
+	if n == nil || depth >= maxDepth {
+		return s.learn(ctx, text)
 	}
-	return s.learn(ctx, text)
+	return leaves(n, "", func(v *node) error {
+		if v.kind == 0 {
+			return s.learn(ctx, spaced(v.str)+": "+v.raw)
+		}
+		return s.learnLabelled(ctx, v.label, v.str, depth+1)
+	})
 }
 
 // replaceAny is replace, for text that may be JSON. The text around the
 // replaced values stays byte for byte the same.
-func (s *Session) replaceAny(text string, answer bool) string {
-	s.mu.Lock()
-	raw, ok := s.replay[text]
-	s.mu.Unlock()
-	if ok {
-		return raw
-	}
+func (s *Session) replaceAny(text string, answer bool) string { return s.replaceDeep(text, answer, 0) }
+
+func (s *Session) replaceDeep(text string, answer bool, depth int) string {
 	n := embedded(text)
-	if n == nil {
+	if n == nil || depth >= maxDepth {
 		out, _ := s.replaceIn(text, false, answer)
 		return out
 	}
 	var b strings.Builder
 	last := 0
-	_ = leaves(n, func(v *node) error {
-		old := v.raw
-		out := old
+	_ = leaves(n, "", func(v *node) error {
+		out := v.raw
 		if v.kind == 0 {
-			if r := s.replace(old); r != old {
+			if r, _ := s.replaceIn(v.raw, false, answer); r != v.raw {
 				out = `"` + r + `"`
 			}
-		} else if r := s.replace(v.str); r != v.str {
+		} else if r := s.replaceDeep(v.str, answer, depth+1); r != v.str {
 			out = `"` + escapeJSON(r) + `"`
 		}
-		if out != old {
+		if out != v.raw {
 			b.WriteString(text[last:v.at])
 			b.WriteString(out)
-			last = v.at + len(old)
+			last = v.at + len(v.raw)
 		}
 		return nil
 	})
@@ -265,25 +371,16 @@ func (s *Session) replaceAny(text string, answer bool) string {
 	return b.String()
 }
 
-// collectSchema lists a JSON Schema's texts: not its property names.
-func collectSchema(n *node, slots *[]slot) {
+// schema lists a JSON Schema's texts: not its property names.
+func (w *walker) schema(n *node) {
 	for i, k := range n.keys {
 		v := n.vals[i]
 		switch k.str {
-		case "description", "title", "default", "const", "enum", "examples":
-			var all func(*node)
-			all = func(v *node) {
-				if v.kind == '"' {
-					*slots = append(*slots, slot{n: v})
-				}
-				for _, c := range v.vals {
-					all(c)
-				}
-			}
-			all(v)
+		case "description", "title", "$comment", "pattern", "default", "const", "enum", "examples":
+			w.free(v, "")
 		default:
 			for _, sub := range subschemas(k.str, v) {
-				collectSchema(sub, slots)
+				w.schema(sub)
 			}
 		}
 	}
@@ -291,9 +388,9 @@ func collectSchema(n *node, slots *[]slot) {
 
 func subschemas(key string, v *node) []*node {
 	switch key {
-	case "properties", "patternProperties", "$defs", "definitions", "anyOf", "oneOf", "allOf", "prefixItems":
+	case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "anyOf", "oneOf", "allOf", "prefixItems":
 		return v.vals
-	case "items", "additionalProperties", "not":
+	case "items", "additionalProperties", "additionalItems", "unevaluatedItems", "unevaluatedProperties", "not", "if", "then", "else", "contains", "propertyNames":
 		if v.kind == '[' {
 			return v.vals
 		}
@@ -376,19 +473,22 @@ func (s *Session) action(tool string) ToolAction {
 	return s.cfg.Tool(tool)
 }
 
-// whole restores a complete string and remembers what the model wrote.
+// whole restores a complete string.
 func (s *Session) whole(text string, m mode, a ToolAction) (string, offsets) {
 	r := s.restorer(m, a)
 	out := r.push(text)
 	out += r.flush()
 	if out != text {
-		s.remember(out, text)
 		return out, r.off
 	}
 	return out, nil
 }
 
+// remember keeps what the model wrote for a text it signs.
 func (s *Session) remember(restored, raw string) {
+	if restored == raw {
+		return
+	}
 	s.mu.Lock()
 	s.replay[restored] = raw
 	s.mu.Unlock()
@@ -400,6 +500,7 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 	switch n.kind {
 	case '{':
 		x.mapCitation(n)
+		signed := n.text("signature") != ""
 		var off offsets
 		var annotated *node
 		for i, k := range n.keys {
@@ -417,6 +518,10 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 					name = x.tools[n.text("item_id")]
 				}
 				out, _ := x.s.whole(v.str, modeArgs, x.s.action(name))
+				v.setStr(out)
+			case signed && v.kind == '"' && (k.str == "text" || k.str == "thinking"):
+				out, _ := x.s.whole(v.str, modeText, RestoreArgs)
+				x.s.remember(out, v.str)
 				v.setStr(out)
 			case v.kind == '"' && (k.str == "text" || k.str == "content"):
 				var out string
@@ -437,7 +542,7 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 			x.restore(v, key, parent, skip)
 		}
 	case '"':
-		if !fixed[key] && key != "data" {
+		if !fixedAt(key, parent) && !media[key] && key != "data" {
 			out, _ := x.s.whole(n.str, modeText, RestoreArgs)
 			n.setStr(out)
 		}
