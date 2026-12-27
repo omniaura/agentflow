@@ -159,6 +159,9 @@ func (r *restorer) run(final bool) string {
 				if e.kind != literal {
 					value, end, wait = r.form(e, text, end, final)
 				}
+				if e.partial && r.mode.args() {
+					value = ""
+				}
 				if !wait && (e.kind != literal || e.alias) && value != "" {
 					var ok bool
 					if ok, wait = r.stands(text, i, end, value, final); !ok {
@@ -255,6 +258,9 @@ func (r *restorer) hidden(value string) bool {
 // argForms are the forms that tool arguments can hold.
 var argForms = map[string]bool{"_first": true, "_last": true, "_digits": true, "_dashed": true, "_dotted": true, "_intl": true, "_plus": true, "_plusdashed": true, "_one": true}
 
+// lookahead is the most text after a value that says whether it stands alone.
+const lookahead = maxEscape + 16
+
 // stands reports whether a value at text[start:end] will stand on its own.
 // One glued to other letters, as in xANAx, couldn't be found and hidden again
 // when the answer is sent later.
@@ -269,11 +275,11 @@ func (r *restorer) stands(text string, start, end int, value string, final bool)
 	before := r.before + text[:start]
 	before = before[max(0, len(before)-16):]
 	rest := text[end:]
-	if !final && len(rest) < 24 && (rest == "" || rest[0] == 's' || rest[0] == '\\' || rest[0] >= utf8.RuneSelf) {
+	if !final && len(rest) < lookahead && (rest == "" || rest[0] == 's' || rest[0] == '\\' || rest[0] >= utf8.RuneSelf) {
 		// What follows is not clear yet.
 		return false, true
 	}
-	return bounded(before+value+rest[:min(len(rest), 24)], len(before), len(before)+len(value)), false
+	return bounded(before+value+rest[:min(len(rest), lookahead)], len(before), len(before)+len(value)), false
 }
 
 // resolve is what a placeholder becomes.

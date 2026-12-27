@@ -214,8 +214,11 @@ func (w *walker) file(v *node) bool {
 
 // decode64 decodes base64 with its padding or without.
 func decode64(data string) ([]byte, error) {
-	return base64.RawStdEncoding.DecodeString(strings.TrimRight(data, "="))
+	return base64.RawStdEncoding.DecodeString(strings.TrimRight(strings.TrimSpace(data), "="))
 }
+
+// strayPercent matches percent signs, with their digits if they have two.
+var strayPercent = regexp.MustCompile(`%(?:[0-9A-Fa-f]{2})?`)
 
 // textURI decodes a data URI of a text file, and returns how to encode it
 // again. Without a type, it is text.
@@ -232,11 +235,16 @@ func textURI(uri string) (text string, encode func(string) string, ok bool) {
 			return string(b), func(s string) string { return head + "," + encode64(s) }, err == nil
 		}
 	}
-	text, err := url.PathUnescape(data)
-	if err != nil {
-		text = data
+	text = strayPercent.ReplaceAllStringFunc(data, func(s string) string {
+		if len(s) == 3 {
+			return s
+		}
+		return "%25" + s[1:]
+	})
+	if text, err := url.PathUnescape(text); err == nil {
+		return text, func(s string) string { return head + "," + url.PathEscape(s) }, true
 	}
-	return text, func(s string) string { return head + "," + url.PathEscape(s) }, true
+	return data, func(s string) string { return head + "," + url.PathEscape(s) }, true
 }
 
 // redact learns every string first, so a value found in one place is

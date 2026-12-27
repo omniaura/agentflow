@@ -175,6 +175,8 @@ type entry struct {
 	kind  Kind
 	// alias is another placeholder for a value that has one.
 	alias bool
+	// partial means that value is a form that tools can't have.
+	partial bool
 }
 
 // Session holds one conversation's map in memory. It is safe for concurrent
@@ -505,7 +507,7 @@ func (s *Session) alias(value, token string) string {
 	if a := s.aliases[token]; a != "" {
 		return a
 	}
-	e := entry{value: value, kind: literal, alias: true}
+	e := entry{value: value, kind: literal, alias: true, partial: s.index.all[value] == nil}
 	a := s.token(e)
 	s.byToken[strings.ToLower(a)], s.aliases[token] = e, a
 	return a
@@ -651,12 +653,18 @@ func escaped(v uint64) rune {
 	return rune(v)
 }
 
+// maxEscape is more backslashes than text in maxDepth levels of JSON has.
+const maxEscape = 2 << maxDepth
+
 // runeAfter returns the first character of text and its length. An escape
 // that is cut off counts as a letter.
 func runeAfter(text string) (rune, int) {
 	n := 0
-	for n < len(text) && n < 16 && text[n] == '\\' {
-		n++
+	for n < len(text) && text[n] == '\\' {
+		if n++; n == maxEscape {
+			// JSON in JSON doubles them each time. Take it for a letter.
+			return 'x', n
+		}
 	}
 	if n == 0 || n == len(text) || text[n] != 'u' {
 		return utf8.DecodeRuneInString(text)

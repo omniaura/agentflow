@@ -4,15 +4,15 @@ import "strings"
 
 // addressScan follows the text of an answer to know where a value must not
 // go: into an address that a client may load by itself, which would send the
-// value to whoever wrote the address. It doesn't try to tell which marked-up
-// text loads something. It knows the few plain forms that don't, and says no
-// to the rest:
+// value to whoever wrote the address. It doesn't try to tell which markup
+// loads something, as a browser would. It knows a few plain forms that don't,
+// and says no to the rest:
 //
 //   - a web address, up to the next space
-//   - an HTML tag, except a plain mailto:, tel: or sms: link, and all of a
-//     style or script element
 //   - a Markdown image, from ![ to the end of its paragraph unless it has the
-//     plain form ![text](address), and the address of a link reference
+//     plain form ![text](address), and the line of a link reference
+//   - everything after an HTML tag, unless it is one of plainTags without
+//     attributes: what follows depends on how a client reads the tag
 //
 // A value left out reads "private".
 type addressScan struct {
@@ -39,7 +39,7 @@ type refState byte
 const (
 	noRef  refState = iota
 	refURL          // after "]:", where an address may come
-	refIn           // in what looks like an address
+	refIn           // in the address, or after it on its line
 )
 
 func (s *addressScan) feed(text string) {
@@ -57,7 +57,6 @@ func (s *addressScan) feed(text string) {
 func space(c byte) bool { return c == ' ' || c == '\n' || c == '\t' || c == '\f' }
 
 func (s *addressScan) next(c byte) {
-	before := byte(s.last)
 	s.last = s.last<<8 | uint64(c)
 	two, four := s.last&0xffff, s.last&0xffffffff
 
@@ -104,60 +103,48 @@ func (s *addressScan) next(c byte) {
 	}
 
 	switch {
-	case two == ']'<<8|':':
+	case s.ref == noRef && two == ']'<<8|':':
 		s.ref = refURL
-	case s.ref == refURL && (c == '/' || c == '&' || c == '\\' || c == '<' || four == 'h'<<24|'t'<<16|'t'<<8|'p'):
-		s.ref = refIn
-	case s.ref == refIn && c == '\n', s.ref == refURL && c == '\n' && before == '\n',
-		s.ref == refURL && space(c) && !space(before) && before != ':':
-		// The address, or another word in its place, is over.
+	case s.ref == refURL && paragraph, s.ref == refIn && c == '\n':
 		s.ref = noRef
+	case s.ref == refURL && !space(c):
+		s.ref = refIn
 	}
 
 	s.html.next(c, paragraph)
 }
 
 func (s *addressScan) inside() bool {
-	return s.address || s.image == imageURL || s.image == imageOdd || s.ref == refIn || s.html.inside()
+	return s.address || s.image == imageURL || s.image == imageOdd || s.ref != noRef || s.html.inside()
 }
 
-// htmlScan follows the HTML tokenizer's states for tags and attributes.
+// htmlScan looks for HTML tags.
 type htmlScan struct {
 	state htmlState
-	// tag and attr are the names being read, and value the start of the
-	// attribute's value. raw is the element whose text is not markup.
-	tag, attr, value string
-	raw              string
+	name  string
 }
 
 type htmlState byte
 
 const (
-	htmlText   htmlState = iota
-	htmlOpen             // after "<"
-	htmlTag              // in a tag's name
-	htmlSpace            // before an attribute
-	htmlAttr             // in an attribute's name
-	htmlAfter            // after its name
-	htmlEquals           // after its "="
-	htmlDouble           // in a value in "
-	htmlSingle           // in a value in '
-	htmlBare             // in a value without quotes
+	htmlText  htmlState = iota
+	htmlOpen            // after "<"
+	htmlName            // in a tag's name, or an address as in <a@b.c>
+	htmlSpace           // after the name of a plain tag, as in <br />
+	htmlMaybe           // after one letter: "a <b and c" is no tag if no ">" comes
+	htmlOver            // a tag came that isn't plain
 )
 
-// keep bounds the names and values kept: longer ones are of no interest.
-func keep(s string, c byte) string {
-	if len(s) < 256 {
-		return s + string(rune(c))
+// plainTags only format text, and without attributes they load nothing.
+var plainTags = func() map[string]bool {
+	m := map[string]bool{}
+	for _, t := range strings.Fields("b i u s p em strong br hr ul ol li dl dt dd table thead tbody tr td th code pre kbd h1 h2 h3 h4 h5 h6 blockquote del ins sub sup small mark div span details summary") {
+		m[t] = true
 	}
-	return s
-}
+	return m
+}()
 
 func (h *htmlScan) next(c byte, paragraph bool) {
-	if paragraph && h.raw == "" && h.state != htmlDouble && h.state != htmlSingle {
-		// "a < b", or a tag that never closed.
-		h.state = htmlText
-	}
 	switch h.state {
 	case htmlText:
 		if c == '<' {
@@ -165,112 +152,60 @@ func (h *htmlScan) next(c byte, paragraph bool) {
 		}
 	case htmlOpen:
 		switch {
-		case c >= 'a' && c <= 'z':
-			h.state, h.tag = htmlTag, string(rune(c))
-		case c == '/':
-			h.state, h.tag = htmlTag, "/"
+		case c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '/':
+			h.state, h.name = htmlName, string(rune(c))
+		case c == '!' || c == '?':
+			h.state = htmlOver
 		case c != '<':
 			h.state = htmlText
 		}
-	case htmlTag:
+	case htmlName:
 		switch {
 		case c == '>':
-			h.close()
-		case space(c), c == '/' && h.tag != "/":
+			h.state = htmlOver
+			if plainTags[strings.Trim(h.name, "/")] || autolink(h.name) {
+				h.state = htmlText
+			}
+		case !space(c) && len(h.name) < 512:
+			h.name += string(rune(c))
+		case plainTags[h.name] && len(h.name) > 1:
 			h.state = htmlSpace
+		case len(h.name) == 1 && h.name != "p" && h.name != "/":
+			h.state = htmlMaybe
 		default:
-			h.tag = keep(h.tag, c)
+			h.state = htmlOver
 		}
-	case htmlSpace, htmlAfter:
-		switch {
-		case c == '>':
-			h.close()
-		case space(c):
-		case c == '/':
-			h.state = htmlSpace
-		case c == '=' && h.state == htmlAfter:
-			h.state, h.value = htmlEquals, ""
-		default:
-			h.state, h.attr = htmlAttr, string(rune(c))
+	case htmlSpace:
+		if c == '>' {
+			h.state = htmlText
+		} else if c != '/' && !space(c) {
+			h.state = htmlOver
 		}
-	case htmlAttr:
-		switch {
-		case c == '>':
-			h.close()
-		case space(c):
-			h.state = htmlAfter
-		case c == '/':
-			h.state = htmlSpace
-		case c == '=':
-			h.state, h.value = htmlEquals, ""
-		default:
-			h.attr = keep(h.attr, c)
+	case htmlMaybe:
+		if c == '>' {
+			h.state = htmlOver
+		} else if paragraph {
+			h.state = htmlText
 		}
-	case htmlEquals:
-		switch {
-		case c == '>':
-			h.close()
-		case space(c):
-		case c == '"':
-			h.state = htmlDouble
-		case c == '\'':
-			h.state = htmlSingle
-		default:
-			h.state, h.value = htmlBare, string(rune(c))
-		}
-	case htmlDouble, htmlSingle:
-		if c == '"' && h.state == htmlDouble || c == '\'' && h.state == htmlSingle {
-			h.state = htmlSpace
-		} else {
-			h.value = keep(h.value, c)
-		}
-	case htmlBare:
-		switch {
-		case c == '>':
-			h.close()
-		case space(c):
-			h.state = htmlSpace
-		default:
-			h.value = keep(h.value, c)
-		}
-	}
-}
-
-func (h *htmlScan) close() {
-	h.state = htmlText
-	switch {
-	case h.raw != "":
-		if h.tag == "/"+h.raw {
-			h.raw = ""
-		}
-	case h.tag == "style" || h.tag == "script":
-		h.raw = h.tag
 	}
 }
 
 func (h *htmlScan) inside() bool {
-	if h.raw != "" {
-		return true
-	}
 	switch h.state {
 	case htmlText, htmlOpen:
 		return false
-	case htmlTag:
-		// <mailto:...> is a link too.
-		return !contact(h.tag)
-	case htmlDouble, htmlSingle, htmlBare:
-		return h.tag != "a" || h.attr != "href" || !contact(h.value)
+	case htmlName:
+		// A mail address may come in <mailto:...>.
+		return h.name != "mailto:"
 	}
 	return true
 }
 
-// contact reports the start of a link that opens a mail, a call or a text.
-// Only that: more markup in it would mean that a client reads it otherwise.
-func contact(link string) bool {
-	for _, scheme := range []string{"mailto:", "tel:", "sms:"} {
-		if rest, ok := strings.CutPrefix(link, scheme); ok {
-			return !strings.ContainsAny(rest, "<>\"'`/\\&") && !strings.ContainsFunc(rest, func(r rune) bool { return r <= ' ' })
-		}
+// autolink reports the inside of <...> that is an address and not a tag.
+func autolink(s string) bool {
+	if strings.ContainsAny(s, "<\"'`\\&") {
+		return false
 	}
-	return false
+	s = strings.TrimPrefix(s, "mailto:")
+	return strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || strings.Contains(s, "@") && !strings.ContainsAny(s, "/=")
 }
