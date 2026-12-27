@@ -329,6 +329,22 @@ func TestNoPlaceInARequestIsMissed(t *testing.T) {
 	}
 }
 
+// A contact may be called like a provider: routing must not change.
+func TestSettingsStay(t *testing.T) {
+	srv, bodies := provider(t, func(string) []string { return []string{`{}`} })
+	s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), NoNote: true, Detectors: []afprivacy.Detector{afprivacy.KnownNames("Google Cloud", "Fireworks", "Hightower")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const head = `{"provider":{"only":["google","fireworks"],"data_collection":"deny"},"reasoning":{"effort":"hightower"},"messages":[{"role":"assistant","reasoning":"`
+	if _, err := post(t, s, srv.URL, head+`ask Fireworks"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if sent := (*bodies)[0]; !strings.HasPrefix(sent, head+"ask Person_") {
+		t.Error(sent)
+	}
+}
+
 // Other events come between the pieces of a text.
 func TestEventsBetweenThePieces(t *testing.T) {
 	for name, make := range map[string]func(tok string) []string{

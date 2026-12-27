@@ -46,6 +46,10 @@ func fixedAt(key string, parent *node) bool {
 	return fixed[key]
 }
 
+// settings are the parts of a request that configure it and hold no text.
+var settings = map[string]bool{"provider": true, "models": true, "reasoning": true, "thinking": true, "modalities": true, "stream_options": true,
+	"tool_choice": true, "include": true, "usage": true, "cache_control": true, "audio": true}
+
 var media = map[string]bool{"image_url": true, "file_url": true, "file_uri": true, "file_id": true, "input_audio": true}
 
 // slot is a string of a request to redact.
@@ -110,8 +114,11 @@ func (w *walker) walk(n *node, key string, parent *node) {
 		if n.text("type") == "document" {
 			w.docs = append(w.docs, nil)
 		}
+		request := parent == nil && (n.get("messages") != nil || n.get("input") != nil)
 		for i, k := range n.keys {
-			w.member(n, k.str, n.vals[i])
+			if !request || !settings[k.str] {
+				w.member(n, k.str, n.vals[i])
+			}
 		}
 		if n.text("role") == "assistant" {
 			w.from(start, func(sl *slot) { sl.answer = true })
