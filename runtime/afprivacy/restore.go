@@ -173,13 +173,13 @@ func (r *restorer) plainEscapes(text string) string {
 		n := escapeLen(text[i:])
 		if n == 6 {
 			c, err := strconv.ParseUint(text[i+2:i+6], 16, 16)
-			if err != nil {
+			if err != nil && r.mode == modeJSON {
 				// No escape, unless another text goes on with it.
 				b.WriteString(text[last:i])
 				r.pre.skip(text[last:i])
 				r.pre.replace(`\`, "")
 				last, n = i+1, 1
-			} else if c < utf8.RuneSelf && (alnum(byte(c)) || c == '_') {
+			} else if err == nil && c < utf8.RuneSelf && (alnum(byte(c)) || c == '_') {
 				b.WriteString(text[last:i])
 				r.pre.skip(text[last:i])
 				b.WriteByte(byte(c))

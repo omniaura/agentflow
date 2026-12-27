@@ -983,6 +983,16 @@ func TestValueFoundAfterTheSignedCheck(t *testing.T) {
 	}
 }
 
+// Arguments that aren't quite JSON keep every byte: the host may repair them.
+func TestBrokenEscapesInArguments(t *testing.T) {
+	s := newSession(t)
+	tok := redact(t, s, "maria@mail.test")
+	r := s.restorer(modeArgs, RestoreArgs)
+	if out := r.push(`{"path":"C:\users\new","to":"`+tok+`"}`) + r.flush(); out != `{"path":"C:\users\new","to":"maria@mail.test"}` {
+		t.Error(out)
+	}
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

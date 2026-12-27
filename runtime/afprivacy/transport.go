@@ -553,7 +553,9 @@ func index(n *node) string {
 	return digits(n.get("index"))
 }
 
-// digits is n, or "0" if it isn't a whole number.
+// digits is n as a whole number, or "0" if it isn't a number. One that isn't
+// whole, or is too large, is a place after all others: no client can say
+// where it is, and what comes after it ends the stream.
 func digits(n *node) string {
 	if n == nil {
 		return "0"
