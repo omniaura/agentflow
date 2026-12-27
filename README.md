@@ -901,12 +901,12 @@ If the answers are still rejected at `.maxturns`, `Run` returns an error that wr
 When the shape is not known until run time, because another agent or a script names the fields it wants back, use `runtime/afoutput`:
 
 ```go
-contract, err := afoutput.Parse(schemaFromCaller) // refuses a schema no answer could meet
+contract, err := afoutput.Parse(schemaFromCaller) // refuses $ref, misspelled types and unbounded schemas
 // Send contract.Instructions() with the question, at the caller's own trust level.
 out, err := contract.Decode(answer) // the JSON object that matches, or why none does
 ```
 
-`Decode` calls no model. It finds the object on its own, in a code fence or inside prose, checks it against the schema and returns it unchanged. The root must be an object, and references must be written inline.
+`Decode` calls no model. It finds the object on its own, in a code fence or inside prose, checks it against the schema and returns the checked value, with numbers as written. The root must be an object, and references must be written inline.
 
 With `.serve POST /triage`, the agent is also an HTTP endpoint:
 

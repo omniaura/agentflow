@@ -18,7 +18,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"reflect"
+	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
 )
@@ -50,7 +54,9 @@ type Contract struct {
 // Parse checks a caller's schema. The root must be an object with at least one
 // property, so the answer has named fields. References are refused: a few
 // nested ones expand to an unbounded amount of validation work, and a schema
-// written out in full is what a model reads best.
+// written out in full is what a model reads best. Parse does not prove that some
+// answer could satisfy the schema. Numeric bounds are float64, so a bound past
+// 2^53 is rounded.
 func Parse(schema []byte) (*Contract, error) {
 	var compact bytes.Buffer
 	if err := json.Compact(&compact, schema); err != nil {
@@ -59,22 +65,21 @@ func Parse(schema []byte) (*Contract, error) {
 	if compact.Len() > MaxSchemaBytes {
 		return nil, &SchemaError{fmt.Sprintf("is too large; keep it under %d KB", MaxSchemaBytes/1024)}
 	}
-	var root map[string]any
-	if json.Unmarshal(compact.Bytes(), &root) != nil || root == nil {
+	if compact.Bytes()[0] != '{' {
 		return nil, &SchemaError{`must be a JSON Schema object, e.g. {"type":"object","required":["title"],"properties":{"title":{"type":"string"}}}`}
-	}
-	if root["type"] != "object" {
-		return nil, &SchemaError{`must have "type":"object" at its root; put a list or a single value in a named property`}
-	}
-	if props, _ := root["properties"].(map[string]any); len(props) == 0 {
-		return nil, &SchemaError{`must name at least one field under "properties"`}
-	}
-	if err := checkSchema(root, 1); err != nil {
-		return nil, err
 	}
 	var parsed jsonschema.Schema
 	if err := json.Unmarshal(compact.Bytes(), &parsed); err != nil {
 		return nil, &SchemaError{"is not a JSON Schema: " + err.Error()}
+	}
+	if parsed.Type != "object" {
+		return nil, &SchemaError{`must have "type":"object" at its root; put a list or a single value in a named property`}
+	}
+	if len(parsed.Properties) == 0 {
+		return nil, &SchemaError{`must name at least one field under "properties"`}
+	}
+	if err := checkSchema(&parsed, 1); err != nil {
+		return nil, err
 	}
 	resolved, err := parsed.Resolve(nil)
 	if err != nil {
@@ -88,58 +93,46 @@ func Parse(schema []byte) (*Contract, error) {
 	return &Contract{resolved: resolved, schema: compact.Bytes()}, nil
 }
 
-var schemaTypes = []any{"string", "number", "integer", "boolean", "object", "array", "null"}
+var schemaTypes = []string{"string", "number", "integer", "boolean", "object", "array", "null"}
 
-// checkSchema refuses, anywhere in the schema, what the validator would accept
-// but no answer could sensibly meet: references, excessive nesting, and a
-// misspelled type, which would otherwise fail only after an agent had answered.
-func checkSchema(schema map[string]any, depth int) error {
+// checkSchema refuses, anywhere in the schema, references, excessive nesting
+// and a misspelled type, which would otherwise fail only after an agent had
+// answered. It walks the schema as the validator parsed it, not the JSON, so
+// a repeated or oddly cased keyword cannot hide anything from it.
+func checkSchema(schema *jsonschema.Schema, depth int) error {
 	if depth > maxSchemaDepth {
 		return &SchemaError{fmt.Sprintf("nests too deeply; keep it within %d levels", maxSchemaDepth)}
 	}
-	for key, value := range schema {
-		switch key {
-		case "$ref", "$dynamicRef", "$recursiveRef":
-			return &SchemaError{"may not use " + key + "; write the definition inline"}
-		case "enum", "const", "default", "examples":
-			// Data, not schemas.
-		case "type":
-			names, isList := value.([]any)
-			if !isList {
-				names = []any{value}
-			}
-			for _, name := range names {
-				if !slices.Contains(schemaTypes, name) {
-					return &SchemaError{fmt.Sprintf("has an unknown type %v; use string, number, integer, boolean, object, array or null", name)}
-				}
-			}
-		case "properties", "patternProperties", "dependentSchemas", "$defs", "definitions":
-			// Names mapped to schemas: a field may be called "type".
-			named, _ := value.(map[string]any)
-			for _, sub := range named {
-				if err := checkSubschemas(sub, depth); err != nil {
-					return err
-				}
-			}
-		default:
-			if err := checkSubschemas(value, depth); err != nil {
-				return err
-			}
+	if schema.Ref != "" || schema.DynamicRef != "" {
+		return &SchemaError{"may not use $ref or $dynamicRef; write the definition inline"}
+	}
+	types := schema.Types
+	if schema.Type != "" {
+		types = append(slices.Clone(types), schema.Type)
+	}
+	for _, name := range types {
+		if !slices.Contains(schemaTypes, name) {
+			return &SchemaError{fmt.Sprintf("has an unknown type %q; use string, number, integer, boolean, object, array or null", name)}
 		}
 	}
-	return nil
-}
-
-func checkSubschemas(value any, depth int) error {
-	switch v := value.(type) {
-	case map[string]any:
-		return checkSchema(v, depth+1)
-	case []any:
-		for _, item := range v {
-			if sub, ok := item.(map[string]any); ok {
-				if err := checkSchema(sub, depth+1); err != nil {
-					return err
-				}
+	// Every field that holds subschemas, by type, so a keyword the library
+	// adds later is covered too.
+	for _, field := range reflect.ValueOf(schema).Elem().Fields() {
+		var subs []*jsonschema.Schema
+		switch v := field.Interface().(type) {
+		case *jsonschema.Schema:
+			subs = []*jsonschema.Schema{v}
+		case []*jsonschema.Schema:
+			subs = v
+		case map[string]*jsonschema.Schema:
+			subs = slices.Collect(maps.Values(v))
+		}
+		for _, sub := range subs {
+			if sub == nil {
+				continue
+			}
+			if err := checkSchema(sub, depth+1); err != nil {
+				return err
 			}
 		}
 	}
@@ -160,7 +153,7 @@ func (c *Contract) Instructions() string {
 }
 
 // Decode returns the JSON object in answer that satisfies the contract,
-// compacted. It accepts the object on its own, in a code fence, or with prose
+// compacted, with its numbers as written. It accepts the object on its own, in a code fence, or with prose
 // around it. When several objects match, the last one wins: a model that
 // restates its answer puts the final form last. Any other answer is a
 // *MismatchError.
@@ -182,46 +175,74 @@ func (c *Contract) Decode(answer string) (json.RawMessage, error) {
 }
 
 func (c *Contract) match(text string) (json.RawMessage, error) {
+	// Numbers stay as written, so what is checked is exactly what is returned.
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber()
 	var instance map[string]any
-	if json.Unmarshal([]byte(text), &instance) != nil || instance == nil {
+	if dec.Decode(&instance) != nil || instance == nil {
 		return nil, &MismatchError{"the answer holds no JSON object"}
+	}
+	if hasHugeExponent(instance) {
+		return nil, &MismatchError{"the answer does not match output_schema: a number is out of range"}
 	}
 	if err := c.resolved.Validate(instance); err != nil {
 		return nil, &MismatchError{"the answer does not match output_schema: " + err.Error()}
 	}
-	// The source text is kept, not re-encoded, so a large integer keeps
-	// every digit.
+	// The checked value is encoded, not the source text: a repeated field in
+	// the text would carry a value nothing checked.
 	var out bytes.Buffer
-	if err := json.Compact(&out, []byte(text)); err != nil {
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(instance); err != nil {
 		return nil, &MismatchError{"the answer holds no JSON object"}
 	}
-	return out.Bytes(), nil
+	return bytes.TrimSpace(out.Bytes()), nil
 }
+
+// hugeExponent matches a number no float64 can hold, or that is zero in one.
+var hugeExponent = regexp.MustCompile(`[eE][+-]?0*[1-9][0-9]{3}`)
+
+// hasHugeExponent finds a number that is a few bytes to write and megabytes
+// to compare exactly, such as 1e999999.
+func hasHugeExponent(value any) bool {
+	switch v := value.(type) {
+	case json.Number:
+		return hugeExponent.MatchString(v.String())
+	case map[string]any:
+		for _, item := range v {
+			if hasHugeExponent(item) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(v, hasHugeExponent)
+	}
+	return false
+}
+
+// scanFactor bounds the bytes candidates may read, as a multiple of the
+// answer's length. Brackets that never pair up are rescanned from each opening
+// one, which is quadratic without a limit.
+const scanFactor = 64
 
 // candidates lists the JSON objects written at the top level of text, last
 // first. Brackets inside a JSON string do not count, and an object nested in
 // another is part of it, not a candidate of its own.
 func candidates(text string) []string {
 	var found []string
-	unclosed := 0
-	for i := 0; i < len(text) && unclosed <= maxUnclosed; {
+	budget := scanFactor * len(text)
+	for i := 0; i < len(text) && budget > 0; {
 		if text[i] != '{' && text[i] != '[' {
 			i++
 			continue
 		}
 		end, closed := balancedEnd(text, i)
-		if !closed {
-			if end == len(text) {
-				unclosed++
-			}
-			i++
-			continue
-		}
+		budget -= end - i + 1
 		// A balanced span that is not JSON (a markdown link, a {placeholder})
 		// is stepped into, since JSON may follow inside it.
-		if span := text[i : end+1]; json.Valid([]byte(span)) {
-			if span[0] == '{' {
-				found = append(found, span)
+		if closed && json.Valid([]byte(text[i:end+1])) {
+			if text[i] == '{' {
+				found = append(found, text[i:end+1])
 			}
 			i = end + 1
 			continue
@@ -231,10 +252,6 @@ func candidates(text string) []string {
 	slices.Reverse(found)
 	return found
 }
-
-// maxUnclosed bounds how many brackets that never close are chased to the end
-// of the text, so a hostile answer costs a bounded scan.
-const maxUnclosed = 256
 
 // balancedEnd returns the index of the bracket closing the one at start.
 // closed is false when it never closes (end is then len(text)) or meets the
