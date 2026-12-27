@@ -939,6 +939,31 @@ func TestJSONInJSON(t *testing.T) {
 	}
 }
 
+// What follows a value is the next value, not the name of its placeholder.
+func TestValuesThatTouch(t *testing.T) {
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Maria Lopez")} })
+	for _, text := range []string{"Maria+1 415 555 0123", "Maria/maria@mail.test"} {
+		out := redact(t, s, text)
+		for _, size := range []int{len(out), 1} {
+			r := s.restorer(modeText, RestoreArgs)
+			var b strings.Builder
+			for i := 0; i < len(out); i += size {
+				b.WriteString(r.push(out[i:min(len(out), i+size)]))
+			}
+			b.WriteString(r.flush())
+			if b.String() != text {
+				t.Errorf("%q came back as %q through %q", text, b.String(), out)
+			}
+		}
+	}
+	// Glued to a word it would not be hidden again.
+	name := redact(t, s, "Maria")
+	mail := redact(t, s, "maria@mail.test")
+	if out := s.Restore(name + mail); strings.HasPrefix(out, "Maria") {
+		t.Error(out)
+	}
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

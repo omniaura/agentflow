@@ -405,7 +405,39 @@ func (r *restorer) stands(text string, start, end int, value string, final bool)
 		// What follows is not clear yet.
 		return false, true
 	}
+	if next, wait := r.nextValue(rest, final); wait {
+		return false, true
+	} else if next != "" {
+		rest = next
+	}
 	return bounded(before+value+rest[:min(len(rest), lookahead)], len(before), len(before)+len(value)), false
+}
+
+// nextValue is the value whose placeholder text starts with, or "": what
+// follows a value is that value, and not the name of its placeholder.
+func (r *restorer) nextValue(text string, final bool) (value string, wait bool) {
+	if text == "" {
+		return "", false
+	}
+	kind, code, st := r.s.match(text, 0)
+	if st != matchFull {
+		return "", st == matchPartial && !final
+	}
+	end := code
+	for end < len(text) && end-code < codeLen && digit(text[end]) {
+		end++
+	}
+	if end-code < codeLen {
+		return "", end == len(text) && !final
+	}
+	r.s.mu.Lock()
+	e, ok := r.s.byToken[strings.ToLower(string(kind)+"_"+text[code:end])]
+	r.s.mu.Unlock()
+	if !ok || e.kind == literal {
+		return e.value, false
+	}
+	value, _, wait = r.form(e, text, end, final)
+	return value, wait
 }
 
 // resolve is what a placeholder becomes.
