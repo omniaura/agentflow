@@ -19,6 +19,11 @@ import (
 // not sent.
 var ErrUnsupported = errors.New("afprivacy: the request is not a chat completions, responses, messages or embeddings request")
 
+// ErrOrder ends a stream whose texts of one reply don't come one after another.
+// No provider is known to send that. Put together, such texts could make an
+// address that no single one shows.
+var ErrOrder = errors.New("afprivacy: the texts of the streamed reply are out of order")
+
 // Middleware does what Wrap does for code that calls a provider SDK: pass it
 // to option.WithMiddleware of the OpenAI or Anthropic Go SDK. It reads the
 // Chat Completions, Responses, Messages and Embeddings formats, streamed or
@@ -169,6 +174,8 @@ type channel struct {
 	// comes after it. A text that was cut off has none.
 	signature func() string
 	raw, out  strings.Builder
+	// rest is what the end of the text held back.
+	rest string
 	// tail makes the event that carries text held back at the end.
 	tail func(text string) *node
 }
@@ -181,12 +188,12 @@ func (c *channel) add(text string) string {
 }
 
 func (c *channel) close() string {
-	rest := c.flush()
-	c.out.WriteString(rest)
+	c.rest = c.flush()
+	c.out.WriteString(c.rest)
 	if c.signature != nil {
 		c.s.remember(signedText{c.signature(), c.out.String()}, c.raw.String())
 	}
-	return rest
+	return c.rest
 }
 
 // piece is a channel's text in one event.
@@ -199,8 +206,10 @@ type piece struct {
 	signed string
 	// event is the name of the event that tail makes, if it isn't this one's.
 	event string
-	// reply means text of the reply, which may come in more than one block.
-	reply bool
+	// reply, when set, is the reply in exchange.replies that the text belongs
+	// to. It may come in more than one text, of which place gives the order.
+	reply string
+	place []int
 	tail  func(string) *node
 }
 
@@ -257,7 +266,12 @@ func (b *sseBody) next() {
 			b.end()
 			b.write(other, strings.Join(data, "\n"))
 		} else {
-			for _, e := range b.x.event(event, n) {
+			before, err := b.x.event(event, n)
+			if err != nil {
+				b.x.open, b.err = nil, err
+				return
+			}
+			for _, e := range before {
 				b.write(eventLine(e.name), e.n.String())
 			}
 			b.write(other, n.String())
@@ -318,69 +332,171 @@ func (x *exchange) closeOpen(pick func(*channel) bool) []namedEvent {
 	return out
 }
 
-// repeats finds the texts in an event that the stream may have sent already.
+// replyText is a streamed reply: where its text stands, and which of its texts
+// came last.
+type replyText struct {
+	scan  addressScan
+	id    string
+	place []int
+}
+
+// follow moves the reply called name on to the text id, and returns the
+// channel of the text before it, if that is still open. The texts of a reply
+// must come in order, one after another, as a client may show them as one.
+func (x *exchange) follow(name, id string, place []int) (*replyText, *channel, error) {
+	t := x.replies[name]
+	if t == nil {
+		t = &replyText{id: id, place: place}
+		x.replies[name] = t
+	}
+	if t.id == id {
+		return t, nil, nil
+	}
+	if x.texts[id] != nil || slices.Compare(place, t.place) < 0 {
+		return nil, nil, ErrOrder
+	}
+	last := t.id
+	t.id, t.place = id, place
+	if i := slices.IndexFunc(x.open, func(c *channel) bool { return c.id == last }); i >= 0 {
+		return t, x.open[i], nil
+	}
+	return t, nil, nil
+}
+
+// replyName is the name of the only reply of a Messages or Responses stream.
+const replyName = "reply"
+
+// partText returns the text of a part of a Responses reply, and the prefix of
+// the events about it.
+func partText(part *node) (text *node, prefix string) {
+	switch part.text("type") {
+	case "output_text", "response.output_text.done":
+		text, prefix = part.get("text"), "response.output_text"
+	case "refusal", "response.refusal.done":
+		text, prefix = part.get("refusal"), "response.refusal"
+	}
+	if text == nil || text.kind != '"' || text.str == "" {
+		return nil, ""
+	}
+	return text, prefix
+}
+
+// repeats finds the texts in an event that the stream may have sent already,
+// other than those in skip.
 // A repeat must read the same, and only its place says which text it is. A
 // text that is new goes on where the last one ended. An event with the whole
 // reply isn't one of these: its texts come in order.
-func (x *exchange) repeats(n *node) {
+func (x *exchange) repeats(n *node, skip map[*node]bool) (before []namedEvent, err error) {
 	x.repeated = map[*node]*channel{}
-	const text = "response.output_text"
-	add := func(part *node, id string) {
-		t := part.get("text")
-		if typ := part.text("type"); t == nil || t.kind != '"' || typ != "output_text" && typ != "response.output_text.done" {
-			return
+	added := strings.HasSuffix(n.text("type"), ".added")
+	add := func(part, place *node) error {
+		t, prefix := partText(part)
+		if t == nil || skip[t] {
+			return nil
 		}
+		m := modeText
+		if prefix == "response.output_text" {
+			m = x.textMode()
+		}
+		id := responsesID(place, prefix)
 		c := x.texts[id]
-		if c == nil {
-			c = &channel{restorer: x.restorer(x.textMode(), RestoreArgs), id: id, scope: strings.TrimPrefix(id, text+"/")}
-			c.image = &x.reply
+		switch {
+		case c == nil:
+			reply, last, err := x.follow(replyName, id, x.responsesPlace(place))
+			if err != nil {
+				return err
+			}
+			if last != nil {
+				before = append(before, x.closeOpen(func(c *channel) bool { return c == last })...)
+			}
+			c = &channel{restorer: x.restorer(m, RestoreArgs), id: id, scope: responsesScope(place)}
+			c.image = &reply.scan
 			c.add(t.str)
 			c.close()
 			x.texts[id] = c
-		} else if c.raw.String() != t.str {
-			// It isn't clear what this is, so it gets no values.
-			c = &channel{restorer: x.restorer(x.textMode(), RestoreArgs)}
-			c.image.html.state, c.image.valued, c.image.images = htmlOver, true, true
+		case c.raw.String() == t.str:
+		case added:
+			// It would stand before what came already.
+			return ErrOrder
+		default:
+			// It isn't clear what this is, so it gets no values, and neither
+			// does what comes after it.
+			c = &channel{restorer: x.restorer(m, RestoreArgs)}
+			c.image.unclear()
 			c.add(t.str)
 			c.close()
+			if reply := x.replies[replyName]; reply != nil {
+				reply.scan.unclear()
+			}
 		}
 		x.repeated[t] = c
+		return nil
 	}
 	switch n.text("type") {
-	case text + ".done":
-		add(n, responsesID(n, text))
+	case "response.output_text.done", "response.refusal.done":
+		err = add(n, n)
 	case "response.content_part.added", "response.content_part.done":
-		add(n.get("part"), responsesID(n, text))
+		err = add(n.get("part"), n)
 	case "response.output_item.added", "response.output_item.done":
-		item := n.get("item")
-		content := item.get("content")
+		content := n.get("item").get("content")
 		if content == nil {
-			return
+			break
 		}
 		for i, part := range content.vals {
-			add(part, responsesID(contentPlace(n, i), text))
+			if err = add(part, contentPlace(n, i)); err != nil {
+				break
+			}
 		}
 	}
+	return before, err
 }
 
 // event restores one event in place and returns the events to send before
 // it: the held-back ends of texts that are over.
-func (x *exchange) event(name string, n *node) []namedEvent {
+func (x *exchange) event(name string, n *node) ([]namedEvent, error) {
+	var before []namedEvent
+	if n.text("type") == "content_block_start" {
+		// A new block, even where one was before.
+		at := index(n)
+		before = x.closeOpen(func(c *channel) bool { return c.scope == at })
+		delete(x.signatures, at)
+		for _, k := range blockTexts {
+			delete(x.texts, at+"."+k)
+		}
+	}
 	pieces, ends := x.pieces(n)
 	now, skip := map[string]bool{}, map[*node]bool{}
 	for _, p := range pieces {
 		now[p.id], skip[p.n] = true, true
 	}
-	before := x.closeOpen(func(c *channel) bool { return !now[c.id] && ends(c.scope) })
+	before = append(before, x.closeOpen(func(c *channel) bool { return !now[c.id] && ends(c.scope) })...)
+	shown := map[*channel]*node{} // the last piece of each text in this event
 	for _, p := range pieces {
+		var reply *replyText
+		if p.reply != "" {
+			var last *channel
+			var err error
+			if reply, last, err = x.follow(p.reply, p.id, p.place); err != nil {
+				return nil, err
+			}
+			if last != nil {
+				// The text before this one is over.
+				rest := x.closeOpen(func(c *channel) bool { return c == last })
+				if at := shown[last]; at == nil {
+					before = append(before, rest...)
+				} else if len(rest) > 0 {
+					at.setStr(at.str + last.rest)
+				}
+			}
+		}
 		c := x.texts[p.id]
 		if c == nil {
 			c = &channel{restorer: x.restorer(p.mode, x.s.action(p.tool)), id: p.id, scope: p.scope}
 			if p.signed != "" {
 				c.signature = func() string { return x.signatures[p.signed] }
 			}
-			if p.reply {
-				c.image = &x.reply
+			if reply != nil {
+				c.image = &reply.scan
 			}
 			x.texts[p.id] = c
 		}
@@ -392,6 +508,7 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 		}
 		c.tail, c.event = p.tail, cmp.Or(p.event, name)
 		p.n.setStr(c.add(p.n.str))
+		shown[c] = p.n
 		if ends(p.scope) {
 			p.n.setStr(p.n.str + c.close())
 			x.open = slices.DeleteFunc(x.open, func(o *channel) bool { return o == c })
@@ -399,10 +516,14 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 	}
 	x.annotations(n)
 	if name != "error" && n.text("type") != "error" {
-		x.repeats(n)
+		ended, err := x.repeats(n, skip)
+		if err != nil {
+			return nil, err
+		}
+		before = append(before, ended...)
 		x.restore(n, "", nil, skip, &addressScan{})
 	}
-	return before
+	return before, nil
 }
 
 // annotations moves the ranges of annotations that follow streamed text.
@@ -424,10 +545,47 @@ func (x *exchange) annotations(n *node) {
 }
 
 func index(n *node) string {
-	if v := n.get("index"); v != nil {
-		return v.raw
+	return digits(n.get("index"))
+}
+
+// digits is n as it was written, or "0" if it isn't a number.
+func digits(n *node) string {
+	if n == nil {
+		return "0"
 	}
-	return "0"
+	if _, err := strconv.Atoi(n.raw); n.kind != 0 || err != nil {
+		return "0"
+	}
+	return n.raw
+}
+
+// places are numbers that give the order of a reply's texts.
+func places(numbers ...string) []int {
+	out := make([]int, len(numbers))
+	for i, n := range numbers {
+		out[i], _ = strconv.Atoi(n)
+	}
+	return out
+}
+
+// responsesPlace is where the text of an event stands in the reply. Not all
+// providers say which item it is by number.
+func (x *exchange) responsesPlace(n *node) []int {
+	id, item := n.text("item_id"), len(x.items)
+	if v := n.get("output_index"); v != nil {
+		item = places(digits(v))[0]
+	} else if at, ok := x.items[id]; ok {
+		item = at
+	}
+	x.items[id] = item
+	return []int{item, places(digits(n.get("content_index")))[0]}
+}
+
+// sign adds to a signature, which can come in pieces.
+func (x *exchange) sign(at, signature string) {
+	if x.signatures[at] != signature {
+		x.signatures[at] += signature
+	}
 }
 
 // responsesID is the place of a text: its item, and its index there. Not all
@@ -437,15 +595,12 @@ func responsesID(n *node, prefix string) string { return prefix + "/" + response
 func responsesScope(n *node) string {
 	id := n.text("item_id")
 	if v := n.get("output_index"); id == "" && v != nil {
-		id = v.raw
+		id = digits(v)
 	}
 	if v := n.get("summary_index"); v != nil {
-		return id + "/summary/" + v.raw
+		return id + "/summary/" + digits(v)
 	}
-	if v := n.get("content_index"); v != nil {
-		return id + "/" + v.raw
-	}
-	return id + "/0"
+	return id + "/" + digits(n.get("content_index"))
 }
 
 // noScope and allScopes say which texts an event ends.
@@ -502,7 +657,9 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool) {
 		p := piece{n: n.get("delta"), id: responsesID(n, prefix), scope: responsesScope(n), mode: modeText}
 		switch {
 		case prefix == "response.output_text":
-			p.mode, p.reply = x.textMode(), true
+			p.mode, p.reply, p.place = x.textMode(), replyName, x.responsesPlace(n)
+		case prefix == "response.refusal":
+			p.reply, p.place = replyName, x.responsesPlace(n)
 		case strings.Contains(prefix, "arguments"):
 			p.mode, p.tool = modeArgs, x.tools[n.text("item_id")]
 		case strings.Contains(prefix, "tool_call_input"):
@@ -520,14 +677,17 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool) {
 	return nil, noScope
 }
 
+// blockTexts are the texts that a content block can have.
+var blockTexts = []string{"text", "thinking", "partial_json"}
+
 // blockPieces finds the partial texts in from: a delta of a content block in the
 // Messages API, or the start of a block, which can hold text already.
 func (x *exchange) blockPieces(n, from *node) (out []piece) {
 	at := index(n)
 	if v := from.text("signature"); v != "" {
-		x.signatures[at] = v
+		x.sign(at, v)
 	}
-	for _, k := range []string{"text", "thinking", "partial_json"} {
+	for _, k := range blockTexts {
 		v := from.get(k)
 		if v == nil || v.kind != '"' || v.str == "" {
 			continue
@@ -536,7 +696,7 @@ func (x *exchange) blockPieces(n, from *node) (out []piece) {
 		typ := k + "_delta"
 		switch k {
 		case "text":
-			p.mode, p.reply = x.textMode(), true
+			p.mode, p.reply, p.place = x.textMode(), replyName, places(at)
 		case "thinking":
 			p.signed = at
 		case "partial_json":
@@ -559,16 +719,15 @@ func (x *exchange) blockPieces(n, from *node) (out []piece) {
 // partPieces finds the text that a part of an item in the Responses API starts
 // with, which is at place.
 func (x *exchange) partPieces(n, part, place *node) []piece {
-	v := part.get("text")
-	if part.text("type") != "output_text" || v == nil || v.kind != '"' || v.str == "" {
-		return nil
-	}
-	const text = "response.output_text"
-	if x.texts[responsesID(place, text)] != nil {
+	v, text := partText(part)
+	if v == nil || x.texts[responsesID(place, text)] != nil {
 		// The item and then its part can both say what it starts with.
 		return nil
 	}
-	p := piece{n: v, id: responsesID(place, text), scope: responsesScope(place), mode: x.textMode(), reply: true, event: text + ".delta"}
+	p := piece{n: v, id: responsesID(place, text), scope: responsesScope(place), reply: replyName, place: x.responsesPlace(place), event: text + ".delta"}
+	if text == "response.output_text" {
+		p.mode = x.textMode()
+	}
 	p.tail = func(rest string) *node {
 		e := &node{kind: '{'}
 		e.put("type", stringNode(text+".delta"))
@@ -629,20 +788,30 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 			out = append(out, p)
 		}
 		for _, k := range []string{"content", "reasoning", "reasoning_content", "refusal"} {
-			m := modeText
-			if k == "content" {
-				m = x.textMode()
+			p := piece{n: delta.get(k), id: k, mode: modeText}
+			switch k {
+			case "content":
+				p.mode, p.reply, p.place = x.textMode(), scope, []int{0}
+			case "refusal":
+				p.reply, p.place = scope, []int{1}
 			}
-			add(piece{n: delta.get(k), id: k, mode: m, tail: tail(func(d *node, rest string) { d.put(k, stringNode(rest)) })})
+			p.tail = tail(func(d *node, rest string) { d.put(k, stringNode(rest)) })
+			add(p)
 		}
 		if details := delta.get("reasoning_details"); details != nil {
 			for i, r := range details.vals {
 				at := index(r)
 				if r.get("index") == nil {
-					at = fmt.Sprint(i)
+					place := fmt.Sprintf("%s.%d", scope, i)
+					at = fmt.Sprintf("%d#%d", i, x.restarts[place])
+					if x.signatures[scope+".details."+at] != "" && r.text("text")+r.text("summary") != "" {
+						// The signature ended the text that was here.
+						x.restarts[place]++
+						at = fmt.Sprintf("%d#%d", i, x.restarts[place])
+					}
 				}
 				if v := r.text("signature"); v != "" {
-					x.signatures[scope+".details."+at] = v
+					x.sign(scope+".details."+at, v)
 				}
 				for _, k := range []string{"text", "summary"} {
 					base := r.clone()

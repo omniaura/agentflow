@@ -3,6 +3,7 @@ package afprivacy
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -96,6 +97,8 @@ type restorer struct {
 	// before is the end of the text so far.
 	before string
 	escape jsonEscapes
+	// nested is the end of the decoded JSON strings so far.
+	nested string
 	// off maps positions in the text with its blocks worked out to those in
 	// the restored one, and pre those in the model's text to the former.
 	off, pre offsets
@@ -453,6 +456,10 @@ func escapeJSON(s string) string {
 	return out[1 : len(out)-1]
 }
 
+// escapedMarkup is an escape, in text that is JSON already decoded, of a
+// character that markup is made of.
+var escapedMarkup = regexp.MustCompile(`\\(?:/|u00[0-7][0-9a-fA-F])`)
+
 func (r *restorer) remember(text string) {
 	r.before += text
 	r.before = r.before[max(0, len(r.before)-16):]
@@ -461,7 +468,15 @@ func (r *restorer) remember(text string) {
 		r.image.feed(text)
 	case modeJSON:
 		// The client decodes the JSON before it shows the text.
-		r.image.feed(r.escape.decode(text))
+		text = r.escape.decode(text)
+		r.image.feed(text)
+		// A string can hold JSON of its own. The client may decode that too,
+		// and these escapes would hide an address or a tag from the scan.
+		r.nested += text
+		if escapedMarkup.MatchString(r.nested) {
+			r.image.unclear()
+		}
+		r.nested = r.nested[max(0, len(r.nested)-5):]
 	}
 }
 
@@ -534,7 +549,7 @@ func (r *restorer) plain(text string) string {
 	if r.mode != modeJSON {
 		return text[:min(len(text), 2*maxTag)]
 	}
-	var j jsonEscapes
+	j := jsonEscapes{strings: true}
 	return j.decode(text[:min(len(text), 12*maxTag)])
 }
 

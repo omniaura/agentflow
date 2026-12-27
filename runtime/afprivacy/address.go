@@ -39,6 +39,12 @@ type addressScan struct {
 	valued  bool // a value came, or a block's result
 }
 
+// unclear is for text that can't be followed: no value comes after it, and
+// nothing starts that loads by itself.
+func (s *addressScan) unclear() {
+	s.html.state, s.valued, s.images = htmlOver, true, true
+}
+
 type refState byte
 
 const (

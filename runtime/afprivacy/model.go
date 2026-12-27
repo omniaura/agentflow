@@ -224,11 +224,12 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 
 func (x *exchange) response(resp afagent.Response) afagent.Response {
 	m := &resp.Message
-	m.Content, _ = x.whole(m.Content, x.textMode(), RestoreArgs, nil)
-	parts := &addressScan{}
+	// A caller may show the content and then the parts.
+	reply := &addressScan{}
+	m.Content, _ = x.whole(m.Content, x.textMode(), RestoreArgs, reply)
 	m.Parts = slices.Clone(m.Parts)
 	for i := range m.Parts {
-		m.Parts[i].Text, _ = x.whole(m.Parts[i].Text, x.textMode(), RestoreArgs, parts)
+		m.Parts[i].Text, _ = x.whole(m.Parts[i].Text, x.textMode(), RestoreArgs, reply)
 	}
 	m.ToolCalls = slices.Clone(m.ToolCalls)
 	for i := range m.ToolCalls {

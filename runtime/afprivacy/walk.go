@@ -156,14 +156,18 @@ func (w *walker) member(n *node, key string, v *node) {
 	case v.kind == '{' && key == "variables":
 		// A stored prompt's variables: names chosen by the host.
 		for i, k := range v.keys {
-			if strings.HasPrefix(v.vals[i].text("type"), "input_") {
+			item := v.vals[i]
+			if item.kind == '[' && len(item.vals) > 0 {
+				item = item.vals[0]
+			}
+			if strings.HasPrefix(item.text("type"), "input_") {
 				w.walk(v.vals[i], "", v)
 			} else {
 				w.free(v.vals[i], k.str)
 			}
 		}
 	case (media[key] || key == "url") && v.kind == '"' && w.file(v):
-	case media[key]:
+	case media[key], key == "url" && strings.HasPrefix(n.text("type"), "input_"):
 		w.s.opaque()
 	case key == "data" && v.kind == '"':
 		switch n.text("type") {
@@ -511,8 +515,12 @@ type exchange struct {
 	open  []*channel
 	// texts are all channels, to map positions in finished text.
 	texts map[string]*channel
-	// reply is where the text of a streamed reply stands, over all its blocks.
-	reply addressScan
+	// replies are the streamed replies: one, or one for each choice.
+	replies map[string]*replyText
+	// items are the places of a Responses reply's items by their IDs.
+	items map[string]int
+	// restarts counts, for reasoning without an index, the texts at its place.
+	restarts map[string]int
 	// signatures has the signature of each block of a stream.
 	signatures map[string]string
 	// repeated has the texts of an event that the stream has sent already.
@@ -521,7 +529,7 @@ type exchange struct {
 }
 
 func (s *Session) exchange(ctx context.Context) *exchange {
-	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, signatures: map[string]string{}, ctx: ctx}
+	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, signatures: map[string]string{}, replies: map[string]*replyText{}, items: map[string]int{}, restarts: map[string]int{}, ctx: ctx}
 }
 
 func (x *exchange) restorer(m mode, a ToolAction) *restorer {
@@ -624,21 +632,28 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 				out, _ := x.whole(v.str, modeArgs, x.s.action(x.toolName(n)), nil)
 				v.setStr(out)
 			case signed && v.kind == '"' && (k.str == "text" || k.str == "thinking" || k.str == "summary"):
-				var in *addressScan
-				if n.text("type") == "text" {
+				m, in := modeText, (*addressScan)(nil)
+				if typ := n.text("type"); k.str == "text" && typ != "thinking" {
 					in = scan
+					if typ == "text" || typ == "output_text" {
+						m = x.textMode()
+					}
 				}
-				out, _ := x.whole(v.str, modeText, RestoreArgs, in)
+				out, _ := x.whole(v.str, m, RestoreArgs, in)
 				x.s.remember(signedText{n.text("signature"), out}, v.str)
 				v.setStr(out)
-			case v.kind == '"' && (k.str == "text" || k.str == "content"):
+			case v.kind == '"' && (k.str == "text" || k.str == "content" || k.str == "refusal"):
 				if c := x.repeated[v]; c != nil {
 					off = c.position
 					v.setStr(c.out.String())
 					continue
 				}
 				var out string
-				out, off = x.whole(v.str, x.textMode(), RestoreArgs, scan)
+				if k.str == "refusal" {
+					out, _ = x.whole(v.str, modeText, RestoreArgs, scan)
+				} else {
+					out, off = x.whole(v.str, x.textMode(), RestoreArgs, scan)
+				}
 				v.setStr(out)
 			case k.str == "annotations" && v.kind == '[':
 				annotated = v
