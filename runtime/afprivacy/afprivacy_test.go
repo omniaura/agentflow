@@ -62,7 +62,7 @@ func TestRules(t *testing.T) {
 		{"card", "4111 1111 1111 1111 and 378282246310005", []string{"4111 1111 1111 1111", "378282246310005"}, Card},
 		{"mistyped card", "4111 1111 1111 1112, card 4111111111111112, 3742 912345 67890.", []string{"4111 1111 1111 1112", "4111111111111112", "3742 912345 67890"}, Card},
 		{"16 digits that are not a card", "4111111111111112 and 9111 1111 1111 1111", nil, ""},
-		{"toll-free and (+44)", "1-800-123-4567 or (+44) 7700 900123, not +20230215", []string{"1-800-123-4567", "(+44) 7700 900123"}, Phone},
+		{"toll-free and (+44)", "1-800-123-4567 or (+44) 7700 900123 or +(44) 7700 900124, not +20230215", []string{"1-800-123-4567", "(+44) 7700 900123", "+(44) 7700 900124"}, Phone},
 		{"street units", "146 County Rd 86, 94 Ratcliff Drive Southeast, 43 Oak Av", []string{"146 County Rd 86", "94 Ratcliff Drive Southeast", "43 Oak Av"}, Address},
 		{"an address by its label", "She lives at 214 Pachappa Hill", []string{"214 Pachappa Hill"}, Address},
 		{"labelled secrets", `password: hunter2! and "api_key": "Zx9.k2" PIN 4821, CVV is 123, PIN of 9283, password Rainbow@2023.`, []string{"hunter2!", "Zx9.k2", "4821", "123", "9283", "Rainbow@2023"}, Secret},

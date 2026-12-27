@@ -404,7 +404,7 @@ func number(text string, i int) (int, Kind, bool) {
 	for e < len(text) && e-i < 2 && (text[e] == '+' || text[e] == '(') {
 		e++
 	}
-	plus := e > i && text[e-1] == '+'
+	plus := strings.IndexByte(text[i:e], '+') >= 0
 	dots, dot := 0, false
 	for j := e; j < len(text) && len(digits) < 20; j++ {
 		c := text[j]
