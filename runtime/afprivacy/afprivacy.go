@@ -44,6 +44,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -510,11 +511,15 @@ func (s *Session) alias(value, token string) string {
 // valueIndex finds known values in text without a pass per value.
 type valueIndex struct {
 	first [256]bool
-	// lengths has the lengths of the values that start with 3 bytes, longest
-	// first, so a full address wins over a part of it.
-	lengths map[[3]byte][]int
+	// lengths has the lengths of the values shorter than prefixLen that start
+	// with a byte, longest first. long has the others, sorted, by their first
+	// prefixLen bytes.
+	lengths [256][]int
+	long    map[string][]string
 	all     map[string]*indexed
 }
+
+const prefixLen = 12
 
 type indexed struct {
 	value, token string
@@ -524,67 +529,133 @@ type indexed struct {
 
 func (x *valueIndex) add(v, token string, kind Kind, inWord bool) {
 	if x.all == nil {
-		x.all, x.lengths = map[string]*indexed{}, map[[3]byte][]int{}
+		x.all, x.long = map[string]*indexed{}, map[string][]string{}
 	}
 	// Only a plain word or number can be an accidental part of another.
 	x.all[v] = &indexed{v, token, kind, inWord || strings.IndexFunc(v, func(r rune) bool { return !wordy(r) && r != ' ' }) >= 0}
 	x.first[v[0]] = true
-	if len(v) < 3 {
+	if len(v) >= prefixLen {
+		k := v[:prefixLen]
+		if at, found := slices.BinarySearch(x.long[k], v); !found {
+			x.long[k] = slices.Insert(x.long[k], at, v)
+		}
 		return
 	}
-	k := [3]byte{v[0], v[1], v[2]}
-	at, found := slices.BinarySearchFunc(x.lengths[k], len(v), func(a, b int) int { return b - a })
+	at, found := slices.BinarySearchFunc(x.lengths[v[0]], len(v), func(a, b int) int { return b - a })
 	if !found {
-		x.lengths[k] = slices.Insert(x.lengths[k], at, len(v))
+		x.lengths[v[0]] = slices.Insert(x.lengths[v[0]], at, len(v))
 	}
 }
 
-// at returns the length and placeholder of the known value at text[i:].
+// at returns the length and placeholder of the longest known value at
+// text[i:].
 func (x *valueIndex) at(text string, i int) (int, string) {
 	if !x.first[text[i]] {
 		return 0, ""
 	}
-	try := func(n int) string {
+	fits := func(v string) *indexed {
+		if c := x.all[v]; c != nil && (c.inWord || bounded(text, i, i+len(v))) {
+			return c
+		}
+		return nil
+	}
+	if i+prefixLen <= len(text) {
+		if values := x.long[text[i:i+prefixLen]]; values != nil {
+			// The values that start rest all come before it in order, and
+			// each is a start of the last one that does.
+			for rest := text[i:]; len(rest) >= prefixLen; {
+				at, found := slices.BinarySearch(values, rest)
+				if !found {
+					at--
+				}
+				if at < 0 {
+					break
+				}
+				n := common(values[at], rest)
+				if n == len(values[at]) {
+					if c := fits(values[at]); c != nil {
+						return n, c.token
+					}
+					n--
+				}
+				rest = rest[:n]
+			}
+		}
+	}
+	for _, n := range x.lengths[text[i]] {
 		if i+n <= len(text) {
-			if c := x.all[text[i:i+n]]; c != nil && (c.inWord || bounded(text, i, i+n)) {
-				return c.token
+			if c := fits(text[i : i+n]); c != nil {
+				return n, c.token
 			}
-		}
-		return ""
-	}
-	if i+3 <= len(text) {
-		for _, n := range x.lengths[[3]byte{text[i], text[i+1], text[i+2]}] {
-			if token := try(n); token != "" {
-				return n, token
-			}
-		}
-	}
-	for n := 2; n > 0; n-- {
-		if token := try(n); token != "" {
-			return n, token
 		}
 	}
 	return 0, ""
 }
 
+// common returns how many bytes a and b start with alike.
+func common(a, b string) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return n
+}
+
 // bounded reports whether text[start:end] isn't part of a longer word. A
-// plural or possessive s doesn't make it one.
+// plural or possessive s doesn't make it one. Escapes, as in JSON or code,
+// count as the character they stand for: the text may be decoded later.
 func bounded(text string, start, end int) bool {
 	first, _ := utf8.DecodeRuneInString(text[start:end])
 	last, _ := utf8.DecodeLastRuneInString(text[start:end])
-	before, _ := utf8.DecodeLastRuneInString(text[:start])
-	after, _ := utf8.DecodeRuneInString(text[end:])
-	if start > 0 && glued(before, first) {
+	if before, ok := runeBefore(text[:start]); ok && glued(before, first) {
 		return false
 	}
-	if end == len(text) || !glued(last, after) {
+	after, n := runeAfter(text[end:])
+	if n == 0 || !glued(last, after) {
 		return true
 	}
-	next, _ := utf8.DecodeRuneInString(text[end+utf8.RuneLen(after):])
-	return after == 's' && (end+1 == len(text) || !wordy(next))
+	next, _ := runeAfter(text[end+n:])
+	return after == 's' && !wordy(next)
 }
 
 func glued(a, b rune) bool { return wordy(a) && wordy(b) && !joiner(a) && !joiner(b) }
+
+// runeBefore returns the last character of text.
+func runeBefore(text string) (rune, bool) {
+	r, n := utf8.DecodeLastRuneInString(text)
+	if n == 0 {
+		return 0, false
+	}
+	if len(text) >= 2 && text[len(text)-2] == '\\' && strings.ContainsRune("nrtbf", r) {
+		return ' ', true
+	}
+	if len(text) >= 6 && text[len(text)-6:len(text)-4] == `\u` {
+		if v, err := strconv.ParseUint(text[len(text)-4:], 16, 16); err == nil {
+			return rune(v), true
+		}
+	}
+	return r, true
+}
+
+// runeAfter returns the first character of text and its length. An escape
+// that is cut off counts as a letter.
+func runeAfter(text string) (rune, int) {
+	n := 0
+	for n < len(text) && n < 16 && text[n] == '\\' {
+		n++
+	}
+	if n == 0 || n == len(text) || text[n] != 'u' {
+		return utf8.DecodeRuneInString(text)
+	}
+	if len(text) >= n+5 {
+		if v, err := strconv.ParseUint(text[n+1:n+5], 16, 16); err == nil {
+			return rune(v), n + 5
+		}
+	}
+	return 'x', n + 1
+}
 
 // CheckToolCall refuses a call whose arguments hold a placeholder that was
 // altered or made up, or that Config.Tool refuses. Use it as an agent's

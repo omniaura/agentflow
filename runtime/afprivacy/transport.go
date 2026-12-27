@@ -234,7 +234,10 @@ func (b *sseBody) next() {
 	}
 	if len(data) > 0 {
 		n, err := parseJSON(strings.Join(data, "\n"))
-		if err != nil || n.kind != '{' {
+		if strings.TrimSpace(strings.Join(data, "")) == "" {
+			// A sign of life.
+			b.write(other, "")
+		} else if err != nil || n.kind != '{' {
 			b.end()
 			b.write(other, strings.Join(data, "\n"))
 		} else {
@@ -316,6 +319,9 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 		if !slices.Contains(x.open, c) {
 			x.open = append(x.open, c)
 		}
+		if p.tool != "" {
+			c.action = x.s.action(p.tool)
+		}
 		c.tail, c.event = p.tail, name
 		p.n.setStr(c.add(p.n.str))
 		if ends(p.scope) {
@@ -324,7 +330,9 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 		}
 	}
 	x.annotations(n)
-	x.restore(n, "", nil, skip)
+	if typ := n.text("type"); typ != "error" {
+		x.restore(n, "", nil, skip)
+	}
 	return before
 }
 

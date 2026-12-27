@@ -51,11 +51,18 @@ type blocks struct {
 	image imageScan
 	// done counts the blocks worked out, and endless means that no more
 	// ends come.
-	done    int
-	endless bool
+	done int
+	// noEnd is how much of held is known to hold no block's end.
+	noEnd int
 }
 
 func (b *blocks) push(text string, final bool) string {
+	if b.noEnd > 0 && !final && len(b.held)+len(text) < maxBlock && !strings.Contains(b.held[max(0, len(b.held)-len(blockEnd)):]+text, blockEnd) {
+		// Still waiting for the end of a sort block.
+		b.held += text
+		b.noEnd = len(b.held)
+		return ""
+	}
 	b.held += text
 	var out strings.Builder
 	write := func(s string) {
@@ -66,17 +73,17 @@ func (b *blocks) push(text string, final bool) string {
 		i := strings.IndexByte(b.held, '[')
 		if i < 0 {
 			write(b.held)
-			b.held = ""
+			b.held, b.noEnd = "", 0
 			return out.String()
 		}
 		write(b.held[:i])
-		b.held = b.held[i:]
+		b.held, b.noEnd = b.held[i:], max(0, b.noEnd-i)
 		n, result, wait := b.block(b.held, final)
 		if wait {
 			return out.String()
 		}
 		write(result)
-		b.held = b.held[n:]
+		b.held, b.noEnd = b.held[n:], max(0, b.noEnd-n)
 	}
 }
 
@@ -124,17 +131,20 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 		m[0], m[2] = text[:len(m[0])+len(next[0])], next[2]
 		next = blockHead.FindStringSubmatch(text[len(m[0]):min(len(text), len(m[0])+maxHead)])
 	}
-	body := text[len(m[0]):min(len(text), maxBlock)]
+	limit := min(len(text), maxBlock)
+	body := text[len(m[0]):limit]
 	end := -1
-	if !b.endless {
-		end = strings.Index(body, blockEnd)
+	if from := max(len(m[0]), b.noEnd-len(blockEnd)); from < limit {
+		if end = strings.Index(text[from:limit], blockEnd); end >= 0 {
+			end += from - len(m[0])
+		}
 	}
 	read := len(m[0]) + end + len(blockEnd)
 	if end < 0 {
+		b.noEnd = max(b.noEnd, limit)
 		if !final && len(text) < maxBlock {
 			return 0, "", true
 		}
-		b.endless = b.endless || final && len(text) < maxBlock
 		// No end came: the lines go on to the first empty one.
 		lead := len(body) - len(strings.TrimLeft(body, "\n"))
 		end = len(body)
@@ -152,7 +162,7 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 
 // comparable reports the kinds that blocks may read.
 func (e entry) comparable() bool {
-	return e.kind != Secret && e.kind != SSN && e.kind != Card && e.kind != Account && e.kind != literal
+	return e.kind != Secret && e.kind != SSN && e.kind != Card && e.kind != Account && e.kind != IBAN && e.kind != literal
 }
 
 // codes returns the known values of the placeholders in text.

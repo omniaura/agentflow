@@ -3,6 +3,7 @@ package afprivacy
 import (
 	"context"
 	"encoding/base64"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -50,16 +51,19 @@ func fixedAt(key string, parent *node) bool {
 var settings = map[string]bool{"provider": true, "models": true, "reasoning": true, "thinking": true, "modalities": true, "stream_options": true,
 	"tool_choice": true, "include": true, "usage": true, "cache_control": true, "audio": true}
 
-var media = map[string]bool{"image_url": true, "file_url": true, "file_uri": true, "file_id": true, "input_audio": true}
+var media = map[string]bool{"image_url": true, "file_url": true, "file_uri": true, "file_id": true, "file_data": true, "input_audio": true}
 
 // slot is a string of a request to redact.
 type slot struct {
 	n *node
 	// doc, when set, records how the string's positions changed.
 	doc *offsets
-	// answer means the model wrote it, signed that it is reasoning with a
-	// signature, and uri that it is a text file as a data URI.
-	answer, signed, uri bool
+	// answer means the model wrote it, and signed that it is reasoning with
+	// a signature.
+	answer, signed bool
+	// encode, when set, encodes the text of a file that n holds.
+	encode func(text string) string
+	text   string
 }
 
 // walker lists the strings of a request to redact.
@@ -120,6 +124,11 @@ func (w *walker) walk(n *node, key string, parent *node) {
 				w.member(n, k.str, n.vals[i])
 			}
 		}
+		switch n.text("type") {
+		case "reasoning", "function_call", "custom_tool_call", "mcp_call":
+			// Items of the Responses API, which have no role.
+			w.from(start, func(sl *slot) { sl.answer = true })
+		}
 		if n.text("role") == "assistant" {
 			w.from(start, func(sl *slot) { sl.answer = true })
 		}
@@ -147,23 +156,25 @@ func (w *walker) member(n *node, key string, v *node) {
 	case v.kind == '{' && key == "variables":
 		// A stored prompt's variables: names chosen by the host.
 		for i, k := range v.keys {
-			if v.vals[i].kind == '"' {
-				w.add(slot{n: v.vals[i]})
+			if strings.HasPrefix(v.vals[i].text("type"), "input_") {
+				w.walk(v.vals[i], "", v)
 			} else {
-				w.walk(v.vals[i], k.str, v)
+				w.free(v.vals[i], k.str)
 			}
 		}
-	case key == "file_data" && v.kind == '"':
-		if _, _, ok := textURI(v.str); ok {
-			w.add(slot{n: v, uri: true})
-		} else {
-			w.s.opaque()
-		}
+	case media[key] && v.kind == '"' && w.file(v):
 	case media[key]:
 		w.s.opaque()
 	case key == "data" && v.kind == '"':
 		switch n.text("type") {
-		case "base64", "redacted_thinking", "reasoning.encrypted":
+		case "base64":
+			b, err := base64.StdEncoding.DecodeString(v.str)
+			if err != nil || !textual(n.text("media_type")) {
+				w.s.opaque()
+				return
+			}
+			w.add(slot{n: v, text: string(b), encode: encode64})
+		case "redacted_thinking", "reasoning.encrypted":
 			w.s.opaque()
 		case "text":
 			off := &offsets{}
@@ -185,19 +196,33 @@ func (s *Session) opaque() {
 	s.mu.Unlock()
 }
 
-// textURI decodes a base64 data URI of a text file.
-func textURI(uri string) (head, text string, ok bool) {
+func encode64(text string) string { return base64.StdEncoding.EncodeToString([]byte(text)) }
+
+// file lists a text file given as a data URI, and reports whether v is one.
+func (w *walker) file(v *node) bool {
+	text, encode, ok := textURI(v.str)
+	if ok {
+		w.add(slot{n: v, text: text, encode: encode})
+	}
+	return ok
+}
+
+// textURI decodes a data URI of a text file, and returns how to encode it
+// again. Without a type, it is text.
+func textURI(uri string) (text string, encode func(string) string, ok bool) {
 	head, data, found := strings.Cut(uri, ",")
-	mime, is64 := strings.CutSuffix(head, ";base64")
-	mime, isData := strings.CutPrefix(mime, "data:")
-	if !found || !is64 || !isData || !textual(mime) {
-		return "", "", false
+	low := strings.ToLower(head)
+	mime, isData := strings.CutPrefix(low, "data:")
+	mime, is64 := strings.CutSuffix(mime, ";base64")
+	if kind, _, _ := strings.Cut(mime, ";"); !found || !isData || strings.TrimSpace(kind) != "" && !textual(kind) {
+		return "", nil, false
 	}
-	b, err := base64.StdEncoding.DecodeString(data)
-	if err != nil {
-		return "", "", false
+	if is64 {
+		b, err := base64.StdEncoding.DecodeString(data)
+		return string(b), func(s string) string { return head + "," + encode64(s) }, err == nil
 	}
-	return head + ",", string(b), true
+	text, err := url.PathUnescape(data)
+	return text, func(s string) string { return head + "," + url.PathEscape(s) }, err == nil
 }
 
 // redact learns every string first, so a value found in one place is
@@ -205,7 +230,13 @@ func textURI(uri string) (head, text string, ok bool) {
 func (w *walker) redact(ctx context.Context, roots ...*node) error {
 	s := w.s
 	for _, sl := range w.slots {
-		if err := s.learnNode(ctx, sl.n, sl.uri); err != nil {
+		if sl.encode != nil {
+			if err := s.learnAny(ctx, sl.text); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := s.learnNode(ctx, sl.n); err != nil {
 			return err
 		}
 	}
@@ -220,10 +251,9 @@ func (w *walker) redact(ctx context.Context, roots ...*node) error {
 			}
 		case sl.signed:
 			sl.n.setStr(s.replayed(sl.n.str))
-		case sl.uri:
-			head, text, _ := textURI(sl.n.str)
-			if out := s.replaceAny(text, false); out != text {
-				sl.n.setStr(head + base64.StdEncoding.EncodeToString([]byte(out)))
+		case sl.encode != nil:
+			if out := s.replaceAny(sl.text, false); out != sl.text {
+				sl.n.setStr(sl.encode(out))
 			}
 		case sl.doc != nil:
 			out, off := s.replaceIn(sl.n.str, true, false)
@@ -243,20 +273,16 @@ func (s *Session) replayed(text string) string {
 	raw, ok := s.replay[text]
 	s.mu.Unlock()
 	if ok {
-		return raw
+		text = raw
 	}
 	return s.replaceAny(text, true)
 }
 
 // learnNode learns a string, or a number such as {"phone": 4155550123}, for
 // which node.str is the key.
-func (s *Session) learnNode(ctx context.Context, n *node, uri bool) error {
+func (s *Session) learnNode(ctx context.Context, n *node) error {
 	if n.kind == 0 {
 		return s.learn(ctx, spaced(n.str)+": "+n.raw)
-	}
-	if uri {
-		_, text, _ := textURI(n.str)
-		return s.learnAny(ctx, text)
 	}
 	return s.learnLabelled(ctx, n.label, n.str, 0)
 }
@@ -473,9 +499,22 @@ func (x *exchange) textMode() mode {
 	return modeText
 }
 
+// toolName is the tool that n, an item or an event about one, calls.
+func (x *exchange) toolName(n *node) string {
+	if name := n.text("name"); name != "" {
+		return name
+	}
+	return x.tools[n.text("item_id")]
+}
+
+// action is what a tool's arguments get. A tool whose name isn't known yet
+// gets nothing the host might refuse.
 func (s *Session) action(tool string) ToolAction {
 	if s.cfg.Tool == nil {
 		return RestoreArgs
+	}
+	if tool == "" {
+		return RefuseArgs
 	}
 	return s.cfg.Tool(tool)
 }
@@ -496,7 +535,11 @@ func (s *Session) remember(restored, raw string) {
 	if restored == raw {
 		return
 	}
+	const most = 4096 // texts; one that is forgotten is dropped or written anew
 	s.mu.Lock()
+	if len(s.replay) >= most {
+		clear(s.replay)
+	}
 	s.replay[restored] = raw
 	s.mu.Unlock()
 }
@@ -516,17 +559,15 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 			case skip[v]:
 			case v.kind == '{' && k.str == "input" && n.get("name") != nil:
 				x.restoreArgs(v, x.s.action(n.text("name")))
-			case v.kind == '"' && k.str == "input" && n.get("name") != nil:
-				out, _ := x.s.whole(v.str, modeValue, x.s.action(n.text("name")))
+			case k.str == "error":
+				// More likely to be logged than shown: placeholders stay.
+			case v.kind == '"' && k.str == "input" && x.toolName(n) != "":
+				out, _ := x.s.whole(v.str, modeValue, x.s.action(x.toolName(n)))
 				v.setStr(out)
 			case v.kind == '"' && k.str == "arguments":
-				name := n.text("name")
-				if name == "" {
-					name = x.tools[n.text("item_id")]
-				}
-				out, _ := x.s.whole(v.str, modeArgs, x.s.action(name))
+				out, _ := x.s.whole(v.str, modeArgs, x.s.action(x.toolName(n)))
 				v.setStr(out)
-			case signed && v.kind == '"' && (k.str == "text" || k.str == "thinking"):
+			case signed && v.kind == '"' && (k.str == "text" || k.str == "thinking" || k.str == "summary"):
 				out, _ := x.s.whole(v.str, modeText, RestoreArgs)
 				x.s.remember(out, v.str)
 				v.setStr(out)

@@ -70,14 +70,19 @@ func dropSigned(n *node, drop func(text string) bool) bool {
 	changed := false
 	for i := 0; i < len(n.vals); i++ {
 		v := n.vals[i]
-		if n.kind == '[' && v.kind == '{' && v.text("signature") != "" && (drop(v.text("thinking")) || drop(v.text("text"))) {
+		if v.kind == '{' && v.text("signature") != "" && (drop(v.text("thinking")) || drop(v.text("text")) || drop(v.text("summary"))) {
 			changed = true
-			if len(n.vals) > 1 {
+			switch {
+			case n.kind == '{':
+				n.keys = slices.Delete(n.keys, i, i+1)
 				n.vals = slices.Delete(n.vals, i, i+1)
 				i--
 				continue
-			}
-			if v.text("type") == "thinking" {
+			case len(n.vals) > 1:
+				n.vals = slices.Delete(n.vals, i, i+1)
+				i--
+				continue
+			case v.text("type") == "thinking":
 				// A message can't be empty.
 				text := &node{kind: '{'}
 				text.put("type", stringNode("text"))

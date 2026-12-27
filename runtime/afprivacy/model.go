@@ -77,7 +77,7 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 				done = append(done, func() error { p.Data = []byte(n.str); return nil })
 			case p.Kind == afagent.PartFile && isTextURI(p.URL):
 				n := &node{kind: '"', str: p.URL}
-				w.add(slot{n: n, uri: true})
+				w.file(n)
 				done = append(done, func() error { p.URL = n.str; return nil })
 			case p.Kind != afagent.PartText:
 				x.s.opaque()
@@ -140,7 +140,10 @@ func textFile(mime string, data []byte) bool {
 	return textual(mime)
 }
 
-func isTextURI(uri string) bool { _, _, ok := textURI(uri); return ok }
+func isTextURI(uri string) bool {
+	_, _, ok := textURI(uri)
+	return ok
+}
 
 func textual(mime string) bool {
 	mime, _, _ = strings.Cut(strings.ToLower(strings.TrimSpace(mime)), ";")
@@ -190,6 +193,9 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 				calls = append(calls, &args{x.s.restorer(modeArgs, x.s.action(name)), id, name})
 				i = len(calls) - 1
 			}
+			if name != "" {
+				calls[i].action = x.s.action(name)
+			}
 			onDelta(id, name, calls[i].push(delta))
 		}
 	}
@@ -219,7 +225,7 @@ func (x *exchange) response(resp afagent.Response) afagent.Response {
 	m.Content, _ = x.s.whole(m.Content, x.textMode(), RestoreArgs)
 	m.Parts = slices.Clone(m.Parts)
 	for i := range m.Parts {
-		m.Parts[i].Text, _ = x.s.whole(m.Parts[i].Text, modeText, RestoreArgs)
+		m.Parts[i].Text, _ = x.s.whole(m.Parts[i].Text, x.textMode(), RestoreArgs)
 	}
 	m.ToolCalls = slices.Clone(m.ToolCalls)
 	for i := range m.ToolCalls {

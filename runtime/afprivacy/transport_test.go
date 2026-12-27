@@ -294,24 +294,29 @@ func TestNoPlaceInARequestIsMissed(t *testing.T) {
 	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 	esc := `maria\u0040mail.test`
 	for name, body := range map[string]string{
-		"author's name":      `{"messages":[{"role":"user","name":"` + value + `","content":"hi"}]}`,
-		"metadata":           `{"metadata":{"name":"` + value + `","url":"https://x.test/?e=` + value + `","data":"` + value + `","` + value + `":"1"},"messages":[]}`,
-		"prompt variables":   `{"prompt":{"id":"p","variables":{"name":"` + value + `","id":{"type":"input_text","text":"` + value + `"}}},"input":"hi"}`,
-		"input examples":     `{"messages":[],"tools":[{"name":"t","input_examples":[{"name":"` + value + `","` + value + `":1}]}]}`,
-		"search result":      `{"messages":[{"role":"user","content":[{"type":"web_search_result","url":"https://x.test/` + value + `"}]}]}`,
-		"data":               `{"messages":[{"role":"user","content":[{"type":"text","data":"` + value + `"},{"data":"` + value + `"}]}]}`,
-		"two types":          `{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","type":"text","data":"` + value + `"}}]}]}`,
-		"escaped in a input": `{"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"t","input":{"p":"{\"e\":\"` + strings.ReplaceAll(esc, `\`, `\\`) + `\"}"}}]}]}`,
-		"JSON in JSON":       `{"messages":[{"role":"tool","content":` + q(`{"b":`+q(`{"e":"`+esc+`"}`)+`}`) + `}]}`,
-		"text file":          `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/csv;base64,` + b64("a,"+value) + `"}}]}]}`,
-		"schema":             `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"examples":[{"` + value + `":1}],"if":{"const":"` + value + `"},"$comment":"` + value + `"}}}]}`,
+		"author's name":        `{"messages":[{"role":"user","name":"` + value + `","content":"hi"}]}`,
+		"metadata":             `{"metadata":{"name":"` + value + `","url":"https://x.test/?e=` + value + `","data":"` + value + `","` + value + `":"1"},"messages":[]}`,
+		"prompt variables":     `{"prompt":{"id":"p","variables":{"name":"` + value + `","id":{"type":"input_text","text":"` + value + `"}}},"input":"hi"}`,
+		"input examples":       `{"messages":[],"tools":[{"name":"t","input_examples":[{"name":"` + value + `","` + value + `":1}]}]}`,
+		"search result":        `{"messages":[{"role":"user","content":[{"type":"web_search_result","url":"https://x.test/` + value + `"}]}]}`,
+		"data":                 `{"messages":[{"role":"user","content":[{"type":"text","data":"` + value + `"},{"data":"` + value + `"}]}]}`,
+		"two types":            `{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","type":"text","data":"` + value + `"}}]}]}`,
+		"escaped in a input":   `{"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"t","input":{"p":"{\"e\":\"` + strings.ReplaceAll(esc, `\`, `\\`) + `\"}"}}]}]}`,
+		"JSON in JSON":         `{"messages":[{"role":"tool","content":` + q(`{"b":`+q(`{"e":"`+esc+`"}`)+`}`) + `}]}`,
+		"text file":            `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/csv;base64,` + b64("a,"+value) + `"}}]}]}`,
+		"base64 text document": `{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"` + b64("a,"+value) + `"}}]}]}`,
+		"plain data URI":       `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/plain,` + value + `"}}]}]}`,
+		"data URI in capitals": `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"DATA:;BASE64,` + b64("a,"+value) + `"}}]}]}`,
+		"file address":         `{"input":[{"role":"user","content":[{"type":"input_file","file_url":"data:text/plain;base64,` + b64("a,"+value) + `"}]}]}`,
+		"odd variables":        `{"prompt":{"variables":{"user":{"name":"` + value + `"},"id":["` + value + `"]}},"input":"hi"}`,
+		"schema":               `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"examples":[{"` + value + `":1}],"if":{"const":"` + value + `"},"$comment":"` + value + `"}}}]}`,
 	} {
 		if _, err := post(t, session(t), srv.URL, body); err != nil {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
 		sent := (*bodies)[len(*bodies)-1]
-		if strings.Contains(sent, "maria") || strings.Contains(sent, b64("a,"+value)) || !token.MatchString(sent) && name != "text file" {
+		if strings.Contains(sent, "maria") || strings.Contains(sent, b64("a,"+value)) || !token.MatchString(sent) && !strings.Contains(body, b64("a,"+value)) {
 			t.Errorf("%s: sent %s", name, sent)
 		}
 	}
@@ -372,6 +377,42 @@ func TestEventsBetweenThePieces(t *testing.T) {
 		if err != nil || strings.Contains(out, "Email_") || strings.Contains(out, "[private") || !strings.Contains(out, "aria@mail.test") {
 			t.Errorf("%s: %v\n%s", name, err, out)
 		}
+	}
+}
+
+// A refused tool, by an event that doesn't name it, and errors.
+func TestCustomToolsAndErrorsInStreams(t *testing.T) {
+	srv, _ := provider(t, func(tok string) []string {
+		return []string{`{"type":"response.output_item.added","item":{"type":"custom_tool_call","id":"c","name":"post","input":""}}`,
+			`{"type":"response.custom_tool_call_input.delta","item_id":"c","delta":` + q(tok[:7]) + `}`, `{"type":"response.custom_tool_call_input.delta","item_id":"c","delta":` + q(tok[7:]) + `}`,
+			`{"type":"response.custom_tool_call_input.done","item_id":"c","input":` + q(tok+" "+tok+"_domain [[same "+tok+" "+tok+"]]") + `}`,
+			`{"type":"error","error":{"message":` + q("near "+tok) + `}}`}
+	})
+	s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Tool: func(string) afprivacy.ToolAction { return afprivacy.RefuseArgs }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := post(t, s, srv.URL, `{"input":"`+value+`"}`)
+	if err != nil || strings.Contains(out, value) || strings.Contains(out, "mail.test") || strings.Contains(out, "the same") || strings.Count(out, "[withheld private email]") < 3 {
+		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+// A keepalive between two halves of a placeholder.
+func TestEmptyEvents(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		tok := token.FindString(string(b))
+		w.Header().Set("Content-Type", "text/event-stream")
+		c := func(s string) string {
+			return `data: {"choices":[{"index":0,"delta":{"content":` + q(s) + `}}]}` + "\n\n"
+		}
+		io.WriteString(w, c(tok[:8])+"data:\n\n: hi\n\n"+c(tok[8:]+".")+"data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
+	if err != nil || !strings.Contains(out, value) || strings.Contains(out, "private") {
+		t.Errorf("%v\n%s", err, out)
 	}
 }
 

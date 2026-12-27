@@ -1,6 +1,7 @@
 package afprivacy
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"unicode"
@@ -41,7 +42,7 @@ func (s *Session) match(text string, i int) (Kind, int, matchState) {
 	if c < 'a' || c > 'z' {
 		return "", 0, matchNone
 	}
-	partial := matchNone
+	partial, kind := matchNone, Kind("")
 	for _, k := range s.kinds {
 		if string(k)[0]|0x20 != c {
 			continue
@@ -49,7 +50,7 @@ func (s *Session) match(text string, i int) (Kind, int, matchState) {
 		rest := text[i:]
 		if len(rest) < len(k) {
 			if strings.EqualFold(rest, string(k)[:len(rest)]) {
-				partial = matchPartial
+				partial, kind = matchPartial, k
 			}
 			continue
 		}
@@ -62,14 +63,14 @@ func (s *Session) match(text string, i int) (Kind, int, matchState) {
 		}
 		tail := text[j:]
 		if tail == "" || tail == "_" {
-			partial = matchPartial
+			partial, kind = matchPartial, k
 			continue
 		}
 		if tail[0] == '_' && digit(tail[1]) {
 			return k, j + 1, matchFull
 		}
 	}
-	return "", 0, partial
+	return kind, 0, partial
 }
 
 func wordy(r rune) bool  { return unicode.IsLetter(r) || unicode.IsDigit(r) }
@@ -85,8 +86,8 @@ type restorer struct {
 	blocks blocks
 	cut    bool
 	image  imageScan
-	// before is the last character of the text so far.
-	before rune
+	// before is the end of the text so far.
+	before string
 	escape jsonEscapes
 	off    offsets
 }
@@ -224,6 +225,9 @@ func (r *restorer) form(e entry, text string, end int, final bool) (value string
 			// A tool may repeat its arguments to the model, which would then
 			// learn an area code.
 			value = ""
+		case r.mode.args() && (p == "_first" || p == "_last") && !r.hidden(e.part(p)):
+			// Such as "May": on its own it wouldn't be hidden again.
+			value = e.value
 		case name == "" || p == "_first" || p == "_last":
 			value = e.part(p)
 		case p == "_spelled" && (name == "_first" || name == "_last"):
@@ -235,6 +239,17 @@ func (r *restorer) form(e entry, text string, end int, final bool) (value string
 		}
 		name = p
 	}
+}
+
+// hidden reports whether value is replaced wherever it stands.
+func (r *restorer) hidden(value string) bool {
+	// The detectors say whether it is private on its own.
+	if r.s.learn(context.Background(), value) != nil {
+		return false
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	return value == "" || r.s.index.all[value] != nil
 }
 
 // argForms are the forms that tool arguments can hold.
@@ -251,19 +266,14 @@ func (r *restorer) stands(text string, start, end int, value string, final bool)
 	if inWord {
 		return true, false
 	}
-	before := r.before
-	if start > 0 {
-		before, _ = utf8.DecodeLastRuneInString(text[:start])
-	}
-	head := ""
-	if before != 0 {
-		head = string(before)
-	}
+	before := r.before + text[:start]
+	before = before[max(0, len(before)-8):]
 	rest := text[end:]
-	if !final && len(rest) < 2*utf8.UTFMax && (rest == "" || rest[0] == 's' && len(rest) == 1) {
+	if !final && len(rest) < 24 && (rest == "" || rest[0] == 's' || rest[0] == '\\' || rest[0] >= utf8.RuneSelf) {
+		// What follows is not clear yet.
 		return false, true
 	}
-	return bounded(head+value+rest[:min(len(rest), 2*utf8.UTFMax)], len(head), len(head)+len(value)), false
+	return bounded(before+value+rest[:min(len(rest), 24)], len(before), len(before)+len(value)), false
 }
 
 // resolve is what a placeholder becomes.
@@ -287,7 +297,8 @@ func (r *restorer) resolve(kind Kind, value string, known bool) string {
 		return withheldPrefix + noun(kind) + "]"
 	case !r.mode.args() && r.image.inside():
 		// A client loads images without asking, so a value in an image's
-		// address would be sent to whoever wrote that address.
+		// address would be sent to whoever wrote that address. No web
+		// address gets one: what counts as an image differs by client.
 		s.stats.Withheld++
 		return "private"
 	}
@@ -310,9 +321,8 @@ func escapeJSON(s string) string {
 }
 
 func (r *restorer) remember(text string) {
-	if c, n := utf8.DecodeLastRuneInString(text); n > 0 {
-		r.before = c
-	}
+	r.before += text
+	r.before = r.before[max(0, len(r.before)-8):]
 	switch r.mode {
 	case modeText:
 		r.image.feed(text)
@@ -372,6 +382,11 @@ type imageScan struct {
 	quote   byte // the open quote in a tag or in CSS
 	escaped bool
 	started bool
+	equals  bool // the last character in a tag, but for space, was "="
+	alt     int  // brackets still open around an address in a description
+	// address is on from "http", "//" or an escape to the next space: the
+	// second guard, which doesn't depend on how the text is marked up.
+	address bool
 }
 
 func suffix(s string) (value, mask uint64) {
@@ -425,6 +440,12 @@ func (s *imageScan) next(c byte) {
 	escaped := s.escaped
 	s.escaped = c == '\\' && !escaped
 	blank := s.last&0xffff == '\n'<<8|'\n'
+	switch {
+	case c == ' ', c == '\n', c == '\t', c == '<', c == '>', c == '|':
+		s.address = false
+	case s.last&0xffffffff == 'h'<<24|'t'<<16|'t'<<8|'p', s.last&0xffff == '/'<<8|'/', s.last&0xffff == '&'<<8|'#':
+		s.address = true
+	}
 	s.inMarkdown(c, escaped, blank)
 	s.inRef(c)
 	// Tags and CSS may span lines, and a quote hides what would end them.
@@ -439,8 +460,9 @@ func (s *imageScan) next(c byte) {
 				s.css = 0
 			}
 			return
-		case c == '"' || c == '\'':
-			s.quote = c
+		case (c == '"' || c == '\'') && (!s.tag || s.css > 0 || s.equals):
+			// In a tag, only a quote after "=" opens a value.
+			s.quote, s.equals = c, false
 			return
 		case s.tag && c == '>':
 			s.tag = false
@@ -448,8 +470,13 @@ func (s *imageScan) next(c byte) {
 			s.css++
 		case s.css > 0 && c == ')':
 			s.css--
+		case s.style && c == '(':
+			s.css++
 		case s.style && c == ';':
 			s.style = false
+		}
+		if c != ' ' && c != '\n' && c != '\t' {
+			s.equals = c == '='
 		}
 		return
 	}
@@ -459,7 +486,7 @@ func (s *imageScan) next(c byte) {
 	case c == 't' && s.ends(cssImport):
 		s.style, s.quote = true, 0
 	case c >= 'a' && c <= 'z' && s.ends(loadingTags):
-		s.tag, s.quote = true, 0
+		s.tag, s.quote, s.equals = true, 0, false
 	}
 }
 
@@ -478,14 +505,23 @@ func (s *imageScan) inMarkdown(c byte, escaped, blank bool) {
 		case c == '[':
 			s.depth++
 		case c == ']':
-			if s.depth--; s.depth == 0 {
-				s.markdown = 2
-			}
+			// Brackets may not pair up, as in ![`[`](address).
+			s.depth--
+			s.markdown = 2
 		}
 	case 2:
-		s.markdown = 0
-		if c == '(' {
-			s.markdown, s.depth, s.fresh, s.angle = 3, 1, true, false
+		switch {
+		case c == '(':
+			s.markdown, s.alt, s.depth, s.fresh, s.angle = 3, s.depth, 1, true, false
+		case s.depth <= 0:
+			s.markdown = 0
+		case c == ']':
+			s.depth--
+		default:
+			s.markdown = 1
+			if c == '[' {
+				s.depth++
+			}
 		}
 	case 3:
 		switch {
@@ -498,7 +534,10 @@ func (s *imageScan) inMarkdown(c byte, escaped, blank bool) {
 			s.depth++
 		case c == ')':
 			if s.depth--; s.depth == 0 {
-				s.markdown = 0
+				s.markdown, s.depth = 0, 0
+				if s.alt > 0 {
+					s.markdown, s.depth = 1, s.alt
+				}
 			}
 		}
 		if c != ' ' && c != '\n' && c != '\t' {
@@ -510,23 +549,23 @@ func (s *imageScan) inMarkdown(c byte, escaped, blank bool) {
 func (s *imageScan) inRef(c byte) {
 	switch {
 	case c == '\n':
-		// The address may be on the line after "[r]:".
-		if s.ref != 3 || s.last>>8&0xff == '\n' {
+		// A label may span lines, and the address be on the line after it.
+		if s.last>>8&0xff == '\n' || s.ref != 2 && s.ref != 3 {
 			s.ref = 1
 		}
 	case s.ref == 1 && c == '[':
 		s.ref = 2
-	case s.ref == 1 && c != ' ' && c != '>':
+	case s.ref == 1 && strings.IndexByte(" \t>-*+.)0123456789", c) < 0:
 		s.ref = 0
 	case s.ref == 2 && s.last&0xffff == ']'<<8|':':
 		s.ref = 3
-	case s.ref == 3 && c == '/':
+	case s.ref == 3 && (c == '/' || c == '&' || c == '\\'):
 		s.ref = 4
 	}
 }
 
 func (s *imageScan) inside() bool {
-	return s.markdown == 3 || s.ref == 4 || s.tag || s.css > 0 || s.style
+	return s.address || s.markdown == 3 || s.ref == 4 || s.tag || s.css > 0 || s.style
 }
 
 // offsets maps positions in one text to the same place in another where
