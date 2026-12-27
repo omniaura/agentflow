@@ -15,9 +15,11 @@ type node struct {
 	raw  string
 	at   int // where raw starts in the source
 	str  string
-	set  bool // str was changed: write it instead of raw
-	keys []*node
-	vals []*node
+	// label is the key of a string, when its walker sets it.
+	label string
+	set   bool // str was changed: write it instead of raw
+	keys  []*node
+	vals  []*node
 }
 
 func parseJSON(src string) (*node, error) {

@@ -28,8 +28,9 @@ type DetectorFunc func(ctx context.Context, text string) ([]Span, error)
 func (f DetectorFunc) Detect(ctx context.Context, text string) ([]Span, error) { return f(ctx, text) }
 
 // Rules finds values by their format: emails, phone numbers, payment cards,
-// US social security numbers, IBANs, public IP addresses, street addresses
-// and API keys. With kinds, it finds only those. It doesn't find names.
+// US social security numbers, IBANs, public IP addresses, street addresses,
+// API keys, and what follows a label such as "password:" or "account number".
+// With kinds, it finds only those. It doesn't find names or dates of birth.
 func Rules(kinds ...Kind) Detector {
 	return DetectorFunc(func(_ context.Context, text string) ([]Span, error) {
 		spans := scan(text)
@@ -179,6 +180,8 @@ func scan(text string) []Span {
 		case digit(c) || c == '+' || c == '(':
 			if e, k, ok := number(text, i); ok {
 				i = found(i, e, k)
+			} else if e > i {
+				i = e - 1
 			}
 		case letter(c):
 			if e, ok := secret(text, i); ok {
@@ -187,6 +190,10 @@ func scan(text string) []Span {
 				i = found(i, e, IBAN)
 			} else if e, ok := ipv6(text, i); ok {
 				i = found(i, e, IP)
+			} else if e > i {
+				i = e - 1
+			} else if s, e, k := labelled(text, i); k != "" {
+				i = found(s, e, k)
 			}
 		}
 	}
@@ -351,7 +358,11 @@ func ipv6(text string, i int) (int, bool) {
 		e--
 	}
 	a, err := netip.ParseAddr(text[i:e])
-	return e, err == nil && publicIP(a)
+	if err != nil {
+		return 0, false
+	}
+	// The end of an address that isn't public is still useful: skip it.
+	return e, publicIP(a)
 }
 
 var docNets = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}
@@ -374,13 +385,17 @@ func number(text string, i int) (int, Kind, bool) {
 	var groups []int
 	var ends []int
 	e, n := i, 0
-	if text[e] == '+' || text[e] == '(' {
+	for e < len(text) && e-i < 2 && (text[e] == '+' || text[e] == '(') {
 		e++
 	}
-	dots, spaces := 0, 0
+	plus := e > i && text[e-1] == '+'
+	dots, dot := 0, false
 	for j := e; j < len(text) && len(digits) < 20; j++ {
 		c := text[j]
 		if digit(c) {
+			if dot {
+				dots, dot = dots+1, false
+			}
 			digits = append(digits, c)
 			n++
 			e = j + 1
@@ -392,12 +407,7 @@ func number(text string, i int) (int, Kind, bool) {
 		if strings.IndexByte(" -.()", c) < 0 || j-e >= 2 {
 			break
 		}
-		switch c {
-		case '.':
-			dots++
-		case ' ':
-			spaces++
-		}
+		dot = dot || c == '.'
 	}
 	if n > 0 {
 		groups, ends = append(groups, n), append(ends, e)
@@ -410,10 +420,10 @@ func number(text string, i int) (int, Kind, bool) {
 		if end, ok := ipv4(text, i); ok {
 			return end, IP, true
 		}
-		if end, ok := ipv6(text, i); ok {
-			return end, IP, true
+		if end, ok := ipv6(text, i); ok || end > i {
+			return end, IP, ok
 		}
-		if whole && dots == 0 && card(digits, groups) {
+		if whole && dots == 0 && card(digits, groups, cue(text, i, "card", "visa", "amex", "credit", "debit")) {
 			return e, Card, true
 		}
 		if end, ok := ssn(text, i, digits, groups, ends); ok {
@@ -423,7 +433,7 @@ func number(text string, i int) (int, Kind, bool) {
 			return end, Address, true
 		}
 	}
-	if end, ok := phone(text, i, digits, groups, ends); ok {
+	if end, ok := phone(text, i, plus, digits, groups, ends); ok {
 		return end, Phone, true
 	}
 	return 0, "", false
@@ -444,7 +454,9 @@ func ipv4(text string, i int) (int, bool) {
 	return e, err == nil && publicIP(a) && !cue(text, i, "version", "release")
 }
 
-func card(d []byte, groups []int) bool {
+// card reports a payment card number. One in the usual groups, or named as a
+// card, counts even if its check digit is wrong: people mistype.
+func card(d []byte, groups []int, cued bool) bool {
 	p := func(n int) int {
 		v := 0
 		for _, c := range d[:n] {
@@ -470,6 +482,9 @@ func card(d []byte, groups []int) bool {
 	}
 	if !ok {
 		return false
+	}
+	if cued || slices.Equal(groups, []int{4, 4, 4, 4}) || slices.Equal(groups, []int{4, 6, 5}) {
+		return true
 	}
 	sum := 0
 	for i := range d {
@@ -515,7 +530,7 @@ func ssn(text string, i int, d []byte, groups, at []int) (int, bool) {
 	return 0, false
 }
 
-func phone(text string, i int, d []byte, groups, at []int) (int, bool) {
+func phone(text string, i int, plus bool, d []byte, groups, at []int) (int, bool) {
 	// Take as many groups as fit a phone number, longest first.
 	for g := len(groups); g > 0; g-- {
 		n := 0
@@ -526,8 +541,9 @@ func phone(text string, i int, d []byte, groups, at []int) (int, bool) {
 		if n > 15 || n < 7 || !ends(text, e) {
 			continue
 		}
-		if text[i] == '+' {
-			if n >= 8 && d[0] != '0' {
+		if plus {
+			// Not +20230215, a date in a machine format.
+			if n >= 9 && d[0] != '0' || n == 8 && len(groups[:g]) > 1 && d[0] != '0' {
 				return e, true
 			}
 			continue
@@ -559,6 +575,10 @@ func phone(text string, i int, d []byte, groups, at []int) (int, bool) {
 var phoneCues = []string{"phone", "tel:", "tel ", "call ", "cell", "mobile", "whatsapp", "text me", "sms", "fax"}
 
 func nanp(d []byte, groups []int) bool {
+	// Three groups are written as a phone number, whatever the digits.
+	if len(d) == 10 && slices.Equal(groups, []int{3, 3, 4}) {
+		return d[0] != '0'
+	}
 	if len(d) != 10 || d[0] < '2' || d[3] < '2' {
 		return false
 	}
@@ -567,19 +587,20 @@ func nanp(d []byte, groups []int) bool {
 		return true
 	case 2:
 		return groups[0] == 3 && groups[1] == 7 || groups[0] == 6
-	case 3:
-		return groups[0] == 3 && groups[1] == 3
 	}
 	return false
 }
 
 // streetTail is what follows the number of a street address. Only words that
 // start with a capital count, so "10 minute drive" isn't one.
-var streetTail = regexp.MustCompile(`^[A-Za-z]? (?:(?:[NSEW]|NE|NW|SE|SW|North|South|East|West)\.? )?(?:(?:[A-Z][\pL'’-]*\.?|\d{1,3}(?:st|nd|rd|th)) ){1,4}?` +
-	`(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Court|Ct|Place|Pl|Way|Terrace|Ter|Circle|Cir|Parkway|Pkwy|Highway|Hwy|Square|Sq|Crescent|Cres|Close|Trail|Trl)\b\.?` +
-	`(?: (?:N|S|E|W|NE|NW|SE|SW)\b)?` +
-	`(?:,? (?:Apt|Apartment|Unit|Suite|Ste|Floor|Fl|#)\.? ?#?[A-Za-z0-9-]{1,6}\b)?` +
+var streetTail = regexp.MustCompile(`^[A-Za-z]? (?:(?:[NSEW]|NE|NW|SE|SW|North|South|East|West)\.? )?(?:(?:[A-Z][\pL'’-]*\.?|\d{1,3}(?:st|nd|rd|th)|\d{1,3}) ){1,4}?` +
+	`(?:Street|St|Avenue|Ave|Av|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Court|Ct|Place|Pl|Way|Terrace|Ter|Circle|Cir|Parkway|Pkwy|Highway|Hwy|Square|Sq|Crescent|Cres|Close|Trail|Trl)\b\.?` +
+	`(?: (?:N|S|E|W|NE|NW|SE|SW|(?:North|South)(?:east|west)?|East|West)\b)?` +
+	`(?:,? (?:Apt|Apartment|Unit|Suite|Ste|Floor|Fl|#)\.? ?#?[A-Za-z0-9-]{1,6}\b| [A-Z]?\d{1,4}\b)?` +
 	`(?:, [A-Z][\pL'’.-]*(?: [A-Z][\pL'’.-]*){0,3}(?:,? [A-Z]{2})?(?:,? \d{5}(?:-\d{4})?)?\b)?`)
+
+// placeTail follows a number that the text itself calls an address.
+var placeTail = regexp.MustCompile(`^ [A-Z][\pL'’-]+(?: (?:[A-Z][\pL'’-]+|\d{1,4}\b)){0,3}`)
 
 func street(text string, i, n int) (int, bool) {
 	if n > 6 || i+n >= len(text) {
@@ -589,9 +610,108 @@ func street(text string, i, n int) (int, bool) {
 	if len(rest) < 6 || rest[0] != ' ' && !(letter(rest[0]) && rest[1] == ' ') {
 		return 0, false
 	}
+	// Every street here has a capital near its start: skip runs of numbers.
+	if !strings.ContainsFunc(rest[:min(len(rest), 32)], unicode.IsUpper) {
+		return 0, false
+	}
 	m := streetTail.FindStringIndex(rest)
+	if m == nil && cue(text, i, "address", "reside", "residing", "live at", "lives at", "living at", "located at", "ship to") {
+		m = placeTail.FindStringIndex(rest)
+	}
 	if m == nil {
 		return 0, false
 	}
 	return i + n + m[1], true
+}
+
+type label struct {
+	words string
+	kind  Kind
+}
+
+// labels name a value that has no format of its own. Longer ones come first.
+var labels = map[byte][]label{}
+
+func init() {
+	for _, l := range []label{
+		{"password", Secret}, {"passcode", Secret}, {"passphrase", Secret}, {"pwd", Secret}, {"pin", Secret}, {"cvv", Secret}, {"cvc", Secret},
+		{"security code", Secret}, {"api key", Secret}, {"apikey", Secret}, {"secret key", Secret}, {"access token", Secret}, {"auth token", Secret},
+		{"client secret", Secret}, {"access key", Secret},
+		{"account number", Account}, {"account no", Account}, {"account #", Account}, {"acct", Account}, {"routing number", Account}, {"sort code", Account},
+		{"passport", Account}, {"driver's license", Account}, {"drivers license", Account}, {"driver license", Account}, {"driving licence", Account},
+		{"license number", Account}, {"licence number", Account}, {"medical record", Account}, {"mrn", Account}, {"policy number", Account},
+		{"member id", Account}, {"member number", Account}, {"beneficiary number", Account}, {"insurance number", Account}, {"tax id", Account},
+		{"taxpayer id", Account}, {"ein", Account}, {"national id", Account}, {"license plate", Account}, {"vin", Account},
+	} {
+		labels[l.words[0]] = append(labels[l.words[0]], l)
+	}
+}
+
+var (
+	// link is what may stand between a label and its value.
+	link = regexp.MustCompile("^(?i:s\\b)?(?i:(?: |_)?(?:numbers?|no|num|id|code|identification)\\b\\.?)?(?: ?\\([A-Za-z]{2,5}\\))?[\"'*_`\\])]{0,3}" +
+		"(\\s{0,2}(?:[:=#]|(?i:is|was|of|are)\\b)|,)?[\"'*_`\\[(]{0,3}\\s{0,3}[\"'*_`\\[(]{0,3}")
+	secretValue  = regexp.MustCompile(`^[^\s"'<>\x60]{4,128}`)
+	pinValue     = regexp.MustCompile(`^\d{3,8}\b`)
+	accountValue = regexp.MustCompile(`^[A-Z0-9](?:[A-Z0-9]|[ -][0-9A-Z]*\d){4,24}\b`)
+)
+
+// labelled finds the value after a label at text[i:].
+func labelled(text string, i int) (int, int, Kind) {
+	for _, l := range labels[text[i]|0x20] {
+		e := i + len(l.words)
+		if e > len(text) || !sameLabel(text[i:e], l.words) || e < len(text) && letter(text[e]) && !(text[e]|0x20 == 's' && (e+1 == len(text) || !letter(text[e+1]))) {
+			continue
+		}
+		rest := text[e:min(len(text), e+240)]
+		m := link.FindStringSubmatchIndex(rest)
+		at := m[1]
+		explicit := m[2] >= 0 && rest[m[2]:m[3]] != ","
+		var v []int
+		switch {
+		case l.words == "pin" || l.words == "cvv" || l.words == "cvc" || l.words == "security code":
+			v = pinValue.FindStringIndex(rest[at:])
+		case l.kind == Secret:
+			if v = secretValue.FindStringIndex(rest[at:]); v != nil {
+				for v[1] > 0 && strings.IndexByte(".,;:)]}*_", rest[at+v[1]-1]) >= 0 {
+					v[1]--
+				}
+				// "The password is required" has no password.
+				if val := rest[at : at+v[1]]; len(val) < 4 || !explicit && !random(val) || !strings.ContainsFunc(val, func(r rune) bool { return !unicode.IsLetter(r) && r != '-' && r != '.' }) {
+					v = nil
+				}
+			}
+		default:
+			v = accountValue.FindStringIndex(rest[at:])
+			if v != nil && strings.IndexFunc(rest[at:at+v[1]], unicode.IsDigit) < 0 {
+				v = nil
+			}
+		}
+		if v == nil {
+			return 0, 0, ""
+		}
+		return e + at, e + at + v[1], l.kind
+	}
+	return 0, 0, ""
+}
+
+// random reports a word that looks like a secret with no "is" or ":" before
+// it: 8 or more characters with a digit, and mixed case or a symbol.
+func random(s string) bool {
+	return len(s) >= 8 && strings.ContainsAny(s, "0123456789") && strings.ContainsFunc(s, unicode.IsLower) &&
+		(strings.ContainsFunc(s, unicode.IsUpper) || strings.ContainsAny(s, "@#$!%&*"))
+}
+
+// sameLabel compares ignoring case, with "_" and "-" for spaces.
+func sameLabel(text, words string) bool {
+	for i := range len(words) {
+		c := text[i]
+		if c >= 'A' && c <= 'Z' {
+			c |= 0x20
+		}
+		if c != words[i] && !(words[i] == ' ' && (c == '_' || c == '-')) {
+			return false
+		}
+	}
+	return true
 }

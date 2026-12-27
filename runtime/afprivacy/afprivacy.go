@@ -58,6 +58,8 @@ const (
 	IP      Kind = "IPADDR"
 	Address Kind = "ADDRESS"
 	Secret  Kind = "SECRET"
+	// Account is an account, passport, licence, policy or record number.
+	Account Kind = "ACCOUNT"
 	Person  Kind = "PERSON"
 	// Private is any other value a host wants hidden.
 	Private Kind = "PRIVATE"
@@ -65,11 +67,11 @@ const (
 	literal Kind = "TEXT"
 )
 
-var builtinKinds = []Kind{Email, Phone, Card, SSN, IBAN, IP, Address, Secret, Person, Private, literal}
+var builtinKinds = []Kind{Email, Phone, Card, SSN, IBAN, IP, Address, Secret, Account, Person, Private, literal}
 
 var nouns = map[Kind]string{
 	Email: "email", Phone: "phone number", Card: "card number", SSN: "social security number",
-	IBAN: "bank account", IP: "IP address", Address: "address", Secret: "key", Person: "name",
+	IBAN: "bank account", IP: "IP address", Address: "address", Secret: "secret", Account: "account number", Person: "name",
 }
 
 func noun(k Kind) string {
@@ -164,7 +166,8 @@ type Session struct {
 	mu      sync.Mutex
 	byToken map[string]entry
 	index   valueIndex
-	scanned map[string]struct{}
+	// scanned holds hashes of the texts already read, not the texts.
+	scanned map[[16]byte]struct{}
 	// replay maps restored model output to what the model wrote, so sending
 	// it back is byte for byte the same: signed reasoning must be.
 	replay map[string]string
@@ -191,7 +194,7 @@ func New(cfg Config) (*Session, error) {
 	s := &Session{
 		cfg: cfg, key: slices.Clone(cfg.Key), kinds: kinds,
 		byToken: map[string]entry{},
-		scanned: map[string]struct{}{}, replay: map[string]string{},
+		scanned: map[[16]byte]struct{}{}, replay: map[string]string{},
 	}
 	s.cfg.Key = nil
 	s.stats.Values = map[Kind]int{}
@@ -246,11 +249,13 @@ func (s *Session) Restore(text string) string {
 
 // learn records the private values in text.
 func (s *Session) learn(ctx context.Context, text string) error {
-	if len(text) < 3 {
+	if text == "" {
 		return nil
 	}
+	sum := sha256.Sum256([]byte(text))
+	id := [16]byte(sum[:16])
 	s.mu.Lock()
-	_, done := s.scanned[text]
+	_, done := s.scanned[id]
 	s.mu.Unlock()
 	if done {
 		return nil
@@ -289,7 +294,7 @@ func (s *Session) learn(ctx context.Context, text string) error {
 	for _, sp := range merge(spans) {
 		s.add(entry{value: text[sp.Start:sp.End], kind: sp.Kind}, !bounded(text, sp.Start, sp.End))
 	}
-	s.scanned[text] = struct{}{}
+	s.scanned[id] = struct{}{}
 	return nil
 }
 
@@ -393,6 +398,8 @@ func (s *Session) replaceMapped(text string, mapped bool) (string, offsets) {
 type valueIndex struct {
 	first [256]bool
 	by3   map[[3]byte][]*indexed
+	// short has the values of 1 or 2 bytes.
+	short map[string]*indexed
 	all   map[string]*indexed
 }
 
@@ -403,17 +410,18 @@ type indexed struct {
 
 func (x *valueIndex) add(v, token string, inWord bool) {
 	if x.all == nil {
-		x.all, x.by3 = map[string]*indexed{}, map[[3]byte][]*indexed{}
+		x.all, x.by3, x.short = map[string]*indexed{}, map[[3]byte][]*indexed{}, map[string]*indexed{}
 	}
 	// Only a plain word or number can be an accidental part of another.
 	inWord = inWord || strings.IndexFunc(v, func(r rune) bool { return !wordy(r) && r != ' ' }) >= 0
 	e := &indexed{v, token, inWord}
 	x.all[v] = e
+	x.first[v[0]] = true
 	if len(v) < 3 {
+		x.short[v] = e
 		return
 	}
 	k := [3]byte{v[0], v[1], v[2]}
-	x.first[v[0]] = true
 	x.by3[k] = append(x.by3[k], e)
 	// Longest first, so a full address wins over a part of it.
 	slices.SortStableFunc(x.by3[k], func(a, b *indexed) int { return len(b.value) - len(a.value) })
@@ -421,12 +429,19 @@ func (x *valueIndex) add(v, token string, inWord bool) {
 
 // at returns the length and placeholder of the known value at text[i:].
 func (x *valueIndex) at(text string, i int) (int, string) {
-	if !x.first[text[i]] || i+3 > len(text) {
+	if !x.first[text[i]] {
 		return 0, ""
 	}
-	for _, c := range x.by3[[3]byte{text[i], text[i+1], text[i+2]}] {
-		if strings.HasPrefix(text[i:], c.value) && (c.inWord || bounded(text, i, i+len(c.value))) {
-			return len(c.value), c.token
+	if i+3 <= len(text) {
+		for _, c := range x.by3[[3]byte{text[i], text[i+1], text[i+2]}] {
+			if strings.HasPrefix(text[i:], c.value) && (c.inWord || bounded(text, i, i+len(c.value))) {
+				return len(c.value), c.token
+			}
+		}
+	}
+	for n := min(2, len(text)-i); n > 0 && len(x.short) > 0; n-- {
+		if c := x.short[text[i:i+n]]; c != nil && (c.inWord || bounded(text, i, i+n)) {
+			return n, c.token
 		}
 	}
 	return 0, ""

@@ -143,6 +143,19 @@ func TestStreamThatStopsInsideAPlaceholder(t *testing.T) {
 	}
 }
 
+// One choice may finish while another is inside a placeholder.
+func TestChoicesEndOnTheirOwn(t *testing.T) {
+	srv, _ := provider(t, func(tok string) []string {
+		return []string{
+			`{"choices":[{"index":0,"delta":{"content":"A"},"finish_reason":"stop"},{"index":1,"delta":{"content":` + q("to "+tok[:9]) + `},"finish_reason":null}]}`,
+			`{"choices":[{"index":1,"delta":{"content":` + q(tok[9:]) + `},"finish_reason":"stop"}]}`, "[DONE]"}
+	})
+	out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
+	if err != nil || !strings.Contains(out, value) || strings.Contains(out, "private") {
+		t.Errorf("%s %v", out, err)
+	}
+}
+
 func TestResponsesStream(t *testing.T) {
 	srv, _ := provider(t, func(tok string) []string {
 		d := func(typ, item, delta string) string {

@@ -288,7 +288,7 @@ func (x *exchange) closeOpen(pick func(*channel) bool) []namedEvent {
 // event restores one event in place and returns the events to send before
 // it: the held-back ends of texts that are over.
 func (x *exchange) event(name string, n *node) []namedEvent {
-	pieces, scopes, over := x.pieces(n)
+	pieces, scopes, ended, over := x.pieces(n)
 	if len(pieces) == 0 && !over {
 		x.restore(n, "", nil, nil)
 		return nil
@@ -317,16 +317,19 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 		p.n.setStr(c.add(p.n.str))
 	}
 	if over {
-		// The event ends its own texts too.
-		x.closeOwn(pieces)
+		// The event ends its own texts too, but not those of another choice.
+		x.closeOwn(pieces, ended)
 	}
 	x.annotations(n)
 	x.restore(n, "", nil, skip)
 	return before
 }
 
-func (x *exchange) closeOwn(pieces []piece) {
+func (x *exchange) closeOwn(pieces []piece, ended map[string]bool) {
 	for _, p := range pieces {
+		if !ended[p.scope] {
+			continue
+		}
 		c := x.texts[p.id]
 		p.n.setStr(p.n.str + c.close())
 		for i, o := range x.open {
@@ -374,18 +377,19 @@ func responsesID(n *node, prefix string) string {
 }
 
 // pieces finds the partial texts in an event. over reports that the event
-// ends the open texts of its scopes, or all of them when it has none.
-func (x *exchange) pieces(n *node) (out []piece, scopes map[string]bool, over bool) {
+// ends the open texts of its scopes, or all of them when it has none, and
+// ended has the scopes, which are choices, that it ends for good.
+func (x *exchange) pieces(n *node) (out []piece, scopes, ended map[string]bool, over bool) {
 	if choices := n.get("choices"); choices != nil {
 		return x.chatPieces(n, choices)
 	}
 	typ := n.text("type")
 	switch {
 	case typ == "ping", typ == "keepalive", typ == "message_start":
-		return nil, nil, false
+		return nil, nil, nil, false
 	case typ == "content_block_start":
 		x.tools[index(n)] = n.get("content_block").text("name")
-		return nil, nil, true
+		return nil, nil, nil, true
 	case typ == "content_block_delta":
 		d := n.get("delta")
 		for _, k := range []string{"text", "thinking", "partial_json"} {
@@ -406,14 +410,14 @@ func (x *exchange) pieces(n *node) (out []piece, scopes map[string]bool, over bo
 				e.get("delta").put(k, stringNode(rest))
 				return e
 			}
-			return []piece{p}, nil, false
+			return []piece{p}, nil, nil, false
 		}
-		return nil, nil, true
+		return nil, nil, nil, true
 	case typ == "response.output_item.added":
 		if item := n.get("item"); item != nil {
 			x.tools[item.text("id")] = item.text("name")
 		}
-		return nil, nil, true
+		return nil, nil, nil, true
 	case strings.HasSuffix(typ, ".delta") && n.get("delta") != nil && n.get("delta").kind == '"' && !strings.Contains(typ, "audio.delta"):
 		prefix := strings.TrimSuffix(typ, ".delta")
 		p := piece{n: n.get("delta"), id: responsesID(n, prefix), mode: modeText}
@@ -429,21 +433,21 @@ func (x *exchange) pieces(n *node) (out []piece, scopes map[string]bool, over bo
 			e.put("delta", stringNode(rest))
 			return e
 		}
-		return []piece{p}, nil, false
+		return []piece{p}, nil, nil, false
 	}
-	return nil, nil, true
+	return nil, nil, nil, true
 }
 
-func (x *exchange) chatPieces(n, choices *node) (out []piece, scopes map[string]bool, over bool) {
+func (x *exchange) chatPieces(n, choices *node) (out []piece, scopes, ended map[string]bool, over bool) {
 	if len(choices.vals) == 0 {
-		return nil, nil, true
+		return nil, nil, nil, true
 	}
-	scopes = map[string]bool{}
+	scopes, ended = map[string]bool{}, map[string]bool{}
 	for _, ch := range choices.vals {
 		scope := index(ch)
 		delta := ch.get("delta")
 		if f := ch.get("finish_reason"); f != nil && f.kind == '"' {
-			over, scopes[scope] = true, true
+			over, scopes[scope], ended[scope] = true, true, true
 		}
 		// tail builds a chunk with only the delta that set makes.
 		tail := func(set func(delta *node, rest string)) func(string) *node {
@@ -513,5 +517,5 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, scopes map[string]
 			}
 		}
 	}
-	return out, scopes, over
+	return out, scopes, ended, over
 }

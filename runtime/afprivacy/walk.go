@@ -66,11 +66,22 @@ func (s *Session) collect(n *node, key string, free bool, slots *[]slot, docs *[
 				*slots = append(*slots, slot{n: v})
 				v.str = k.str
 			default:
+				if free {
+					v.label = k.str
+				}
 				s.collect(v, k.str, free, slots, docs)
 			}
 		}
 	case '[':
 		for _, v := range n.vals {
+			if free && v.kind == 0 && len(v.raw) >= 7 {
+				v.str = key
+				*slots = append(*slots, slot{n: v})
+				continue
+			}
+			if free {
+				v.label = key
+			}
 			s.collect(v, key, free, slots, docs)
 		}
 	case '"':
@@ -118,6 +129,9 @@ func (s *Session) learnNode(ctx context.Context, n *node) error {
 	if n.kind == 0 {
 		return s.learn(ctx, n.str+": "+n.raw)
 	}
+	if n.label != "" && len(n.str) <= 128 {
+		return s.learn(ctx, spaced(n.label)+": "+n.str)
+	}
 	return s.learnAny(ctx, n.str)
 }
 
@@ -149,9 +163,19 @@ func leaves(n *node, f func(*node) error) error {
 		}
 		if v := n.vals[i]; v.kind == 0 {
 			v.str = k.str
+		} else {
+			v.label = k.str
 		}
 	}
 	for _, v := range n.vals {
+		if n.kind == '[' {
+			// The items of {"phones": [...]} go by the array's key.
+			if v.kind == 0 {
+				v.str = n.label
+			} else {
+				v.label = n.label
+			}
+		}
 		switch {
 		case v.kind == '"' || v.kind == 0 && len(v.raw) >= 7:
 			if err := f(v); err != nil {
@@ -166,11 +190,27 @@ func leaves(n *node, f func(*node) error) error {
 	return nil
 }
 
+// spaced writes a key such as accountNumber as words.
+func spaced(key string) string {
+	var b strings.Builder
+	for i := range len(key) {
+		if i > 0 && key[i] >= 'A' && key[i] <= 'Z' && key[i-1] >= 'a' && key[i-1] <= 'z' {
+			b.WriteByte(' ')
+		}
+		b.WriteByte(key[i])
+	}
+	return b.String()
+}
+
 func (s *Session) learnAny(ctx context.Context, text string) error {
 	if n := embedded(text); n != nil {
 		return leaves(n, func(v *node) error {
 			if v.kind == 0 {
 				return s.learn(ctx, v.str+": "+v.raw)
+			}
+			// A key may be the label of a value: {"password": "..."}.
+			if v.label != "" && len(v.str) <= 128 {
+				return s.learn(ctx, spaced(v.label)+": "+v.str)
 			}
 			return s.learn(ctx, v.str)
 		})

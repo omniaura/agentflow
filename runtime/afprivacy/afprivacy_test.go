@@ -60,7 +60,16 @@ func TestRules(t *testing.T) {
 		{"not phones", "id 4155550123, at 1767225600, 2026-12-27 17:23:42, 1767225600123, v1.2.3, 100-200, $4,155,550", nil, ""},
 		{"commit, uuid and path", "7f3c2a1b9d 123e4567-e89b-12d3-a456-426614174000 /2026/12/27/415-555", nil, ""},
 		{"card", "4111 1111 1111 1111 and 378282246310005", []string{"4111 1111 1111 1111", "378282246310005"}, Card},
-		{"card that fails its check digit", "4111 1111 1111 1112", nil, ""},
+		{"mistyped card", "4111 1111 1111 1112, card 4111111111111112, 3742 912345 67890.", []string{"4111 1111 1111 1112", "4111111111111112", "3742 912345 67890"}, Card},
+		{"16 digits that are not a card", "4111111111111112 and 9111 1111 1111 1111", nil, ""},
+		{"toll-free and (+44)", "1-800-123-4567 or (+44) 7700 900123, not +20230215", []string{"1-800-123-4567", "(+44) 7700 900123"}, Phone},
+		{"street units", "146 County Rd 86, 94 Ratcliff Drive Southeast, 43 Oak Av", []string{"146 County Rd 86", "94 Ratcliff Drive Southeast", "43 Oak Av"}, Address},
+		{"an address by its label", "She lives at 214 Pachappa Hill", []string{"214 Pachappa Hill"}, Address},
+		{"labelled secrets", `password: hunter2! and "api_key": "Zx9.k2" PIN 4821, CVV is 123, PIN of 9283, password Rainbow@2023.`, []string{"hunter2!", "Zx9.k2", "4821", "123", "9283", "Rainbow@2023"}, Secret},
+		{"no secret", "The password is required. Reset password: click here. pin the note. passwords are bad", nil, ""},
+		{"labelled numbers", "Account number: 0012345678, passport no. X1234567, routing number 021000021", []string{"0012345678", "X1234567", "021000021"}, Account},
+		{"no number", "your account number is wrong, the passport office, being 12345", nil, ""},
+		{"documentation ip", "2001:0db8:85a3::8a2e:0370:7334 10.1.2.3", nil, ""},
 		{"ssn", "SSN 123-45-6789", []string{"123-45-6789"}, SSN},
 		{"impossible ssn", "000-45-6789 666-45-6789 123-00-6789", nil, ""},
 		{"iban", "pay GB82 WEST 1234 5698 7654 32 today or DE89370400440532013000", []string{"GB82 WEST 1234 5698 7654 32", "DE89370400440532013000"}, IBAN},
@@ -128,6 +137,46 @@ func TestValueFoundOnceIsReplacedEverywhere(t *testing.T) {
 	redact(t, s, "phone 4155550123")
 	if out := redact(t, s, "ref 4155550123, not 41555501234"); strings.Contains(out, "4155550123,") || !strings.Contains(out, "41555501234") {
 		t.Fatal(out)
+	}
+}
+
+func TestJSONKeysAreLabels(t *testing.T) {
+	s := newSession(t)
+	const text = `{"accountNumber":"77120045","n":{"password":"correct-horse-9"},"order":"77120046"}`
+	if err := s.learnAny(context.Background(), text); err != nil {
+		t.Fatal(err)
+	}
+	out := s.replaceAny(text)
+	if strings.Contains(out, "77120045") || strings.Contains(out, "horse") || !strings.Contains(out, "77120046") || s.Restore(out) != text {
+		t.Error(out)
+	}
+}
+
+func TestNumbersInArraysAndShortValues(t *testing.T) {
+	s := newSession(t, func(c *Config) {
+		c.Detectors = append(c.Detectors, Rules(), Known("BADGE", "Zq7"), DetectorFunc(func(_ context.Context, text string) ([]Span, error) {
+			if i := strings.Index(text, "room 7B"); i >= 0 {
+				return []Span{{i + 5, i + 7, Private}}, nil
+			}
+			return nil, nil
+		}))
+	})
+	m := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
+	native := `[{"type":"tool_use","name":"fax","input":{"phones":[4155550123,5],"deep":[[{"phone":["4155550124"]}]]}}]`
+	_, err := s.Wrap(m).Complete(context.Background(), afagent.Request{Messages: []afagent.Message{
+		{Role: afagent.Assistant, Content: "in room 7B, not 17B", ToolCalls: []afagent.ToolCall{{Name: "fax", Arguments: `{"phones":[4155550125]}`}},
+			Native: &afagent.Native{Data: json.RawMessage(native)}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := wire(t, m.seen[0])
+	for _, leak := range []string{"4155550123", "4155550124", "4155550125", "room 7B"} {
+		if strings.Contains(sent, leak) {
+			t.Errorf("%s left in %s", leak, sent)
+		}
+	}
+	if !strings.Contains(sent, "17B") {
+		t.Error(sent)
 	}
 }
 
