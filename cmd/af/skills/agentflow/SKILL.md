@@ -256,6 +256,9 @@ Answers customer questions about their orders.
   implements `afthread.Runs`, Run records the run and the agent's events itself. Agents message
   each other through `afthread.Messenger` (Send queues on the
   recipient's inbox; replies come back the same way), with `CanMessage` for permissions.
+- Private values: `runtime/afprivacy` replaces emails, phones, cards, keys and names the host supplies with
+  placeholders before a request leaves, and restores them in answers and tool calls. Set `Model: session.Wrap(m)`
+  and `ValidateToolCall: session.CheckToolCall`. It doesn't find unknown names or read images and PDFs.
 - Long conversations: `runtime/afcompact`. Set `BeforeTurn: (&afcompact.Compactor{Budget: n,
   Summarize: afcompact.Summarize(model), SummarizeChunk: afcompact.SummarizeChunk(model)}).BeforeTurn`.
   It microcompacts old tool results, condenses large ones in parallel chunks (Digest), then folds

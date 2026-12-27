@@ -1,0 +1,453 @@
+// Package afprivacy keeps private values out of model requests. Before a
+// request leaves for a provider it replaces emails, phone numbers, cards,
+// keys and other private values with placeholders such as
+// EMAIL_zqk7m2x4a9, and it puts the real values back in the answer, in
+// streamed text and in tool calls.
+//
+//	key, err := afprivacy.DeriveKey(userKey, "chat", threadID)
+//	session, err := afprivacy.New(afprivacy.Config{Key: key})
+//	agent.Model = session.Wrap(model)
+//	agent.ValidateToolCall = session.CheckToolCall
+//
+// Code that calls a provider SDK directly uses Session.Middleware or
+// Session.Transport instead of Wrap. Use one of them, not both.
+//
+// A placeholder is a keyed hash of the value, so a value has the same
+// placeholder in every request of a conversation without anything being
+// stored: the map from placeholders to values is rebuilt in memory from each
+// request. Text the host saves always holds real values.
+//
+// # Limits
+//
+// This lowers what a provider sees. It is not anonymity. Detectors miss
+// values: the built-in rules find formats, not names, so a name is hidden
+// only when the host supplies it with Known or a Detector of its own.
+// Indirect descriptions, images, PDFs and audio pass through. A value that a
+// tool sends to another service arrives there in full, unless Config.Tool
+// says otherwise.
+package afprivacy
+
+import (
+	"context"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/omniaura/agentflow/runtime/afagent"
+)
+
+// Kind is what sort of value a placeholder stands for. It is the visible
+// part of a placeholder: 2 to 12 upper-case letters.
+type Kind string
+
+const (
+	Email   Kind = "EMAIL"
+	Phone   Kind = "PHONE"
+	Card    Kind = "CARD"
+	SSN     Kind = "SSN"
+	IBAN    Kind = "IBAN"
+	IP      Kind = "IPADDR"
+	Address Kind = "ADDRESS"
+	Secret  Kind = "SECRET"
+	Person  Kind = "PERSON"
+	// Private is any other value a host wants hidden.
+	Private Kind = "PRIVATE"
+	// literal is user text that already looks like a placeholder.
+	literal Kind = "TEXT"
+)
+
+var builtinKinds = []Kind{Email, Phone, Card, SSN, IBAN, IP, Address, Secret, Person, Private, literal}
+
+var nouns = map[Kind]string{
+	Email: "email", Phone: "phone number", Card: "card number", SSN: "social security number",
+	IBAN: "bank account", IP: "IP address", Address: "address", Secret: "key", Person: "name",
+}
+
+func noun(k Kind) string {
+	if n := nouns[k]; n != "" {
+		return n
+	}
+	return "value"
+}
+
+// ToolAction is what happens to placeholders in a tool call's arguments.
+type ToolAction int
+
+const (
+	// RestoreArgs gives the tool the real values. It is the default.
+	RestoreArgs ToolAction = iota
+	// MaskArgs gives the tool a description, such as "[private email]".
+	MaskArgs
+	// RefuseArgs makes CheckToolCall reject a call that uses a placeholder.
+	RefuseArgs
+)
+
+// Config configures a Session.
+type Config struct {
+	// Key makes the conversation's placeholders. It is required, at least
+	// 16 bytes, and secret: whoever has it can test guesses against
+	// placeholders. See DeriveKey.
+	Key []byte
+	// Detectors find the private values; nil means Rules().
+	Detectors []Detector
+	// Allow reports values to send as they are, such as the host's own
+	// support address, or a kind the task needs to read.
+	Allow func(kind Kind, value string) bool
+	// Tool picks what a tool's arguments get; nil restores all of them.
+	Tool func(tool string) ToolAction
+	// Kinds are the Detectors' kinds besides the built-in ones.
+	Kinds []Kind
+	// NoNote leaves out the note that tells the model about placeholders.
+	NoNote bool
+}
+
+// Note is added to the system prompt, so the model copies placeholders and
+// doesn't guess at what they hide.
+const Note = "Some private values in this conversation were replaced with placeholders, " +
+	"such as EMAIL_zq followed by 8 characters. Each one stands for one real value and the user sees the real value. " +
+	"Use a placeholder exactly as written wherever you would use the value, including in tool calls. " +
+	"Never invent or change one, and don't mention placeholders to the user. " +
+	"Answer normally in every other way. Only when a task depends on the hidden characters themselves, " +
+	"such as spelling a value, say that you can't read that value instead of guessing."
+
+// DeriveKey derives a conversation's Config.Key from a secret the host
+// already keeps for the user. scope names the conversation. Nothing needs
+// to be stored: deleting or rotating the secret does the same to every key
+// derived from it.
+func DeriveKey(secret []byte, scope ...string) ([]byte, error) {
+	if len(secret) < 16 {
+		return nil, errors.New("afprivacy: the secret is shorter than 16 bytes")
+	}
+	info := []byte("agentflow/afprivacy/v1")
+	for _, s := range scope {
+		info = binary.BigEndian.AppendUint32(info, uint32(len(s)))
+		info = append(info, s...)
+	}
+	return hkdf.Key(sha256.New, secret, nil, string(info), 32)
+}
+
+// Stats counts what a session did. It holds no values.
+type Stats struct {
+	// Values is the distinct private values found, by kind.
+	Values map[Kind]int
+	// Replaced and Restored count placeholders written and read back.
+	Replaced, Restored int
+	// Unknown counts placeholders the model altered or made up.
+	Unknown int
+	// Withheld counts values kept out of image addresses, masked, or refused.
+	Withheld int
+	// Opaque counts images, files and audio that were sent unread.
+	Opaque int
+}
+
+type entry struct {
+	value string
+	kind  Kind
+}
+
+// Session holds one conversation's map in memory. It is safe for concurrent
+// use. Keep it for as long as one agent run, or longer, and never store it.
+type Session struct {
+	cfg   Config
+	key   []byte
+	kinds []Kind
+
+	mu      sync.Mutex
+	byToken map[string]entry
+	index   valueIndex
+	scanned map[string]struct{}
+	// replay maps restored model output to what the model wrote, so sending
+	// it back is byte for byte the same: signed reasoning must be.
+	replay map[string]string
+	stats  Stats
+}
+
+// New starts a session.
+func New(cfg Config) (*Session, error) {
+	if len(cfg.Key) < 16 {
+		return nil, errors.New("afprivacy: Config.Key is shorter than 16 bytes")
+	}
+	if cfg.Detectors == nil {
+		cfg.Detectors = []Detector{Rules()}
+	}
+	kinds := slices.Clone(builtinKinds)
+	for _, k := range cfg.Kinds {
+		if len(k) < 2 || len(k) > 12 || strings.Trim(string(k), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
+			return nil, fmt.Errorf("afprivacy: kind %q is not 2 to 12 upper-case letters", string(k))
+		}
+		if !slices.Contains(kinds, k) {
+			kinds = append(kinds, k)
+		}
+	}
+	s := &Session{
+		cfg: cfg, key: slices.Clone(cfg.Key), kinds: kinds,
+		byToken: map[string]entry{},
+		scanned: map[string]struct{}{}, replay: map[string]string{},
+	}
+	s.cfg.Key = nil
+	s.stats.Values = map[Kind]int{}
+	return s, nil
+}
+
+// Format keeps the map and key out of logs, whatever the verb.
+func (s *Session) Format(f fmt.State, _ rune) { io.WriteString(f, "afprivacy.Session") }
+
+// MarshalJSON keeps the map and key out of JSON.
+func (s *Session) MarshalJSON() ([]byte, error) { return []byte(`"afprivacy.Session"`), nil }
+
+// Stats returns the counts so far.
+func (s *Session) Stats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.stats
+	st.Values = make(map[Kind]int, len(s.stats.Values))
+	for k, n := range s.stats.Values {
+		st.Values[k] = n
+	}
+	return st
+}
+
+// Prime finds the private values in texts without sending them. Give it
+// text that was trimmed from the conversation when provider state, such as
+// encrypted reasoning, can still mention it.
+func (s *Session) Prime(ctx context.Context, texts ...string) error {
+	for _, t := range texts {
+		if err := s.learn(ctx, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Redact returns text with its private values replaced. Every value the
+// session has seen is replaced, not only the ones detected in text.
+func (s *Session) Redact(ctx context.Context, text string) (string, error) {
+	if err := s.learn(ctx, text); err != nil {
+		return "", err
+	}
+	return s.replace(text), nil
+}
+
+// Restore returns model text with its placeholders replaced by the real
+// values. One that is altered or made up becomes "[private email]".
+func (s *Session) Restore(text string) string {
+	r := s.restorer(modeText, RestoreArgs)
+	return r.push(text) + r.flush()
+}
+
+// learn records the private values in text.
+func (s *Session) learn(ctx context.Context, text string) error {
+	if len(text) < 3 {
+		return nil
+	}
+	s.mu.Lock()
+	_, done := s.scanned[text]
+	s.mu.Unlock()
+	if done {
+		return nil
+	}
+	var spans []Span
+	for _, d := range s.cfg.Detectors {
+		found, err := d.Detect(ctx, text)
+		if err != nil {
+			// Not wrapped with any text: a detector's error may hold it.
+			return fmt.Errorf("afprivacy: a detector failed (%T)", err)
+		}
+		for _, sp := range found {
+			if sp.Start < 0 || sp.End > len(text) || sp.Start >= sp.End {
+				return errors.New("afprivacy: a detector returned a span outside the text")
+			}
+			if !slices.Contains(s.kinds, sp.Kind) {
+				sp.Kind = Private
+			}
+			if s.cfg.Allow == nil || !s.cfg.Allow(sp.Kind, text[sp.Start:sp.End]) {
+				spans = append(spans, sp)
+			}
+		}
+	}
+	for i := 0; i < len(text); i++ {
+		if _, code, st := s.match(text, i); st == matchFull {
+			end := code
+			for end < len(text) && isCode(text[end]) {
+				end++
+			}
+			spans = append(spans, Span{Start: i, End: end, Kind: literal})
+			i = end - 1
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sp := range merge(spans) {
+		s.add(entry{value: text[sp.Start:sp.End], kind: sp.Kind}, !bounded(text, sp.Start, sp.End))
+	}
+	s.scanned[text] = struct{}{}
+	return nil
+}
+
+// merge joins overlapping spans, keeping the kind of the longer one.
+func merge(spans []Span) []Span {
+	slices.SortFunc(spans, func(a, b Span) int {
+		if a.Start != b.Start {
+			return a.Start - b.Start
+		}
+		return b.End - a.End
+	})
+	var out []Span
+	for _, sp := range spans {
+		if n := len(out); n > 0 && sp.Start < out[n-1].End {
+			if last := &out[n-1]; sp.End > last.End {
+				if sp.End-sp.Start > last.End-last.Start {
+					last.Kind = sp.Kind
+				}
+				last.End = sp.End
+			}
+			continue
+		}
+		out = append(out, sp)
+	}
+	return out
+}
+
+const (
+	codeLen = 8
+	// maxCode bounds how much of a malformed code is swallowed.
+	maxCode = 24
+	marker  = "_zq"
+)
+
+// The alphabet leaves out l, o, 0 and 1.
+var codes = base32.NewEncoding("abcdefghijkmnpqrstuvwxyz23456789").WithPadding(base32.NoPadding)
+
+// add gives e a placeholder. inWord means e was found as part of a longer
+// word, so it is replaced there too. The caller holds mu.
+func (s *Session) add(e entry, inWord bool) {
+	// One value has one placeholder, whatever kind it is found as later.
+	if known := s.index.all[e.value]; known != nil {
+		known.inWord = known.inWord || inWord
+		return
+	}
+	for n := byte(0); ; n++ {
+		m := hmac.New(sha256.New, s.key)
+		m.Write([]byte{n})
+		io.WriteString(m, string(e.kind))
+		m.Write([]byte{0})
+		io.WriteString(m, e.value)
+		token := string(e.kind) + marker + codes.EncodeToString(m.Sum(nil))[:codeLen]
+		if _, taken := s.byToken[token]; taken {
+			continue
+		}
+		s.byToken[token] = e
+		s.index.add(e.value, token, inWord)
+		s.stats.Values[e.kind]++
+		return
+	}
+}
+
+// replace swaps every known value in text for its placeholder.
+func (s *Session) replace(text string) string {
+	out, _ := s.replaceMapped(text, false)
+	return out
+}
+
+func (s *Session) replaceMapped(text string, mapped bool) (string, offsets) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if raw, ok := s.replay[text]; ok {
+		return raw, nil
+	}
+	var b strings.Builder
+	var off offsets
+	last := 0
+	for i := 0; i < len(text); {
+		n, token := s.index.at(text, i)
+		if n == 0 {
+			i++
+			continue
+		}
+		b.WriteString(text[last:i])
+		if mapped {
+			off.add(text[last:i], token, text[i:i+n])
+		}
+		b.WriteString(token)
+		s.stats.Replaced++
+		i += n
+		last = i
+	}
+	if last == 0 {
+		return text, nil
+	}
+	b.WriteString(text[last:])
+	return b.String(), off
+}
+
+// valueIndex finds known values in text without a pass per value.
+type valueIndex struct {
+	first [256]bool
+	by3   map[[3]byte][]*indexed
+	all   map[string]*indexed
+}
+
+type indexed struct {
+	value, token string
+	inWord       bool
+}
+
+func (x *valueIndex) add(v, token string, inWord bool) {
+	if x.all == nil {
+		x.all, x.by3 = map[string]*indexed{}, map[[3]byte][]*indexed{}
+	}
+	// Only a plain word or number can be an accidental part of another.
+	inWord = inWord || strings.IndexFunc(v, func(r rune) bool { return !wordy(r) && r != ' ' }) >= 0
+	e := &indexed{v, token, inWord}
+	x.all[v] = e
+	if len(v) < 3 {
+		return
+	}
+	k := [3]byte{v[0], v[1], v[2]}
+	x.first[v[0]] = true
+	x.by3[k] = append(x.by3[k], e)
+	// Longest first, so a full address wins over a part of it.
+	slices.SortStableFunc(x.by3[k], func(a, b *indexed) int { return len(b.value) - len(a.value) })
+}
+
+// at returns the length and placeholder of the known value at text[i:].
+func (x *valueIndex) at(text string, i int) (int, string) {
+	if !x.first[text[i]] || i+3 > len(text) {
+		return 0, ""
+	}
+	for _, c := range x.by3[[3]byte{text[i], text[i+1], text[i+2]}] {
+		if strings.HasPrefix(text[i:], c.value) && (c.inWord || bounded(text, i, i+len(c.value))) {
+			return len(c.value), c.token
+		}
+	}
+	return 0, ""
+}
+
+// bounded reports whether text[start:end] isn't part of a longer word.
+func bounded(text string, start, end int) bool {
+	first, _ := utf8.DecodeRuneInString(text[start:end])
+	last, _ := utf8.DecodeLastRuneInString(text[start:end])
+	before, _ := utf8.DecodeLastRuneInString(text[:start])
+	after, _ := utf8.DecodeRuneInString(text[end:])
+	return (start == 0 || !wordy(first) || !wordy(before) || joiner(before) || joiner(first)) &&
+		(end == len(text) || !wordy(last) || !wordy(after) || joiner(after) || joiner(last))
+}
+
+// CheckToolCall refuses a call whose arguments hold a placeholder that was
+// altered or made up, or that Config.Tool refuses. Use it as an agent's
+// ValidateToolCall: the model is told and can try again.
+func (s *Session) CheckToolCall(_ context.Context, call afagent.ToolCall) error {
+	if strings.Contains(call.Arguments, withheldPrefix) {
+		return errors.New("the call used a private value this tool can't have, or a placeholder that doesn't exist. Copy placeholders exactly as they appear in the conversation")
+	}
+	return nil
+}

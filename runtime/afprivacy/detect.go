@@ -1,0 +1,588 @@
+package afprivacy
+
+import (
+	"context"
+	"net/netip"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// Span is one private value in a text: text[Start:End].
+type Span struct {
+	Start, End int
+	Kind       Kind
+}
+
+// Detector finds private values. Detect runs before every request on text it
+// hasn't seen, so it should be fast, and it must be safe for concurrent use.
+// Its error stops the request: nothing is sent unread.
+type Detector interface {
+	Detect(ctx context.Context, text string) ([]Span, error)
+}
+
+// DetectorFunc adapts a function to a Detector.
+type DetectorFunc func(ctx context.Context, text string) ([]Span, error)
+
+func (f DetectorFunc) Detect(ctx context.Context, text string) ([]Span, error) { return f(ctx, text) }
+
+// Rules finds values by their format: emails, phone numbers, payment cards,
+// US social security numbers, IBANs, public IP addresses, street addresses
+// and API keys. With kinds, it finds only those. It doesn't find names.
+func Rules(kinds ...Kind) Detector {
+	return DetectorFunc(func(_ context.Context, text string) ([]Span, error) {
+		spans := scan(text)
+		if len(kinds) > 0 {
+			spans = slices.DeleteFunc(spans, func(s Span) bool { return !slices.Contains(kinds, s.Kind) })
+		}
+		return spans, nil
+	})
+}
+
+// Known finds exact values the host already has, such as an account number.
+// Letter case is ignored for values of 5 characters or more.
+func Known(kind Kind, values ...string) Detector {
+	var x valueIndex
+	for _, v := range values {
+		if v = strings.TrimSpace(v); len(v) >= 3 && x.all[fold(v)] == nil {
+			x.add(fold(v), v, false)
+		}
+	}
+	return DetectorFunc(func(_ context.Context, text string) ([]Span, error) {
+		var spans []Span
+		if x.all == nil {
+			return nil, nil
+		}
+		folded := fold(text)
+		for i := 0; i < len(folded); i++ {
+			if n, v := x.at(folded, i); n > 0 && (n >= 5 || text[i:i+n] == v) {
+				spans = append(spans, Span{i, i + n, kind})
+				i += n - 1
+			}
+		}
+		return spans, nil
+	})
+}
+
+// KnownNames finds people the host knows, such as the user and their
+// contacts, by full name and by each part of it. Each part has its own
+// placeholder, so "Ana Ruiz" and "Ana" read as the same person. A part that
+// is also a common word, such as "May", is found only within the full name,
+// which then has one placeholder.
+func KnownNames(names ...string) Detector {
+	var full, parts []string
+	for _, name := range names {
+		words := strings.Fields(name)
+		if len(words) > 1 {
+			full = append(full, strings.Join(words, " "))
+		}
+		for _, w := range words {
+			w = strings.Trim(w, ".,()\"'")
+			if !plain(w) {
+				parts = append(parts, w)
+			}
+		}
+	}
+	whole, part := Known(Person, full...), Known(Person, parts...)
+	return DetectorFunc(func(ctx context.Context, text string) ([]Span, error) {
+		spans, _ := part.Detect(ctx, text)
+		found, _ := whole.Detect(ctx, text)
+		for _, sp := range found {
+			at := sp.Start
+			if slices.ContainsFunc(strings.Fields(text[sp.Start:sp.End]), plain) {
+				spans = append(spans, sp)
+				continue
+			}
+			for _, w := range strings.SplitAfter(text[sp.Start:sp.End], " ") {
+				spans = append(spans, Span{at, at + len(strings.TrimSpace(w)), Person})
+				at += len(w)
+			}
+		}
+		return spans, nil
+	})
+}
+
+// plain reports a part of a name that can't be hidden on its own.
+func plain(word string) bool {
+	word = strings.Trim(word, ".,()\"'")
+	return len(word) < 3 || commonWords[strings.ToLower(word)]
+}
+
+var commonWords = func() map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(`will may mark grace hope rose art bill april june august summer autumn
+		grant chase drew faith joy sky hunter dawn jack pat rich rob sue ray gene dean guy frank earnest
+		miles page lane brook brooks field fields hill wood woods stone rivers banks bush green brown black
+		white gray grey young king knight bishop cook baker butler carter mason miller potter smith taylor
+		turner walker long short best moon day week early price sharp swift love heart star angel van von der
+		den the and for del los las san mac ivy olive violet ruby pearl amber crystal jade iris lily
+		daisy penny tiffany paris london austin dallas jordan israel chad kitty bob sunny max ace major
+		earl duke prince basil sage reed cliff glen forest heath dale rusty dusty sandy misty stormy rain`) {
+		m[w] = true
+	}
+	return m
+}()
+
+// fold lower-cases ASCII only, so offsets stay the same.
+func fold(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := []byte(s)
+			for ; i < len(b); i++ {
+				if b[i] >= 'A' && b[i] <= 'Z' {
+					b[i] |= 0x20
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+func digit(c byte) bool  { return c >= '0' && c <= '9' }
+func letter(c byte) bool { return c|0x20 >= 'a' && c|0x20 <= 'z' }
+func alnum(c byte) bool  { return digit(c) || letter(c) }
+
+// scan is one pass over text that tries a rule only where one can start.
+func scan(text string) []Span {
+	var spans []Span
+	found := func(start, end int, k Kind) int {
+		spans = append(spans, Span{start, end, k})
+		return end - 1
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		start := i == 0 || !alnum(text[i-1])
+		switch {
+		case c == '@':
+			if s, e, ok := email(text, i); ok {
+				i = found(s, e, Email)
+			}
+		case !start:
+		case c == '-' && strings.HasPrefix(text[i:], "-----BEGIN "):
+			if e, ok := pem(text, i); ok {
+				i = found(i, e, Secret)
+			}
+		case c == ':' && strings.HasPrefix(text[i:], "::"):
+			if e, ok := ipv6(text, i); ok {
+				i = found(i, e, IP)
+			}
+		case digit(c) || c == '+' || c == '(':
+			if e, k, ok := number(text, i); ok {
+				i = found(i, e, k)
+			}
+		case letter(c):
+			if e, ok := secret(text, i); ok {
+				i = found(i, e, Secret)
+			} else if e, ok := iban(text, i); ok {
+				i = found(i, e, IBAN)
+			} else if e, ok := ipv6(text, i); ok {
+				i = found(i, e, IP)
+			}
+		}
+	}
+	return spans
+}
+
+func emailLocal(c byte) bool { return alnum(c) || strings.IndexByte("._%+-'", c) >= 0 || c >= 0x80 }
+func host(c byte) bool       { return alnum(c) || c == '-' || c == '.' || c >= 0x80 }
+
+var fileSuffixes = []string{"png", "jpg", "jpeg", "gif", "svg", "webp", "css", "js", "ts", "tsx", "json", "html"}
+
+func email(text string, at int) (int, int, bool) {
+	s := at
+	for s > 0 && at-s < 64 && emailLocal(text[s-1]) {
+		s--
+	}
+	for s < at && strings.IndexByte(".'-%+", text[s]) >= 0 {
+		s++
+	}
+	e := at + 1
+	for e < len(text) && e-at < 255 && host(text[e]) {
+		e++
+	}
+	for e > at+1 && (text[e-1] == '.' || text[e-1] == '-') {
+		e--
+	}
+	domain := fold(text[at+1 : e])
+	dot := strings.LastIndexByte(domain, '.')
+	if s == at || dot < 1 || len(domain)-dot < 3 || digit(domain[dot+1]) {
+		return 0, 0, false
+	}
+	// git@host:path is an address of a repository, not of a person.
+	if text[s:at] == "git" || slices.Contains(fileSuffixes, domain[dot+1:]) {
+		return 0, 0, false
+	}
+	// Reserved for documentation (RFC 2606): tool descriptions use them.
+	for _, d := range []string{"example.com", "example.org", "example.net"} {
+		if domain == d || strings.HasSuffix(domain, "."+d) {
+			return 0, 0, false
+		}
+	}
+	return s, e, true
+}
+
+func pem(text string, i int) (int, bool) {
+	line := text[i:min(len(text), i+80)]
+	if !strings.Contains(line, "PRIVATE KEY") {
+		return 0, false
+	}
+	const end = "-----END "
+	j := strings.Index(text[i:], end)
+	if j < 0 {
+		return len(text), true
+	}
+	j += i + len(end)
+	if k := strings.Index(text[j:], "-----"); k >= 0 && k < 60 {
+		return j + k + 5, true
+	}
+	return j, true
+}
+
+// secretPrefixes start well-known keys, with the fewest characters after.
+var secretPrefixes = []struct {
+	prefix string
+	rest   int
+}{
+	{"sk-", 20}, {"sk_live_", 16}, {"sk_test_", 16}, {"rk_live_", 16}, {"rk_test_", 16}, {"whsec_", 16},
+	{"ghp_", 30}, {"gho_", 30}, {"ghu_", 30}, {"ghs_", 30}, {"ghr_", 30}, {"github_pat_", 30}, {"glpat-", 18},
+	{"xoxb-", 20}, {"xoxp-", 20}, {"xoxa-", 20}, {"xoxr-", 20}, {"xapp-", 20},
+	{"AKIA", 16}, {"ASIA", 16}, {"AIza", 30}, {"ya29.", 20}, {"hf_", 30}, {"npm_", 30}, {"pypi-", 30}, {"SG.", 40},
+}
+
+// maxKey bounds the scan for a key's end.
+const maxKey = 512
+
+func keyChar(c byte) bool { return alnum(c) || c == '_' || c == '-' }
+
+func secret(text string, i int) (int, bool) {
+	switch text[i] {
+	case 's', 'S', 'r', 'w', 'g', 'x', 'A', 'y', 'h', 'n', 'p':
+		for _, p := range secretPrefixes {
+			if !strings.HasPrefix(text[i:], p.prefix) {
+				continue
+			}
+			e, digits := i+len(p.prefix), 0
+			for e < len(text) && e-i < maxKey && (keyChar(text[e]) || p.prefix == "SG." && text[e] == '.') {
+				if digit(text[e]) {
+					digits++
+				}
+				e++
+			}
+			if e-i-len(p.prefix) >= p.rest && digits > 0 {
+				return e, true
+			}
+		}
+	case 'e':
+		// A JWT: three base64url parts, the first a JSON object.
+		if !strings.HasPrefix(text[i:], "eyJ") {
+			return 0, false
+		}
+		e, dots := i, 0
+		for e < len(text) && (dots > 0 || e-i < maxKey) && e-i < 16*maxKey && (keyChar(text[e]) || text[e] == '.' && dots < 2) {
+			if text[e] == '.' {
+				dots++
+			}
+			e++
+		}
+		return e, dots == 2 && e-i > 40
+	}
+	return 0, false
+}
+
+func iban(text string, i int) (int, bool) {
+	if i+15 > len(text) || !letter(text[i+1]) || !digit(text[i+2]) || !digit(text[i+3]) || text[i] >= 'a' || text[i+1] >= 'a' {
+		return 0, false
+	}
+	var compact []byte
+	e := i
+	for j := i; j < len(text) && len(compact) < 34; j++ {
+		c := text[j]
+		if c == ' ' && len(compact)%4 == 0 && j+1 < len(text) && alnum(text[j+1]) {
+			continue
+		}
+		if !digit(c) && (c < 'A' || c > 'Z') {
+			break
+		}
+		compact = append(compact, c)
+		// The longest prefix that checks out is the IBAN: what follows
+		// after a space may be the next word.
+		if len(compact) >= 15 && (j+1 == len(text) || !alnum(text[j+1])) && mod97(compact) {
+			e = j + 1
+		}
+	}
+	return e, e > i
+}
+
+func mod97(iban []byte) bool {
+	rem := 0
+	for i := range iban {
+		c := iban[(i+4)%len(iban)]
+		if digit(c) {
+			rem = (rem*10 + int(c-'0')) % 97
+		} else {
+			rem = (rem*100 + int(c-'A') + 10) % 97
+		}
+	}
+	return rem == 1
+}
+
+func ipv6(text string, i int) (int, bool) {
+	e, colons := i, 0
+	for e < len(text) && e-i < 46 && (digit(text[e]) || text[e] == ':' || text[e] == '.' || text[e]|0x20 >= 'a' && text[e]|0x20 <= 'f') {
+		if text[e] == ':' {
+			colons++
+		}
+		e++
+	}
+	if colons < 2 || colons > 7 || e < len(text) && alnum(text[e]) {
+		return 0, false
+	}
+	for e > i && (text[e-1] == '.' || text[e-1] == ':' && !strings.HasSuffix(text[i:e], "::")) {
+		e--
+	}
+	a, err := netip.ParseAddr(text[i:e])
+	return e, err == nil && publicIP(a)
+}
+
+var docNets = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}
+
+func publicIP(a netip.Addr) bool {
+	return a.IsGlobalUnicast() && !a.IsPrivate() && !docNets[0].Contains(a)
+}
+
+// number tries what starts with a digit, "+" or "(": an IP address, a card,
+// a social security number, a phone number or a street address.
+func number(text string, i int) (int, Kind, bool) {
+	if i > 0 {
+		// Part of a decimal, a path, an ID, a variable or a date.
+		if p := text[i-1]; p == '_' || p == '#' || p == '$' || digit(text[i]) && (p == '-' || p == '.' || p == '/') && i > 1 && alnum(text[i-2]) {
+			return 0, "", false
+		}
+	}
+	// The run of digits and separators, and its digit groups.
+	var digits []byte
+	var groups []int
+	var ends []int
+	e, n := i, 0
+	if text[e] == '+' || text[e] == '(' {
+		e++
+	}
+	dots, spaces := 0, 0
+	for j := e; j < len(text) && len(digits) < 20; j++ {
+		c := text[j]
+		if digit(c) {
+			digits = append(digits, c)
+			n++
+			e = j + 1
+			continue
+		}
+		if n > 0 {
+			groups, ends, n = append(groups, n), append(ends, e), 0
+		}
+		if strings.IndexByte(" -.()", c) < 0 || j-e >= 2 {
+			break
+		}
+		switch c {
+		case '.':
+			dots++
+		case ' ':
+			spaces++
+		}
+	}
+	if n > 0 {
+		groups, ends = append(groups, n), append(ends, e)
+	}
+	if len(groups) == 0 {
+		return 0, "", false
+	}
+	whole := e == len(text) || !alnum(text[e]) && text[e] != '_'
+	if digit(text[i]) {
+		if end, ok := ipv4(text, i); ok {
+			return end, IP, true
+		}
+		if end, ok := ipv6(text, i); ok {
+			return end, IP, true
+		}
+		if whole && dots == 0 && card(digits, groups) {
+			return e, Card, true
+		}
+		if end, ok := ssn(text, i, digits, groups, ends); ok {
+			return end, SSN, true
+		}
+		if end, ok := street(text, i, groups[0]); ok {
+			return end, Address, true
+		}
+	}
+	if end, ok := phone(text, i, digits, groups, ends); ok {
+		return end, Phone, true
+	}
+	return 0, "", false
+}
+
+func ipv4(text string, i int) (int, bool) {
+	e := i
+	for e < len(text) && e-i < 16 && (digit(text[e]) || text[e] == '.') {
+		e++
+	}
+	for e > i && text[e-1] == '.' {
+		e--
+	}
+	if strings.Count(text[i:e], ".") != 3 || e < len(text) && (alnum(text[e]) || text[e] == '_') {
+		return 0, false
+	}
+	a, err := netip.ParseAddr(text[i:e])
+	return e, err == nil && publicIP(a) && !cue(text, i, "version", "release")
+}
+
+func card(d []byte, groups []int) bool {
+	p := func(n int) int {
+		v := 0
+		for _, c := range d[:n] {
+			v = v*10 + int(c-'0')
+		}
+		return v
+	}
+	if len(d) < 13 || len(d) > 19 || len(groups) > 5 {
+		return false
+	}
+	ok := false
+	switch n := len(d); {
+	case d[0] == '4':
+		ok = n == 13 || n == 16 || n == 19
+	case p(2) >= 51 && p(2) <= 55, p(4) >= 2221 && p(4) <= 2720, p(2) == 35, p(4) == 6011, p(2) == 65, p(3) >= 644 && p(3) <= 649:
+		ok = n == 16
+	case p(2) == 34, p(2) == 37:
+		ok = n == 15
+	case p(2) == 62:
+		ok = n >= 16
+	case p(2) == 30, p(2) == 36, p(2) == 38:
+		ok = n == 14
+	}
+	if !ok {
+		return false
+	}
+	sum := 0
+	for i := range d {
+		v := int(d[len(d)-1-i] - '0')
+		if i%2 == 1 {
+			if v *= 2; v > 9 {
+				v -= 9
+			}
+		}
+		sum += v
+	}
+	return sum%10 == 0
+}
+
+// cue reports whether one of words comes shortly before text[i:].
+func cue(text string, i int, words ...string) bool {
+	before := fold(text[max(0, i-28):i])
+	for _, w := range words {
+		if strings.Contains(before, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func ends(text string, e int) bool {
+	return e == len(text) || !alnum(text[e]) && text[e] != '_' && !(text[e] == '-' && e+1 < len(text) && alnum(text[e+1]))
+}
+
+func ssn(text string, i int, d []byte, groups, at []int) (int, bool) {
+	valid := func() bool {
+		area := string(d[:3])
+		return area != "000" && area != "666" && d[0] != '9' && string(d[3:5]) != "00" && string(d[5:9]) != "0000"
+	}
+	cued := cue(text, i, "ssn", "social security", "social sec")
+	if len(groups) >= 3 && groups[0] == 3 && groups[1] == 2 && groups[2] == 4 && ends(text, at[2]) && valid() {
+		dashed := text[i+3] == '-' && text[i+6] == '-'
+		return at[2], at[2]-i == 11 && (dashed || cued)
+	}
+	if groups[0] == 9 && cued && ends(text, at[0]) && valid() {
+		return at[0], true
+	}
+	return 0, false
+}
+
+func phone(text string, i int, d []byte, groups, at []int) (int, bool) {
+	// Take as many groups as fit a phone number, longest first.
+	for g := len(groups); g > 0; g-- {
+		n := 0
+		for _, k := range groups[:g] {
+			n += k
+		}
+		e := at[g-1]
+		if n > 15 || n < 7 || !ends(text, e) {
+			continue
+		}
+		if text[i] == '+' {
+			if n >= 8 && d[0] != '0' {
+				return e, true
+			}
+			continue
+		}
+		gs := groups[:g]
+		if len(gs) > 1 && gs[0] == 1 && d[0] == '1' && n == 11 {
+			if nanp(d[1:], gs[1:]) {
+				return e, true
+			}
+			continue
+		}
+		if n == 10 && nanp(d, gs) && (len(gs) == 3 || cue(text, i, phoneCues...)) {
+			return e, true
+		}
+		if text[i] == '(' && n >= 9 && len(gs) >= 2 {
+			return e, true
+		}
+		// National formats that start with 0, such as 07700 900123.
+		if d[0] == '0' && (n == 10 || n == 11) && len(gs) >= 2 && gs[0] >= 2 && !strings.Contains(text[i:e], ".") {
+			return e, true
+		}
+		if n >= 7 && n <= 13 && cue(text, i, phoneCues...) && !cue(text, i, "order", "invoice", "ticket", "case") {
+			return e, true
+		}
+	}
+	return 0, false
+}
+
+var phoneCues = []string{"phone", "tel:", "tel ", "call ", "cell", "mobile", "whatsapp", "text me", "sms", "fax"}
+
+func nanp(d []byte, groups []int) bool {
+	if len(d) != 10 || d[0] < '2' || d[3] < '2' {
+		return false
+	}
+	switch len(groups) {
+	case 1:
+		return true
+	case 2:
+		return groups[0] == 3 && groups[1] == 7 || groups[0] == 6
+	case 3:
+		return groups[0] == 3 && groups[1] == 3
+	}
+	return false
+}
+
+// streetTail is what follows the number of a street address. Only words that
+// start with a capital count, so "10 minute drive" isn't one.
+var streetTail = regexp.MustCompile(`^[A-Za-z]? (?:(?:[NSEW]|NE|NW|SE|SW|North|South|East|West)\.? )?(?:(?:[A-Z][\pL'’-]*\.?|\d{1,3}(?:st|nd|rd|th)) ){1,4}?` +
+	`(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Court|Ct|Place|Pl|Way|Terrace|Ter|Circle|Cir|Parkway|Pkwy|Highway|Hwy|Square|Sq|Crescent|Cres|Close|Trail|Trl)\b\.?` +
+	`(?: (?:N|S|E|W|NE|NW|SE|SW)\b)?` +
+	`(?:,? (?:Apt|Apartment|Unit|Suite|Ste|Floor|Fl|#)\.? ?#?[A-Za-z0-9-]{1,6}\b)?` +
+	`(?:, [A-Z][\pL'’.-]*(?: [A-Z][\pL'’.-]*){0,3}(?:,? [A-Z]{2})?(?:,? \d{5}(?:-\d{4})?)?\b)?`)
+
+func street(text string, i, n int) (int, bool) {
+	if n > 6 || i+n >= len(text) {
+		return 0, false
+	}
+	rest := text[i+n : min(len(text), i+n+160)]
+	if len(rest) < 6 || rest[0] != ' ' && !(letter(rest[0]) && rest[1] == ' ') {
+		return 0, false
+	}
+	m := streetTail.FindStringIndex(rest)
+	if m == nil {
+		return 0, false
+	}
+	return i + n + m[1], true
+}

@@ -1249,6 +1249,31 @@ agent := &SupportAgent{Model: model, Tools: impl}
 
 A call that already streamed text is never retried or sent to another model, so a client never sees an answer start twice. The SDKs also retry on their own; pass `option.WithMaxRetries(0)` when `Retry` should own the policy.
 
+### Private values
+
+`runtime/afprivacy` lowers what a model provider sees. It replaces emails, phone numbers, cards, keys and other private values with placeholders before a request leaves, and puts the real values back in the answer, in streamed text and in tool calls:
+
+```go
+key, err := afprivacy.DeriveKey(userKey, "chat", threadID)
+session, err := afprivacy.New(afprivacy.Config{
+	Key:       key,
+	Detectors: []afprivacy.Detector{afprivacy.Rules(), afprivacy.KnownNames(user.Name)},
+})
+agent := &SupportAgent{Model: session.Wrap(model), Tools: impl, ValidateToolCall: session.CheckToolCall}
+```
+
+The model reads `EMAIL_zqk7m2x4a9` where the user wrote an email. `send_email` runs with the real address, and the user sees the real address.
+
+- **Nothing to store.** A placeholder is a keyed hash of its value, so a value has the same one in every request with the same key, and prompt caching still works. The map is rebuilt in memory from each request. Messages the agent returns hold real values, so what you save does too.
+- **The key** is derived from a secret you already keep for the user. Never log or send it: whoever has it can test guesses against placeholders. Rotating it changes the placeholders, which costs one prompt-cache miss.
+- **Detectors.** `Rules` finds formats: emails, phones, cards, US social security numbers, IBANs, public IP addresses, street addresses and API keys. `Known` and `KnownNames` find values you supply. `Detector` is the interface for your own, such as a local model. If one fails, the request isn't sent.
+- **Tools.** `Config.Tool` picks what each tool gets: the real values, a description such as `[private email]`, or a refusal. `CheckToolCall` refuses a call with a placeholder the model altered or made up.
+- **SDK clients.** Code that calls the OpenAI or Anthropic SDK directly passes `session.Middleware` to `option.WithMiddleware`. It reads Chat Completions, Responses, Messages and Embeddings requests, and refuses to send others. Use it or `Wrap`, not both.
+- **Schemas.** A placeholder can't match `"format": "email"`, so such limits are left out of the schemas sent to the provider. Check the restored values yourself.
+- **Trimmed text.** If provider state you can't read, such as encrypted reasoning, may mention a value that is no longer in the messages, call `session.Prime` with the trimmed text.
+
+It is not anonymity. It doesn't find names you didn't supply, or indirect descriptions, and images, PDFs and audio pass through (`Stats().Opaque` counts them). The model can't read a hidden value, so it can't spell it, sort by it or count its characters; `Config.Allow` exempts values a task must read. A value is replaced as it is written, so two spellings of one phone number get two placeholders. A real value given to a tool goes wherever that tool sends it.
+
 ### Threads in your database
 
 `runtime/afthread` keeps agents' conversations in a database, so any server can pick a thread up after a restart. That covers the threads, their transcripts, and an inbox of messages waiting for a thread's agent, sent by users or by other agents.
@@ -1607,7 +1632,7 @@ Code generated for `.tool`, `.route` and `.agent` imports small runtime packages
     go tool af eject          # or: af eject aftool
     go tool af gen prompts ./...
 
-The adapters `afanthropic` and `afopenai`, and `afmodel`, are ejected only when named: `af eject afanthropic afmodel`. Ejected, they are your LLM gateway, and you can add routing, logging or your own retry rules to them. Ejected packages import each other's copies. If you eject a package after something that imports it, `af eject` updates the earlier copy and keeps your edits.
+The adapters `afanthropic` and `afopenai`, and `afmodel` and `afprivacy`, are ejected only when named: `af eject afanthropic afmodel`. Ejected, they are your LLM gateway, and you can add routing, logging or your own retry rules to them. Ejected packages import each other's copies. If you eject a package after something that imports it, `af eject` updates the earlier copy and keeps your edits.
 
 `af eject` copies the packages to `internal/agentflow/<package>` (choose another place with `--dir`) and records them in `agentflow.json` at the module root. From then on, `af gen` makes generated code import your copies. Their only dependencies are the model SDKs (for the adapters) and `go-kit/errs` (for `afhttp`), so a module that ejects everything doesn't need agentflow as a library at all.
 

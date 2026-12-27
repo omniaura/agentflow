@@ -1,0 +1,289 @@
+package afprivacy_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/anthropics/anthropic-sdk-go"
+	anthropicoption "github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
+
+	"github.com/omniaura/agentflow/runtime/afagent"
+	"github.com/omniaura/agentflow/runtime/afanthropic"
+	"github.com/omniaura/agentflow/runtime/afopenai"
+	"github.com/omniaura/agentflow/runtime/afprivacy"
+)
+
+const value = "maria@mail.test"
+
+var token = regexp.MustCompile(`EMAIL_zq[a-z2-9]{8}`)
+
+func session(t *testing.T) *afprivacy.Session {
+	t.Helper()
+	s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// provider answers each request with the events reply makes from the
+// placeholder it was sent, and fails the test if it is sent the value.
+func provider(t *testing.T, reply func(tok string) []string) (*httptest.Server, *[]string) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		if strings.Contains(string(b), value) {
+			t.Errorf("the provider saw the value: %s", b)
+		}
+		events := reply(token.FindString(string(b)))
+		if len(events) == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, events[0])
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, e := range events {
+			var typ struct{ Type string }
+			if json.Unmarshal([]byte(e), &typ) == nil && typ.Type != "" {
+				fmt.Fprintf(w, "event: %s\n", typ.Type)
+			}
+			fmt.Fprintf(w, "data: %s\n\n", e)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &bodies
+}
+
+type streamed struct {
+	text, reasoning, args strings.Builder
+}
+
+func (s *streamed) request() afagent.Request {
+	return afagent.Request{
+		System:          "Help.",
+		Messages:        []afagent.Message{{Role: afagent.User, Content: "I'm " + value}},
+		OnText:          func(t string) { s.text.WriteString(t) },
+		OnReasoning:     func(t string) { s.reasoning.WriteString(t) },
+		OnToolCallDelta: func(_, _, d string) { s.args.WriteString(d) },
+	}
+}
+
+func check(t *testing.T, s *streamed, resp afagent.Response) {
+	t.Helper()
+	args := `{"to":"` + value + `"}`
+	if s.text.String() != "Hi "+value || resp.Message.Content != "Hi "+value {
+		t.Errorf("text %q, message %q", s.text.String(), resp.Message.Content)
+	}
+	if !strings.Contains(s.reasoning.String(), value) {
+		t.Errorf("reasoning %q", s.reasoning.String())
+	}
+	if len(resp.Message.ToolCalls) != 1 || s.args.String() != args || resp.Message.ToolCalls[0].Arguments != args || resp.Message.ToolCalls[0].Name != "send" {
+		t.Errorf("args %q, calls %+v", s.args.String(), resp.Message.ToolCalls)
+	}
+	if b, _ := json.Marshal(resp.Message); strings.Contains(string(b), "_zq") {
+		t.Errorf("a placeholder is left in %s", b)
+	}
+}
+
+func q(s string) string { b, _ := json.Marshal(s); return string(b) }
+
+func TestChatCompletionsStream(t *testing.T) {
+	chunk := func(delta, finish string) string {
+		return `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":` + delta + `,"finish_reason":` + finish + `}]}`
+	}
+	srv, bodies := provider(t, func(tok string) []string {
+		var out []string
+		out = append(out, chunk(`{"role":"assistant","content":""}`, "null"), chunk(`{"reasoning":`+q("They are "+tok[:9])+`}`, "null"), chunk(`{"reasoning":`+q(tok[9:])+`}`, "null"))
+		for _, c := range "Hi " + tok {
+			out = append(out, chunk(`{"content":`+q(string(c))+`}`, "null"))
+		}
+		out = append(out, chunk(`{"tool_calls":[{"index":0,"id":"1","type":"function","function":{"name":"send","arguments":""}}]}`, "null"))
+		for _, a := range []string{`{"to":"` + tok[:2], tok[2:7], tok[7:] + `"}`} {
+			out = append(out, chunk(`{"tool_calls":[{"index":0,"function":{"arguments":`+q(a)+`}}]}`, "null"))
+		}
+		return append(out, chunk(`{}`, `"tool_calls"`), "[DONE]")
+	})
+	s := session(t)
+	client := openai.NewClient(option.WithBaseURL(srv.URL+"/chat"), option.WithAPIKey("k"), option.WithMiddleware(s.Middleware))
+	var got streamed
+	resp, err := (&afopenai.Model{Client: &client, Model: "m"}).Complete(context.Background(), got.request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, &got, resp)
+	if !strings.Contains((*bodies)[0], "Never invent") {
+		t.Error("no note")
+	}
+}
+
+// A stream that ends inside a placeholder shows none of it.
+func TestStreamThatStopsInsideAPlaceholder(t *testing.T) {
+	srv, _ := provider(t, func(tok string) []string {
+		c := func(s string) string {
+			return `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":` + q(s) + `},"finish_reason":null}]}`
+		}
+		return []string{c("Hi "), c(tok[:12])}
+	})
+	client := openai.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("k"), option.WithMiddleware(session(t).Middleware))
+	var got streamed
+	_, _ = (&afopenai.Model{Client: &client, Model: "m"}).Complete(context.Background(), got.request())
+	if got.text.String() != "Hi [private email]" {
+		t.Errorf("got %q", got.text.String())
+	}
+}
+
+func TestResponsesStream(t *testing.T) {
+	srv, _ := provider(t, func(tok string) []string {
+		d := func(typ, item, delta string) string {
+			return `{"type":"response.` + typ + `.delta","item_id":"` + item + `","output_index":0,"content_index":0,"delta":` + q(delta) + `}`
+		}
+		return []string{
+			d("reasoning_summary_text", "r", "They are "+tok[:5]), d("reasoning_summary_text", "r", tok[5:]),
+			`{"type":"response.reasoning_summary_text.done","item_id":"r","text":` + q("They are "+tok) + `}`,
+			d("output_text", "m", "Hi "+tok[:15]), d("output_text", "m", tok[15:]),
+			`{"type":"response.output_text.annotation.added","item_id":"m","output_index":0,"content_index":0,"annotation":{"type":"url_citation","url":"https://a.test","start_index":3,"end_index":19}}`,
+			`{"type":"response.output_item.added","item":{"type":"function_call","id":"f","call_id":"1","name":"send","arguments":""}}`,
+			d("function_call_arguments", "f", `{"to":"`+tok[:8]), d("function_call_arguments", "f", tok[8:]+`"}`),
+			`{"type":"response.function_call_arguments.done","item_id":"f","arguments":` + q(`{"to":"`+tok+`"}`) + `}`,
+			`{"type":"response.completed","response":{"id":"x","status":"completed","output":[` +
+				`{"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":` + q("They are "+tok) + `}],"encrypted_content":"e"},` +
+				`{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":` + q("Hi "+tok) + `,"annotations":[]}]},` +
+				`{"type":"function_call","id":"f","call_id":"1","name":"send","arguments":` + q(`{"to":"`+tok+`"}`) + `}]}}`,
+		}
+	})
+	client := openai.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("k"), option.WithMiddleware(session(t).Middleware))
+	var got streamed
+	resp, err := (&afopenai.ResponsesModel{Client: &client, Model: "m"}).Complete(context.Background(), got.request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, &got, resp)
+}
+
+func TestMessagesStreamAndSignedThinking(t *testing.T) {
+	var first string
+	srv, bodies := provider(t, func(tok string) []string {
+		first = tok
+		d := func(i int, delta string) string {
+			return fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":%s}`, i, delta)
+		}
+		stop := func(i int) string { return fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, i) }
+		return []string{
+			`{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"c","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+			d(0, `{"type":"thinking_delta","thinking":`+q("They are "+tok[:4])+`}`), `{"type":"ping"}`, d(0, `{"type":"thinking_delta","thinking":`+q(tok[4:]+" or EMAIL_zq2")+`}`),
+			d(0, `{"type":"signature_delta","signature":"sig"}`), stop(0),
+			`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+			d(1, `{"type":"text_delta","text":`+q("Hi "+tok[:10])+`}`), d(1, `{"type":"text_delta","text":`+q(tok[10:])+`}`), stop(1),
+			`{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"1","name":"send","input":{}}}`,
+			d(2, `{"type":"input_json_delta","partial_json":`+q(`{"to":"`+tok[:3])+`}`), d(2, `{"type":"input_json_delta","partial_json":`+q(tok[3:]+`"}`)+`}`), stop(2),
+			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}`, `{"type":"message_stop"}`,
+		}
+	})
+	s := session(t)
+	client := anthropic.NewClient(anthropicoption.WithBaseURL(srv.URL), anthropicoption.WithAPIKey("k"), anthropicoption.WithMiddleware(s.Middleware))
+	m := &afanthropic.Model{Client: &client, Model: "c"}
+	var got streamed
+	resp, err := m.Complete(context.Background(), got.request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, &got, resp)
+	next := got.request()
+	next.Messages = append(next.Messages, resp.Message, afagent.Message{Role: afagent.Tool, ToolCallID: "1", Content: "sent to " + value})
+	if _, err := m.Complete(context.Background(), next); err != nil {
+		t.Fatal(err)
+	}
+	if want := q("They are " + first + " or EMAIL_zq2"); !strings.Contains((*bodies)[1], want) {
+		t.Errorf("signed thinking changed: want %s in %s", want, (*bodies)[1])
+	}
+}
+
+func post(t *testing.T, s *afprivacy.Session, url, body string) (string, error) {
+	t.Helper()
+	resp, err := (&http.Client{Transport: s.Transport(nil)}).Post(url, "application/json", strings.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	return string(b), err
+}
+
+func TestCitationsPointIntoTheRealText(t *testing.T) {
+	doc := "Contact é: " + value + " for the plan."
+	srv, _ := provider(t, func(tok string) []string {
+		// The model cites " for the plan" and answers with an annotation.
+		start := len([]rune("Contact é: " + tok))
+		return []string{fmt.Sprintf(`{"content":[{"type":"text","text":%s,"citations":[{"type":"char_location","document_index":1,"cited_text":" for the plan","start_char_index":%d,"end_char_index":%d}]},`+
+			`{"type":"output_text","text":%s,"annotations":[{"type":"url_citation","start_index":%d,"end_index":%d}]}]}`,
+			q("Ask "+tok), start, start+13, q(tok+" says hi"), 17, 21)}
+	})
+	out, err := post(t, session(t), srv.URL+"/v1/messages", `{"system":"x","messages":[{"role":"user","content":[`+
+		`{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"QUJD"}},`+
+		`{"type":"document","citations":{"enabled":true},"source":{"type":"text","media_type":"text/plain","data":`+q(doc)+`}}]}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Content []struct {
+			Text      string
+			Citations []struct {
+				Start int `json:"start_char_index"`
+				End   int `json:"end_char_index"`
+			}
+			Annotations []struct {
+				Start int `json:"start_index"`
+				End   int `json:"end_index"`
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	c := got.Content[0].Citations[0]
+	if cited := string([]rune(doc)[c.Start:c.End]); cited != " for the plan" {
+		t.Errorf("cited %q", cited)
+	}
+	a := got.Content[1].Annotations[0]
+	if s := got.Content[1].Text[a.Start:a.End]; s != "says" {
+		t.Errorf("annotated %q in %q", s, got.Content[1].Text)
+	}
+}
+
+func TestUnknownRequestsAreNotSent(t *testing.T) {
+	srv, bodies := provider(t, func(string) []string { return []string{`{}`} })
+	for _, body := range []string{`{"contents":"` + value + `"}`, `not json ` + value, `[]`} {
+		if _, err := post(t, session(t), srv.URL, body); !errors.Is(err, afprivacy.ErrUnsupported) {
+			t.Errorf("%s: %v", body, err)
+		}
+	}
+	if len(*bodies) != 0 {
+		t.Error("sent")
+	}
+}
+
+func TestSameRequestSameBytes(t *testing.T) {
+	srv, bodies := provider(t, func(string) []string { return []string{`{}`} })
+	base := `{"model":"m","messages":[{"role":"system","content":"Hi"},{"role":"user","content":"I'm ` + value + `"}`
+	for _, body := range []string{base + `]}`, base + `,{"role":"assistant","content":"ok"},{"role":"user","content":"call +14155550123"}]}`} {
+		if _, err := post(t, session(t), srv.URL, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prefix := strings.TrimSuffix((*bodies)[0], "]}")
+	if !strings.HasPrefix((*bodies)[1], prefix) {
+		t.Errorf("the cached start changed:\n%s\n%s", (*bodies)[0], (*bodies)[1])
+	}
+}

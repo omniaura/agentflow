@@ -1,0 +1,517 @@
+package afprivacy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+// ErrUnsupported is a request in a format this package can't read. It is
+// not sent.
+var ErrUnsupported = errors.New("afprivacy: the request is not a chat completions, responses, messages or embeddings request")
+
+// Middleware does what Wrap does for code that calls a provider SDK: pass it
+// to option.WithMiddleware of the OpenAI or Anthropic Go SDK. It reads the
+// Chat Completions, Responses, Messages and Embeddings formats, streamed or
+// not. List it last, so other middleware sees real values, or first, so it
+// sees placeholders.
+func (s *Session) Middleware(req *http.Request, next func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+	if req.Body == nil || req.Body == http.NoBody {
+		return next(req)
+	}
+	body, err := io.ReadAll(req.Body)
+	req.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	x := s.exchange()
+	out, err := x.body(req.Context(), req.URL.Path, body)
+	if err != nil {
+		return nil, err
+	}
+	sent := req.Clone(req.Context())
+	sent.Body = io.NopCloser(bytes.NewReader(out))
+	sent.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(out)), nil }
+	sent.ContentLength = int64(len(out))
+	sent.Header.Del("Content-Length")
+	// The answer must be readable here.
+	sent.Header.Del("Accept-Encoding")
+	resp, err := next(sent)
+	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode >= 300 {
+		// An error may repeat the request. It keeps its placeholders: it is
+		// more likely to be logged than shown.
+		return resp, err
+	}
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		resp.Body = &sseBody{x: x, src: resp.Body, r: bufio.NewReader(resp.Body)}
+	} else {
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if n, err := parseJSON(string(raw)); err == nil {
+			x.restore(n, "", nil, nil)
+			raw = []byte(n.String())
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+	}
+	resp.ContentLength = -1
+	resp.Header.Del("Content-Length")
+	return resp, nil
+}
+
+// Transport is Middleware as an http.RoundTripper over base, or over
+// http.DefaultTransport when base is nil.
+func (s *Session) Transport(base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return roundTripper(func(req *http.Request) (*http.Response, error) { return s.Middleware(req, base.RoundTrip) })
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// body redacts a request body.
+func (x *exchange) body(ctx context.Context, path string, body []byte) ([]byte, error) {
+	root, err := parseJSON(string(body))
+	if err != nil || root.kind != '{' || root.get("messages") == nil && root.get("input") == nil {
+		return nil, ErrUnsupported
+	}
+	x.jsonText = structured(root)
+	var slots []slot
+	x.s.collect(root, "", false, &slots, &x.docs)
+	if err := x.s.redactSlots(ctx, slots); err != nil {
+		return nil, err
+	}
+	if !x.s.cfg.NoNote && !strings.Contains(path, "/embeddings") {
+		addNote(root, path)
+	}
+	return []byte(root.String()), nil
+}
+
+func structured(root *node) bool {
+	if f := root.get("response_format"); f != nil {
+		return strings.HasPrefix(f.text("type"), "json")
+	}
+	if f := root.get("text").get("format"); f != nil {
+		return strings.HasPrefix(f.text("type"), "json")
+	}
+	return root.get("output_config").get("format") != nil || root.get("output_format") != nil
+}
+
+// addNote puts Note at the end of the system prompt.
+func addNote(root *node, path string) {
+	part := func(typ string) *node {
+		n := &node{kind: '{'}
+		n.put("type", stringNode(typ))
+		n.put("text", stringNode(Note))
+		return n
+	}
+	add := func(holder *node, key string) {
+		switch v := holder.get(key); {
+		case v == nil || v.kind == 0 || v.kind == '"' && v.str == "":
+			holder.put(key, stringNode(Note))
+		case v.kind == '"':
+			v.setStr(v.str + "\n\n" + Note)
+		case v.kind == '[':
+			v.vals = append(v.vals, part("text"))
+		}
+	}
+	msgs := root.get("messages")
+	switch {
+	case msgs == nil:
+		add(root, "instructions")
+	case root.get("system") != nil || root.get("anthropic_version") != nil || strings.Contains(path, "/messages"):
+		add(root, "system")
+	case msgs.kind == '[':
+		if len(msgs.vals) > 0 {
+			if r := msgs.vals[0].text("role"); r == "system" || r == "developer" {
+				add(msgs.vals[0], "content")
+				return
+			}
+		}
+		m := &node{kind: '{'}
+		m.put("role", stringNode("system"))
+		m.put("content", stringNode(Note))
+		msgs.vals = append([]*node{m}, msgs.vals...)
+	}
+}
+
+// channel is one text that a stream sends in pieces.
+type channel struct {
+	*restorer
+	id, scope, event string
+	raw, out         strings.Builder
+	// tail makes the event that carries text held back at the end.
+	tail func(text string) *node
+}
+
+func (c *channel) add(text string) string {
+	c.raw.WriteString(text)
+	out := c.push(text)
+	c.out.WriteString(out)
+	return out
+}
+
+func (c *channel) close() string {
+	rest := c.flush()
+	c.out.WriteString(rest)
+	if raw, out := c.raw.String(), c.out.String(); raw != out {
+		c.s.remember(out, raw)
+	}
+	return rest
+}
+
+// piece is a channel's text in one event.
+type piece struct {
+	n         *node
+	id, scope string
+	mode      mode
+	tool      string
+	tail      func(string) *node
+}
+
+// sseBody rewrites a stream of server-sent events as it is read.
+type sseBody struct {
+	x   *exchange
+	src io.Closer
+	r   *bufio.Reader
+	out bytes.Buffer
+	err error
+}
+
+func (b *sseBody) Close() error { return b.src.Close() }
+
+func (b *sseBody) Read(p []byte) (int, error) {
+	for b.out.Len() == 0 {
+		if b.err != nil {
+			return 0, b.err
+		}
+		b.next()
+	}
+	return b.out.Read(p)
+}
+
+// next reads one event.
+func (b *sseBody) next() {
+	var other, data []string
+	event := ""
+	for {
+		line, err := b.r.ReadString('\n')
+		text := strings.TrimRight(line, "\r\n")
+		if d, ok := strings.CutPrefix(text, "data:"); ok {
+			data = append(data, strings.TrimPrefix(d, " "))
+		} else if text != "" {
+			other = append(other, text)
+			if e, ok := strings.CutPrefix(text, "event:"); ok {
+				event = strings.TrimSpace(e)
+			}
+		}
+		if err != nil {
+			b.err = err
+			break
+		}
+		if text == "" {
+			break
+		}
+	}
+	if len(data) > 0 {
+		n, err := parseJSON(strings.Join(data, "\n"))
+		if err != nil || n.kind != '{' {
+			b.end()
+			b.write(other, strings.Join(data, "\n"))
+		} else {
+			for _, e := range b.x.event(event, n) {
+				b.write(eventLine(e.name), e.n.String())
+			}
+			b.write(other, n.String())
+		}
+	} else if len(other) > 0 {
+		b.out.WriteString(strings.Join(other, "\n") + "\n\n")
+	}
+	if b.err != nil {
+		b.end()
+	}
+}
+
+func eventLine(name string) []string {
+	if name == "" {
+		return nil
+	}
+	return []string{"event: " + name}
+}
+
+func (b *sseBody) write(lines []string, data string) {
+	for _, l := range lines {
+		fmt.Fprintln(&b.out, l)
+	}
+	fmt.Fprintf(&b.out, "data: %s\n\n", data)
+}
+
+func (b *sseBody) end() {
+	for _, e := range b.x.closeOpen(func(*channel) bool { return true }) {
+		b.write(eventLine(e.name), e.n.String())
+	}
+}
+
+type namedEvent struct {
+	name string
+	n    *node
+}
+
+// closeOpen ends the channels that pick reports, and returns events for the
+// text they held back.
+func (x *exchange) closeOpen(pick func(*channel) bool) []namedEvent {
+	var out []namedEvent
+	kept := x.open[:0]
+	for _, c := range x.open {
+		if !pick(c) {
+			kept = append(kept, c)
+			continue
+		}
+		if rest := c.close(); rest != "" {
+			out = append(out, namedEvent{c.event, c.tail(rest)})
+		}
+	}
+	x.open = kept
+	return out
+}
+
+// event restores one event in place and returns the events to send before
+// it: the held-back ends of texts that are over.
+func (x *exchange) event(name string, n *node) []namedEvent {
+	pieces, scopes, over := x.pieces(n)
+	if len(pieces) == 0 && !over {
+		x.restore(n, "", nil, nil)
+		return nil
+	}
+	now, skip := map[string]bool{}, map[*node]bool{}
+	for _, p := range pieces {
+		now[p.id], skip[p.n] = true, true
+	}
+	before := x.closeOpen(func(c *channel) bool {
+		return !now[c.id] && (len(scopes) == 0 || scopes[c.scope])
+	})
+	for _, p := range pieces {
+		c := x.texts[p.id]
+		if c == nil {
+			c = &channel{restorer: x.s.restorer(p.mode, x.s.action(p.tool)), id: p.id, scope: p.scope}
+			x.texts[p.id] = c
+		}
+		opened := false
+		for _, o := range x.open {
+			opened = opened || o == c
+		}
+		if !opened {
+			x.open = append(x.open, c)
+		}
+		c.tail, c.event = p.tail, name
+		p.n.setStr(c.add(p.n.str))
+	}
+	if over {
+		// The event ends its own texts too.
+		x.closeOwn(pieces)
+	}
+	x.annotations(n)
+	x.restore(n, "", nil, skip)
+	return before
+}
+
+func (x *exchange) closeOwn(pieces []piece) {
+	for _, p := range pieces {
+		c := x.texts[p.id]
+		p.n.setStr(p.n.str + c.close())
+		for i, o := range x.open {
+			if o == c {
+				x.open = append(x.open[:i], x.open[i+1:]...)
+				break
+			}
+		}
+	}
+}
+
+// annotations moves the ranges of annotations that follow streamed text.
+func (x *exchange) annotations(n *node) {
+	if n.text("type") == "response.output_text.annotation.added" {
+		if c := x.texts[responsesID(n, "response.output_text")]; c != nil && n.get("annotation") != nil {
+			mapAnnotation(n.get("annotation"), c.off)
+		}
+	}
+	if choices := n.get("choices"); choices != nil {
+		for _, ch := range choices.vals {
+			if a := ch.get("delta").get("annotations"); a != nil {
+				if c := x.texts[index(ch)+".content"]; c != nil {
+					mapAnnotations(a, c.off)
+				}
+			}
+		}
+	}
+}
+
+func index(n *node) string {
+	if v := n.get("index"); v != nil {
+		return v.raw
+	}
+	return "0"
+}
+
+func responsesID(n *node, prefix string) string {
+	id := prefix + "/" + n.text("item_id")
+	for _, k := range []string{"output_index", "content_index", "summary_index"} {
+		if v := n.get(k); v != nil {
+			id += "/" + v.raw
+		}
+	}
+	return id
+}
+
+// pieces finds the partial texts in an event. over reports that the event
+// ends the open texts of its scopes, or all of them when it has none.
+func (x *exchange) pieces(n *node) (out []piece, scopes map[string]bool, over bool) {
+	if choices := n.get("choices"); choices != nil {
+		return x.chatPieces(n, choices)
+	}
+	typ := n.text("type")
+	switch {
+	case typ == "ping", typ == "keepalive", typ == "message_start":
+		return nil, nil, false
+	case typ == "content_block_start":
+		x.tools[index(n)] = n.get("content_block").text("name")
+		return nil, nil, true
+	case typ == "content_block_delta":
+		d := n.get("delta")
+		for _, k := range []string{"text", "thinking", "partial_json"} {
+			v := d.get(k)
+			if v == nil || v.kind != '"' {
+				continue
+			}
+			p := piece{n: v, id: index(n) + "." + k, mode: modeText}
+			switch k {
+			case "text":
+				p.mode = x.textMode()
+			case "partial_json":
+				p.mode, p.tool = modeArgs, x.tools[index(n)]
+			}
+			base := n.clone()
+			p.tail = func(rest string) *node {
+				e := base.clone()
+				e.get("delta").put(k, stringNode(rest))
+				return e
+			}
+			return []piece{p}, nil, false
+		}
+		return nil, nil, true
+	case typ == "response.output_item.added":
+		if item := n.get("item"); item != nil {
+			x.tools[item.text("id")] = item.text("name")
+		}
+		return nil, nil, true
+	case strings.HasSuffix(typ, ".delta") && n.get("delta") != nil && n.get("delta").kind == '"' && !strings.Contains(typ, "audio.delta"):
+		prefix := strings.TrimSuffix(typ, ".delta")
+		p := piece{n: n.get("delta"), id: responsesID(n, prefix), mode: modeText}
+		switch {
+		case prefix == "response.output_text":
+			p.mode = x.textMode()
+		case strings.Contains(prefix, "arguments"), strings.Contains(prefix, "tool_call_input"):
+			p.mode, p.tool = modeArgs, x.tools[n.text("item_id")]
+		}
+		base := n.clone()
+		p.tail = func(rest string) *node {
+			e := base.clone()
+			e.put("delta", stringNode(rest))
+			return e
+		}
+		return []piece{p}, nil, false
+	}
+	return nil, nil, true
+}
+
+func (x *exchange) chatPieces(n, choices *node) (out []piece, scopes map[string]bool, over bool) {
+	if len(choices.vals) == 0 {
+		return nil, nil, true
+	}
+	scopes = map[string]bool{}
+	for _, ch := range choices.vals {
+		scope := index(ch)
+		delta := ch.get("delta")
+		if f := ch.get("finish_reason"); f != nil && f.kind == '"' {
+			over, scopes[scope] = true, true
+		}
+		// tail builds a chunk with only the delta that set makes.
+		tail := func(set func(delta *node, rest string)) func(string) *node {
+			base := &node{kind: '{'}
+			for _, k := range []string{"id", "object", "created", "model", "provider"} {
+				if v := n.get(k); v != nil {
+					base.put(k, v.clone())
+				}
+			}
+			idx := &node{raw: scope}
+			return func(rest string) *node {
+				e, c, d := base.clone(), &node{kind: '{'}, &node{kind: '{'}
+				set(d, rest)
+				c.put("index", idx)
+				c.put("delta", d)
+				c.put("finish_reason", &node{raw: "null"})
+				e.put("choices", &node{kind: '[', vals: []*node{c}})
+				return e
+			}
+		}
+		add := func(p piece) {
+			if p.n == nil || p.n.kind != '"' || p.n.str == "" {
+				return
+			}
+			p.scope, p.id = scope, scope+"."+p.id
+			scopes[scope] = true
+			out = append(out, p)
+		}
+		for _, k := range []string{"content", "reasoning", "reasoning_content", "refusal"} {
+			m := modeText
+			if k == "content" {
+				m = x.textMode()
+			}
+			add(piece{n: delta.get(k), id: k, mode: m, tail: tail(func(d *node, rest string) { d.put(k, stringNode(rest)) })})
+		}
+		if details := delta.get("reasoning_details"); details != nil {
+			for i, r := range details.vals {
+				at := index(r)
+				if r.get("index") == nil {
+					at = fmt.Sprint(i)
+				}
+				for _, k := range []string{"text", "summary"} {
+					base := r.clone()
+					add(piece{n: r.get(k), id: "details." + at + "." + k, mode: modeText, tail: tail(func(d *node, rest string) {
+						item := base.clone()
+						item.put(k, stringNode(rest))
+						d.put("reasoning_details", &node{kind: '[', vals: []*node{item}})
+					})})
+				}
+			}
+		}
+		if calls := delta.get("tool_calls"); calls != nil {
+			for _, c := range calls.vals {
+				id := scope + ".tool." + index(c)
+				fn := c.get("function")
+				if name := fn.text("name"); name != "" {
+					x.tools[id] = name
+				}
+				idx := &node{raw: index(c)}
+				add(piece{n: fn.get("arguments"), id: "tool." + index(c), mode: modeArgs, tool: x.tools[id], tail: tail(func(d *node, rest string) {
+					f, item := &node{kind: '{'}, &node{kind: '{'}
+					f.put("arguments", stringNode(rest))
+					item.put("index", idx)
+					item.put("function", f)
+					d.put("tool_calls", &node{kind: '[', vals: []*node{item}})
+				})})
+			}
+		}
+	}
+	return out, scopes, over
+}
