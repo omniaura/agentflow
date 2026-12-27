@@ -510,10 +510,21 @@ type exchange struct {
 	open  []*channel
 	// texts are all channels, to map positions in finished text.
 	texts map[string]*channel
+	// reply is where the text of a streamed reply stands, over all its
+	// blocks, and ended has the blocks that are over by what the model wrote.
+	reply addressScan
+	ended map[string]*channel
+	ctx   context.Context
 }
 
-func (s *Session) exchange() *exchange {
-	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}}
+func (s *Session) exchange(ctx context.Context) *exchange {
+	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, ended: map[string]*channel{}, ctx: ctx}
+}
+
+func (x *exchange) restorer(m mode, a ToolAction) *restorer {
+	r := x.s.restorer(m, a)
+	r.ctx = x.ctx
+	return r
 }
 
 func (x *exchange) textMode() mode {
@@ -545,7 +556,20 @@ func (s *Session) action(tool string) ToolAction {
 
 // whole restores a complete string.
 func (s *Session) whole(text string, m mode, a ToolAction) (string, offsets) {
-	r := s.restorer(m, a)
+	return s.restorer(m, a).whole(text)
+}
+
+// whole is Session.whole for a text of this answer. Texts of one reply share
+// a scan: a client may join them.
+func (x *exchange) whole(text string, m mode, a ToolAction, scan *addressScan) (string, offsets) {
+	r := x.restorer(m, a)
+	if scan != nil {
+		r.image = scan
+	}
+	return r.whole(text)
+}
+
+func (r *restorer) whole(text string) (string, offsets) {
 	out := r.push(text)
 	out += r.flush()
 	if out != text {
@@ -565,10 +589,15 @@ func (s *Session) remember(restored, raw string) {
 }
 
 // restore puts values back in an answer's complete strings. skip holds
-// strings that a stream's channels restore.
-func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]bool) {
+// strings that a stream's channels restore, and scan is where the reply's text
+// stands.
+func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]bool, scan *addressScan) {
 	switch n.kind {
 	case '{':
+		if typ := n.text("type"); key == "choices" || strings.Contains(typ, "reasoning") || strings.Contains(typ, "summary") {
+			// Another reply, or no part of it.
+			scan = &addressScan{}
+		}
 		x.mapCitation(n)
 		signed := n.text("signature") != ""
 		var off offsets
@@ -582,24 +611,34 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 			case k.str == "error":
 				// More likely to be logged than shown: placeholders stay.
 			case v.kind == '"' && k.str == "input" && (x.toolName(n) != "" || strings.Contains(n.text("type"), "tool_call")):
-				out, _ := x.s.whole(v.str, modeValue, x.s.action(x.toolName(n)))
+				out, _ := x.whole(v.str, modeValue, x.s.action(x.toolName(n)), nil)
 				v.setStr(out)
 			case v.kind == '"' && k.str == "arguments":
-				out, _ := x.s.whole(v.str, modeArgs, x.s.action(x.toolName(n)))
+				out, _ := x.whole(v.str, modeArgs, x.s.action(x.toolName(n)), nil)
 				v.setStr(out)
 			case signed && v.kind == '"' && (k.str == "text" || k.str == "thinking" || k.str == "summary"):
-				out, _ := x.s.whole(v.str, modeText, RestoreArgs)
+				var in *addressScan
+				if n.text("type") == "text" {
+					in = scan
+				}
+				out, _ := x.whole(v.str, modeText, RestoreArgs, in)
 				x.s.remember(out, v.str)
 				v.setStr(out)
 			case v.kind == '"' && (k.str == "text" || k.str == "content"):
+				if c := x.ended[v.str]; c != nil {
+					// The stream has sent this text already.
+					off = c.off
+					v.setStr(c.out.String())
+					continue
+				}
 				var out string
-				out, off = x.s.whole(v.str, x.textMode(), RestoreArgs)
+				out, off = x.whole(v.str, x.textMode(), RestoreArgs, scan)
 				v.setStr(out)
 			case k.str == "annotations" && v.kind == '[':
 				annotated = v
-				x.restore(v, k.str, n, skip)
+				x.restore(v, k.str, n, skip, scan)
 			default:
-				x.restore(v, k.str, n, skip)
+				x.restore(v, k.str, n, skip, scan)
 			}
 		}
 		if annotated != nil {
@@ -607,11 +646,11 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 		}
 	case '[':
 		for _, v := range n.vals {
-			x.restore(v, key, parent, skip)
+			x.restore(v, key, parent, skip, scan)
 		}
 	case '"':
 		if !fixedAt(key, parent) && !media[key] && key != "data" {
-			out, _ := x.s.whole(n.str, modeText, RestoreArgs)
+			out, _ := x.whole(n.str, modeText, RestoreArgs, nil)
 			n.setStr(out)
 		}
 	}
@@ -620,7 +659,7 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 // restoreArgs restores tool arguments that are a JSON object.
 func (x *exchange) restoreArgs(n *node, a ToolAction) {
 	for i, k := range n.keys {
-		out, _ := x.s.whole(k.str, modeValue, a)
+		out, _ := x.whole(k.str, modeValue, a, nil)
 		k.setStr(out)
 		x.restoreArgs(n.vals[i], a)
 	}
@@ -630,7 +669,7 @@ func (x *exchange) restoreArgs(n *node, a ToolAction) {
 		}
 	}
 	if n.kind == '"' {
-		out, _ := x.s.whole(n.str, modeValue, a)
+		out, _ := x.whole(n.str, modeValue, a, nil)
 		n.setStr(out)
 	}
 }

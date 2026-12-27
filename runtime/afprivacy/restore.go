@@ -3,6 +3,7 @@ package afprivacy
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -86,7 +87,9 @@ type restorer struct {
 	half   string // a JSON escape that is not complete yet
 	blocks blocks
 	cut    bool
-	image  addressScan
+	// image may be shared by the texts of one reply.
+	image *addressScan
+	ctx   context.Context
 	// probe means a copy that only looks ahead, and counts nothing.
 	probe bool
 	// before is the end of the text so far.
@@ -96,19 +99,21 @@ type restorer struct {
 }
 
 func (s *Session) restorer(m mode, a ToolAction) *restorer {
-	r := &restorer{s: s, mode: m, action: a}
+	r := &restorer{s: s, mode: m, action: a, image: &addressScan{}, ctx: context.Background()}
 	r.blocks = blocks{s: s, args: m.args(), refuse: r.inAddress}
 	return r
 }
 
 func (r *restorer) push(text string) string {
+	if r.mode == modeJSON || r.mode == modeArgs {
+		text = r.half + text
+		n := wholeEscapes(text)
+		text, r.half = plainEscapes(text[:n]), text[n:]
+	}
 	if r.mode != modeJSON {
 		return r.pushBlocks(text, false)
 	}
-	text = r.half + text
-	n := wholeEscapes(text)
-	r.half = text[n:]
-	r.held += text[:n]
+	r.held += text
 	return r.run(false)
 }
 
@@ -128,11 +133,36 @@ func (r *restorer) pushBlocks(text string, final bool) string {
 
 // inAddress reports whether a block that comes now would be in an address.
 func (r *restorer) inAddress() bool {
-	c := *r
-	c.probe = true
+	c, image := *r, *r.image
+	c.probe, c.image = true, &image
 	c.off = nil
 	c.run(true)
 	return c.image.inside() || byte(c.image.last) == '!'
+}
+
+// plainEscapes writes letters, digits and "_" that are JSON escapes as
+// themselves, so that a placeholder is found however it is written.
+func plainEscapes(text string) string {
+	if !strings.Contains(text, `\u00`) {
+		return text
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); i++ {
+		if text[i] != '\\' || i+1 == len(text) {
+			b.WriteByte(text[i])
+			continue
+		}
+		if i+6 <= len(text) && text[i+1] == 'u' {
+			if c, err := strconv.ParseUint(text[i+2:i+6], 16, 16); err == nil && c < utf8.RuneSelf && (alnum(byte(c)) || c == '_') {
+				b.WriteByte(byte(c))
+				i += 5
+				continue
+			}
+		}
+		b.WriteString(text[i : i+2])
+		i++
+	}
+	return b.String()
 }
 
 // wholeEscapes is the length of text without a JSON escape cut off at its end.
@@ -153,7 +183,8 @@ func wholeEscapes(text string) int {
 // flush ends the text and returns what was held back.
 func (r *restorer) flush() string {
 	if r.mode != modeJSON {
-		out := r.pushBlocks("", true)
+		out := r.pushBlocks(r.half, true)
+		r.half = ""
 		return out + r.run(true)
 	}
 	r.held += r.half
@@ -209,7 +240,7 @@ func (r *restorer) run(final bool) string {
 		for end < len(text) && end-code < maxCode && digit(text[end]) {
 			end++
 		}
-		if !final && end == len(text) && end-code < codeLen {
+		if !final && end == len(text) && (end-code < codeLen || end-code == codeLen && r.mode.args()) {
 			// The rest of the code may still come.
 			emit(i)
 			r.held = text[i:]
@@ -217,7 +248,9 @@ func (r *restorer) run(final bool) string {
 		}
 		var value string
 		known := false
-		if end-code >= codeLen {
+		// A digit after a code may be text that follows a value. In a tool's
+		// arguments it would make another value, so it isn't taken for one.
+		if end-code == codeLen || end-code > codeLen && !r.mode.args() {
 			r.s.mu.Lock()
 			e, ok := r.s.byToken[strings.ToLower(string(kind)+"_"+text[code:code+codeLen])]
 			r.s.mu.Unlock()
@@ -317,7 +350,7 @@ func (r *restorer) form(e entry, text string, end int, final bool) (value string
 // hidden reports whether value is replaced wherever it stands.
 func (r *restorer) hidden(value string) bool {
 	// The detectors say whether it is private on its own.
-	if r.s.learn(context.Background(), value) != nil {
+	if r.s.learn(r.ctx, value) != nil {
 		return false
 	}
 	r.s.mu.Lock()
@@ -342,7 +375,7 @@ func (r *restorer) stands(text string, start, end int, value string, final bool)
 	if inWord {
 		return true, false
 	}
-	before := r.before + text[:start]
+	before := r.before + text[max(0, start-16):start]
 	before = before[max(0, len(before)-16):]
 	rest := text[end:]
 	if !final && len(rest) < lookahead && (rest == "" || rest[0] == 's' || rest[0] == '\\' || rest[0] >= utf8.RuneSelf) {

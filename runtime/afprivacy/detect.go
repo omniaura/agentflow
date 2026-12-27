@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Span is one private value in a text: text[Start:End].
@@ -45,7 +46,8 @@ func Rules(kinds ...Kind) Detector {
 }
 
 // Known finds exact values the host already has, such as an account number.
-// Letter case is ignored for values of 5 characters or more.
+// Letter case is ignored for values of 5 bytes or more. Values shorter than 3
+// bytes are left out: they would match far too much.
 func Known(kind Kind, values ...string) Detector {
 	// Short values must match exactly: "ABC" may be private and "abc" not.
 	var exact, folded valueIndex
@@ -77,7 +79,7 @@ func Known(kind Kind, values ...string) Detector {
 // contacts, by full name and by each part of it. "Ana Ruiz" and "Ana" read as
 // the same person, as Person_482193 and Person_482193_first, unless two
 // people share the part. A part that is also a common word, such as "May", is
-// found only within the full name.
+// found only within the full name. To hide such a word everywhere, use Known.
 //
 // Names may come from strangers, such as a contact's own profile, and a
 // restored value can end up in code a tool runs. So words with anything but
@@ -137,20 +139,32 @@ var commonWords = func() map[string]bool {
 	return m
 }()
 
-// fold lower-cases ASCII only, so offsets stay the same.
+// fold lower-cases s where that keeps the offsets the same, as it does for
+// all but a few rare letters.
 func fold(s string) string {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 'A' && s[i] <= 'Z' {
-			b := []byte(s)
-			for ; i < len(b); i++ {
-				if b[i] >= 'A' && b[i] <= 'Z' {
-					b[i] |= 0x20
-				}
-			}
-			return string(b)
-		}
+	i := 0
+	for i < len(s) && s[i] < utf8.RuneSelf && (s[i] < 'A' || s[i] > 'Z') {
+		i++
 	}
-	return s
+	if i == len(s) {
+		return s
+	}
+	b := []byte(s)
+	for i < len(b) {
+		if b[i] < utf8.RuneSelf {
+			if b[i] >= 'A' && b[i] <= 'Z' {
+				b[i] |= 0x20
+			}
+			i++
+			continue
+		}
+		r, n := utf8.DecodeRuneInString(s[i:])
+		if l := unicode.ToLower(r); l != r && utf8.RuneLen(l) == n {
+			utf8.EncodeRune(b[i:], l)
+		}
+		i += n
+	}
+	return string(b)
 }
 
 func digit(c byte) bool  { return c >= '0' && c <= '9' }

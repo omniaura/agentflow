@@ -1255,19 +1255,25 @@ A call that already streamed text is never retried or sent to another model, so 
 
 ```go
 key, err := afprivacy.DeriveKey(userKey, "chat", threadID)
+if err != nil {
+	return err
+}
 session, err := afprivacy.New(afprivacy.Config{
 	Key:       key,
 	Detectors: []afprivacy.Detector{afprivacy.Rules(), afprivacy.KnownNames(user.Name)},
 })
+if err != nil {
+	return err
+}
 agent := &SupportAgent{Model: session.Wrap(model), Tools: impl, ValidateToolCall: session.CheckToolCall}
 ```
 
 The model reads `Email_482193` where the user wrote an email. A known person is `Person_` and a code, and their first name alone is the same code with `_first`. `send_email` runs with the real address, and the user sees the real address.
 
 - **Nothing to store.** A placeholder is a keyed hash of its value, so a value has the same one in every request with the same key, and prompt caching still works. The map is rebuilt in memory from each request. Messages the agent returns hold real values, so what you save does too.
-- **The key** is derived from a secret you already keep for the user. Never log or send it: whoever has it can test guesses against placeholders. Rotating it changes the placeholders, which costs one prompt-cache miss.
+- **The key** is derived from a secret you already keep for the user. Never log or send it: whoever has it can test guesses against placeholders. Rotating it changes the placeholders. That costs one prompt-cache miss, and placeholders in state the provider keeps, such as encrypted reasoning or a stored response, no longer come back as values: start that state again.
 - **Forms of a value.** The model can't read a hidden value, but it can write a form of it: `Phone_110394_area`, `Email_482193_domain`, `Person_300121_last_spelled`. In its reply it can also ask for lines in order (`[[sort last]]` ... `[[end]]`), a comparison (`[[same CODE CODE]]`) or a count (`[[count gmail.com: CODE CODE]]`). They are worked out as the answer is restored, so the user sees the result and the model doesn't. When the saved answer is sent in a later turn, the results are hidden again, except the order, counts, lengths and comparisons. A tool may repeat its arguments to the model, so there only whole values and names work, and blocks don't read secrets, cards or account numbers.
-- **Detectors.** `Rules` finds formats: emails, phones, cards, US social security numbers, IBANs, public IP addresses, street addresses, API keys, and what follows a label such as `password:` or `account number`. It also finds passwords and keys near a word for one, and long random strings. It leaves out dates of birth. `Known` and `KnownNames` find values you supply. `Detector` is the interface for your own, such as a local model. If one fails, the request isn't sent.
+- **Detectors.** `Rules` finds formats: emails, phones, cards, US social security numbers, IBANs, public IP addresses, street addresses, API keys, and what follows a label such as `password:` or `account number`. It also finds passwords and keys near a word for one, and long random strings. It leaves out dates of birth. `Known` and `KnownNames` find values you supply. A name that is also a common word, such as "May", is hidden only within the full name, unless you give it to `Known`. `Detector` is the interface for your own, such as a local model. If one fails, the request isn't sent.
 - **Tools.** `Config.Tool` picks what each tool gets: the real values, a description such as `[private email]`, or a refusal. `CheckToolCall` refuses a call with a placeholder the model altered or made up.
 - **Addresses and HTML.** Injected text could use an address that a client loads by itself, such as an image's, to send a value away. So in a reply, no value is restored inside a web address, a Markdown image or a link reference, or anywhere after an HTML tag other than bare formatting such as `<b>`. It reads `private` there. A value could also decide which of several images loads, so after the first restored value a Markdown image gets a space, `! [`, and shows as a link. Let the model write HTML through a tool instead. Tool arguments do get values, in addresses too: a tool that opens any address the model gives it should have `MaskArgs` or `RefuseArgs`, or an approval.
 - **SDK clients.** Code that calls the OpenAI or Anthropic SDK directly passes `session.Middleware` to `option.WithMiddleware`. It reads Chat Completions, Responses, Messages and Embeddings requests, and refuses to send others. Use it or `Wrap`, not both.

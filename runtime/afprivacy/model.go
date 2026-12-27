@@ -17,7 +17,7 @@ import (
 // as in session.Wrap(afmodel.Meter(m, record)), and they see placeholders.
 func (s *Session) Wrap(m afagent.Model) afagent.Model {
 	return afagent.ModelFunc(func(ctx context.Context, req afagent.Request) (afagent.Response, error) {
-		x := s.exchange()
+		x := s.exchange(ctx)
 		req, err := x.request(ctx, req)
 		if err != nil {
 			return afagent.Response{}, err
@@ -153,7 +153,7 @@ func textual(mime string) bool {
 // callbacks restores streamed output, and returns what to call when the
 // model is done.
 func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
-	text, reasoning := x.s.restorer(x.textMode(), RestoreArgs), x.s.restorer(modeText, RestoreArgs)
+	text, reasoning := x.restorer(x.textMode(), RestoreArgs), x.restorer(modeText, RestoreArgs)
 	type args struct {
 		*restorer
 		id, name string
@@ -190,7 +190,7 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 				i = slices.IndexFunc(calls, func(c *args) bool { return c.id == id })
 			}
 			if i < 0 {
-				calls = append(calls, &args{x.s.restorer(modeArgs, x.s.action(name)), id, name})
+				calls = append(calls, &args{x.restorer(modeArgs, x.s.action(name)), id, name})
 				i = len(calls) - 1
 			}
 			if name != "" {
@@ -224,15 +224,16 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 
 func (x *exchange) response(resp afagent.Response) afagent.Response {
 	m := &resp.Message
-	m.Content, _ = x.s.whole(m.Content, x.textMode(), RestoreArgs)
+	m.Content, _ = x.whole(m.Content, x.textMode(), RestoreArgs, nil)
+	parts := &addressScan{}
 	m.Parts = slices.Clone(m.Parts)
 	for i := range m.Parts {
-		m.Parts[i].Text, _ = x.s.whole(m.Parts[i].Text, x.textMode(), RestoreArgs)
+		m.Parts[i].Text, _ = x.whole(m.Parts[i].Text, x.textMode(), RestoreArgs, parts)
 	}
 	m.ToolCalls = slices.Clone(m.ToolCalls)
 	for i := range m.ToolCalls {
 		c := &m.ToolCalls[i]
-		c.Arguments, _ = x.s.whole(c.Arguments, modeArgs, x.s.action(c.Name))
+		c.Arguments, _ = x.whole(c.Arguments, modeArgs, x.s.action(c.Name), nil)
 	}
 	if m.Native != nil {
 		native := *m.Native
@@ -244,7 +245,7 @@ func (x *exchange) response(resp afagent.Response) afagent.Response {
 			m.Native = nil
 			return resp
 		}
-		x.restore(n, "", nil, nil)
+		x.restore(n, "", nil, nil, &addressScan{})
 		native.Data = json.RawMessage(n.String())
 		m.Native.Data = native.Data
 	}

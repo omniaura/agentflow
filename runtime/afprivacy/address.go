@@ -137,7 +137,7 @@ func (s *addressScan) next(c byte) {
 		s.ref = refIn
 	}
 
-	s.html.next(c, paragraph)
+	s.html.next(c)
 }
 
 func (s *addressScan) inside() bool {
@@ -148,8 +148,6 @@ func (s *addressScan) inside() bool {
 type htmlScan struct {
 	state htmlState
 	name  string
-	// tags means that a tag came, so a blank line may not end the next one.
-	tags bool
 }
 
 type htmlState byte
@@ -159,7 +157,6 @@ const (
 	htmlOpen            // after "<"
 	htmlName            // in a tag's name, or an address as in <a@b.c>
 	htmlSpace           // after the name of a plain tag, as in <br />
-	htmlMaybe           // after one letter: "a <b and c" is no tag if no ">" comes
 	htmlOver            // a tag came that isn't plain
 )
 
@@ -172,7 +169,7 @@ var plainTags = func() map[string]bool {
 	return m
 }()
 
-func (h *htmlScan) next(c byte, paragraph bool) {
+func (h *htmlScan) next(c byte) {
 	switch h.state {
 	case htmlText:
 		if c == '<' {
@@ -191,31 +188,21 @@ func (h *htmlScan) next(c byte, paragraph bool) {
 		switch {
 		case c == '>':
 			h.state = htmlOver
-			if plainTags[strings.Trim(h.name, "/")] {
-				h.state, h.tags = htmlText, true
-			} else if autolink(h.name) {
+			if plainTags[strings.Trim(h.name, "/")] || autolink(h.name) {
 				h.state = htmlText
 			}
 		case !space(c) && len(h.name) < 512:
 			h.name += string(rune(c))
 		case plainTags[h.name] && len(h.name) > 1:
 			h.state = htmlSpace
-		case len(h.name) == 1 && h.name != "p" && h.name != "/":
-			h.state = htmlMaybe
 		default:
 			h.state = htmlOver
 		}
 	case htmlSpace:
 		if c == '>' {
-			h.state, h.tags = htmlText, true
+			h.state = htmlText
 		} else if c != '/' && !space(c) {
 			h.state = htmlOver
-		}
-	case htmlMaybe:
-		if c == '>' || c == '<' || h.tags {
-			h.state = htmlOver
-		} else if paragraph {
-			h.state = htmlText
 		}
 	}
 }

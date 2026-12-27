@@ -132,12 +132,8 @@ func (e entry) area() string {
 	if e.kind != Phone {
 		return ""
 	}
-	d := digitsOf(e.value)
-	switch {
-	case len(d) == 10 && d[0] != '0':
+	if d := usPhone(e); d != "" {
 		return d[:3]
-	case len(d) == 11 && d[0] == '1':
-		return d[1:4]
 	}
 	// Elsewhere, the group after the country code.
 	groups := strings.FieldsFunc(e.value, func(r rune) bool { return r < '0' || r > '9' })

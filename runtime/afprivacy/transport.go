@@ -31,7 +31,7 @@ func (s *Session) Middleware(req *http.Request, next func(*http.Request) (*http.
 	if err != nil {
 		return nil, err
 	}
-	x := s.exchange()
+	x := s.exchange(req.Context())
 	out, err := x.body(req.Context(), req.URL.Path, body)
 	if err != nil {
 		return nil, err
@@ -58,7 +58,7 @@ func (s *Session) Middleware(req *http.Request, next func(*http.Request) (*http.
 			return nil, err
 		}
 		if n, err := parseJSON(string(raw)); err == nil {
-			x.restore(n, "", nil, nil)
+			x.restore(n, "", nil, nil, &addressScan{})
 			raw = []byte(n.String())
 		} else {
 			// Not JSON after all: at least no placeholder gets through.
@@ -185,7 +185,9 @@ type piece struct {
 	mode      mode
 	tool      string
 	signed    bool
-	tail      func(string) *node
+	// reply means text of the reply, which may come in more than one block.
+	reply bool
+	tail  func(string) *node
 }
 
 // sseBody rewrites a stream of server-sent events as it is read.
@@ -293,12 +295,21 @@ func (x *exchange) closeOpen(pick func(*channel) bool) []namedEvent {
 			kept = append(kept, c)
 			continue
 		}
-		if rest := c.close(); rest != "" {
+		rest := c.close()
+		x.said(c)
+		if rest != "" {
 			out = append(out, namedEvent{c.event, c.tail(rest)})
 		}
 	}
 	x.open = kept
 	return out
+}
+
+// said keeps a text that is over, as later events may repeat it.
+func (x *exchange) said(c *channel) {
+	if c.image == &x.reply {
+		x.ended[c.raw.String()] = c
+	}
 }
 
 // event restores one event in place and returns the events to send before
@@ -313,7 +324,10 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 	for _, p := range pieces {
 		c := x.texts[p.id]
 		if c == nil {
-			c = &channel{restorer: x.s.restorer(p.mode, x.s.action(p.tool)), id: p.id, scope: p.scope, signed: p.signed}
+			c = &channel{restorer: x.restorer(p.mode, x.s.action(p.tool)), id: p.id, scope: p.scope, signed: p.signed}
+			if p.reply {
+				c.image = &x.reply
+			}
 			x.texts[p.id] = c
 		}
 		if !slices.Contains(x.open, c) {
@@ -326,12 +340,13 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 		p.n.setStr(c.add(p.n.str))
 		if ends(p.scope) {
 			p.n.setStr(p.n.str + c.close())
+			x.said(c)
 			x.open = slices.DeleteFunc(x.open, func(o *channel) bool { return o == c })
 		}
 	}
 	x.annotations(n)
 	if name != "error" && n.text("type") != "error" {
-		x.restore(n, "", nil, skip)
+		x.restore(n, "", nil, skip, &addressScan{})
 	}
 	return before
 }
@@ -404,7 +419,7 @@ func (x *exchange) pieces(n *node) ([]piece, func(scope string) bool) {
 			p := piece{n: v, id: index(n) + "." + k, scope: index(n), mode: modeText}
 			switch k {
 			case "text":
-				p.mode = x.textMode()
+				p.mode, p.reply = x.textMode(), true
 			case "thinking":
 				p.signed = true
 			case "partial_json":
@@ -431,7 +446,7 @@ func (x *exchange) pieces(n *node) ([]piece, func(scope string) bool) {
 		p := piece{n: n.get("delta"), id: responsesID(n, prefix), scope: n.text("item_id"), mode: modeText}
 		switch {
 		case prefix == "response.output_text":
-			p.mode = x.textMode()
+			p.mode, p.reply = x.textMode(), true
 		case strings.Contains(prefix, "arguments"):
 			p.mode, p.tool = modeArgs, x.tools[n.text("item_id")]
 		case strings.Contains(prefix, "tool_call_input"):

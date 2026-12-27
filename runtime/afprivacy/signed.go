@@ -84,7 +84,10 @@ func dropSigned(n *node, drop func(text string) bool) bool {
 	changed := false
 	for i := 0; i < len(n.vals); i++ {
 		v := n.vals[i]
-		if v.kind == '{' && v.text("signature") != "" && (drop(v.text("thinking")) || drop(v.text("text")) || drop(v.text("summary"))) {
+		if v.kind == '{' && v.text("signature") != "" && slices.ContainsFunc([]string{"thinking", "text", "summary"}, func(k string) bool {
+			t := v.get(k)
+			return t != nil && t.kind == '"' && drop(t.str)
+		}) {
 			changed = true
 			switch {
 			case n.kind == '{':

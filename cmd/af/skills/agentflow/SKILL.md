@@ -258,7 +258,8 @@ Answers customer questions about their orders.
   recipient's inbox; replies come back the same way), with `CanMessage` for permissions.
 - Private values: `runtime/afprivacy` replaces emails, phones, cards, keys and names the host supplies with
   placeholders before a request leaves, and restores them in answers and tool calls. Set `Model: session.Wrap(m)`
-  and `ValidateToolCall: session.CheckToolCall`. It doesn't find unknown names or read images and PDFs.
+  and `ValidateToolCall: session.CheckToolCall`. It doesn't find unknown names, or a first
+  name that is a common word ("May") on its own, and doesn't read images and PDFs.
 - Long conversations: `runtime/afcompact`. Set `BeforeTurn: (&afcompact.Compactor{Budget: n,
   Summarize: afcompact.Summarize(model), SummarizeChunk: afcompact.SummarizeChunk(model)}).BeforeTurn`.
   It microcompacts old tool results, condenses large ones in parallel chunks (Digest), then folds
