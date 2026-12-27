@@ -222,7 +222,12 @@ func (r *restorer) flush() string {
 	}
 	r.held += r.half
 	r.half = ""
-	return r.run(true)
+	out := r.run(true)
+	if r.escape.held != "" || cutEscape.MatchString(r.nested) {
+		// The next text of the reply may go on with the escape.
+		r.image.unclear()
+	}
+	return out
 }
 
 // stop is flush for a text that was cut off, maybe inside a placeholder.
@@ -492,6 +497,9 @@ func escapeJSON(s string) string {
 // character that markup is made of.
 var escapedMarkup = regexp.MustCompile(`\\(?:/|u00[0-7][0-9a-fA-F])`)
 
+// cutEscape is the start of such an escape at the end of a text.
+var cutEscape = regexp.MustCompile(`\\(?:u0{0,2}|u00[0-7])?$`)
+
 func (r *restorer) remember(text string) {
 	r.before += text
 	r.before = r.before[max(0, len(r.before)-16):]
@@ -501,7 +509,9 @@ func (r *restorer) remember(text string) {
 	case modeJSON:
 		// The client decodes the JSON before it shows the text.
 		text = r.escape.decode(text)
+		r.image.json = true
 		r.image.feed(text)
+		r.image.json = false
 		// A string can hold JSON of its own. The client may decode that too,
 		// and these escapes would hide an address or a tag from the scan.
 		r.nested += text
@@ -588,8 +598,7 @@ func (r *restorer) plain(text string) string {
 // jsonEscapes decodes JSON string escapes in text that arrives in pieces.
 type jsonEscapes struct {
 	held string
-	// strings puts a space after the quotes around strings, as a web address
-	// ends there.
+	// strings puts stringEdge in place of the quotes around strings.
 	strings bool
 }
 
@@ -602,9 +611,10 @@ func (j *jsonEscapes) decode(text string) string {
 	var b strings.Builder
 	for i := 0; i < len(text); i++ {
 		if text[i] != '\\' {
-			b.WriteByte(text[i])
 			if text[i] == '"' && j.strings {
-				b.WriteByte(' ')
+				b.WriteByte(stringEdge)
+			} else {
+				b.WriteByte(text[i])
 			}
 			continue
 		}
@@ -618,7 +628,7 @@ func (j *jsonEscapes) decode(text string) string {
 		}
 		var s string
 		if json.Unmarshal([]byte(`"`+text[i:i+n]+`"`), &s) == nil {
-			b.WriteString(s)
+			b.WriteString(strings.ReplaceAll(s, "\x00", "\uFFFD"))
 		}
 		i += n - 1
 	}

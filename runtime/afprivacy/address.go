@@ -11,7 +11,8 @@ import (
 // loads something, as a browser would. It knows a few plain forms that don't,
 // and says no to the rest:
 //
-//   - a web address, up to the next space
+//   - a web address, up to the next space, and in JSON a whole string that
+//     starts with one, as a client may load a field that holds an address
 //   - a Markdown image, from ![ to the end of its paragraph: what comes later
 //     in the paragraph can still decide whether it is one, as the end of a code
 //     span or of a title does
@@ -37,7 +38,13 @@ type addressScan struct {
 	cr      bool // the last byte was "\r"
 	images  bool // a Markdown image came
 	valued  bool // a value came, or a block's result
+	json    bool // the text is decoded JSON, with stringEdge at its quotes
+	whole   bool // in a JSON string that starts with an address
+	begun   int  // how many characters but space the JSON string has so far
 }
+
+// stringEdge stands for a quote around a JSON string in its decoded text.
+const stringEdge = '\x00'
 
 // unclear is for text that can't be followed: no value comes after it, and
 // nothing starts that loads by itself.
@@ -84,17 +91,24 @@ func (s *addressScan) next(c byte) {
 	s.last = s.last<<8 | uint64(c)
 	two, four := s.last&0xffff, s.last&0xffffffff
 
+	edge := s.json && c == stringEdge
+	if edge {
+		s.whole, s.begun = false, 0
+	} else if !space(c) {
+		s.begun++
+	}
 	switch {
-	case space(c) || c == '<' || c == '>':
+	case edge || space(c) || c == '<' || c == '>':
 		s.address = false
 	case four == 'h'<<24|'t'<<16|'t'<<8|'p', four == 'w'<<24|'w'<<16|'w'<<8|'.', two == '/'<<8|'/', two == '&'<<8|'#':
 		s.address = true
+		s.whole = s.whole || s.json && s.begun <= 4
 	}
 
 	paragraph := false // the paragraph ends here
 	if c == '\n' {
 		paragraph, s.blank = s.blank, true
-	} else if c != ' ' && c != '\t' {
+	} else if c != ' ' && c != '\t' && !edge {
 		s.blank = false
 	}
 	if two == '!'<<8|'[' {
@@ -111,15 +125,19 @@ func (s *addressScan) next(c byte) {
 		s.ref = refURL
 	case s.ref == refURL && paragraph, s.ref == refIn && (paragraph || c == '\n' && !s.images):
 		s.ref = noRef
-	case s.ref == refURL && !space(c):
+	case s.ref == refURL && !space(c) && !edge:
 		s.ref = refIn
 	}
 
+	if edge {
+		// No tag has a name that ends here.
+		c = ' '
+	}
 	s.html.next(c)
 }
 
 func (s *addressScan) inside() bool {
-	return s.address || s.image || s.ref != noRef || s.html.inside()
+	return s.address || s.whole || s.image || s.ref != noRef || s.html.inside()
 }
 
 // htmlScan looks for HTML tags.
@@ -227,7 +245,7 @@ func startsTag(text string) (tag, clear bool) {
 	if !letter(text[1]) {
 		return false, true
 	}
-	end := strings.IndexAny(text, " \n\t\f\r/>")
+	end := strings.IndexAny(text, " \n\t\f\r/>\x00")
 	if end < 0 || end > maxTag {
 		return true, len(text) > maxTag
 	}
@@ -238,7 +256,7 @@ func startsTag(text string) (tag, clear bool) {
 	if text[end] == '/' && (name == "http:" || name == "https:") {
 		return false, true
 	}
-	rest := strings.TrimLeft(text[end:], " \n\t\f\r")
+	rest := strings.TrimLeft(text[end:], " \n\t\f\r\x00")
 	switch {
 	case !plainTags[name] || len(text)-len(rest) > maxTag:
 		return true, true

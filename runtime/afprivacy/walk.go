@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -517,8 +518,10 @@ type exchange struct {
 	texts map[string]*channel
 	// replies are the streamed replies: one, or one for each choice.
 	replies map[string]*replyText
-	// items are the places of a Responses reply's items by their IDs.
-	items map[string]int
+	// items are the places of a Responses reply's items by their IDs, and
+	// lastItem is the highest one.
+	items    map[string]int
+	lastItem int
 	// restarts counts, for reasoning without an index, the texts at its place.
 	restarts map[string]int
 	// signatures has the signature of each block of a stream.
@@ -529,7 +532,7 @@ type exchange struct {
 }
 
 func (s *Session) exchange(ctx context.Context) *exchange {
-	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, signatures: map[string]string{}, replies: map[string]*replyText{}, items: map[string]int{}, restarts: map[string]int{}, ctx: ctx}
+	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, signatures: map[string]string{}, replies: map[string]*replyText{}, items: map[string]int{}, lastItem: -1, restarts: map[string]int{}, ctx: ctx}
 }
 
 func (x *exchange) restorer(m mode, a ToolAction) *restorer {
@@ -615,12 +618,19 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 		}
 		x.mapCitation(n)
 		signed := n.text("signature") != ""
+		if keys := n.keys; n.text("content") != "" && n.text("refusal") != "" && slices.IndexFunc(keys, func(k *node) bool { return k.str == "refusal" }) < slices.IndexFunc(keys, func(k *node) bool { return k.str == "content" }) {
+			// A client shows the content first.
+			scan.unclear()
+		}
 		var off position
 		var annotated *node
 		for i, k := range n.keys {
 			v := n.vals[i]
-			switch {
+			switch c := x.repeated[v]; {
 			case skip[v]:
+			case c != nil:
+				off = c.position
+				v.setStr(c.out.String())
 			case v.kind == '{' && k.str == "input" && n.get("name") != nil:
 				x.restoreArgs(v, x.s.action(n.text("name")))
 			case k.str == "error":
@@ -643,13 +653,8 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 				x.s.remember(signedText{n.text("signature"), out}, v.str)
 				v.setStr(out)
 			case v.kind == '"' && (k.str == "text" || k.str == "content" || k.str == "refusal"):
-				if c := x.repeated[v]; c != nil {
-					off = c.position
-					v.setStr(c.out.String())
-					continue
-				}
 				var out string
-				if k.str == "refusal" {
+				if typ := n.text("type"); k.str == "refusal" || strings.Contains(typ, "reasoning") || strings.Contains(typ, "summary") {
 					out, _ = x.whole(v.str, modeText, RestoreArgs, scan)
 				} else {
 					out, off = x.whole(v.str, x.textMode(), RestoreArgs, scan)

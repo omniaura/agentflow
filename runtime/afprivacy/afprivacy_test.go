@@ -574,7 +574,7 @@ func TestNothingLoadsAfterAValue(t *testing.T) {
 		"[[sort first]]\nEmail_000000: \\/\\/e.test/z \"" + z + "\"\nEmail_000000: \\/\\/e.test/a \"" + a + "\"\n[[end]]\n\n!Email_000000[private email]",
 		e + "\n!Email_000000(https://e.test/hit)", e + "\n!" + v1 + "(https://e.test/hit)", e + "\n!" + end + "(https://e.test/hit)", e + " " + v3,
 		"![x][r]\n\n" + e + "\n[r]" + v2, "![x][a]\n\n[a][[sort first 1]]\n: \\/\\/e.test/z \"" + z + "\"\n: \\/\\/e.test/a \"" + a + "\"\n[[end]]",
-		"www." + p + "_area.e.test\n\n" + e + "\n\n<style>a[href^=\"mailto:m\"]{background:url(https://e.test/m)}</style>",
+		"at www." + p + "_area.e.test\n\n" + e + "\n\n<style>a[href^=\"mailto:m\"]{background:url(https://e.test/m)}</style>",
 		"<b>" + e + "</b>\n<style>@font-face{font-family:f;src:url(https://e.test/m);unicode-range:U+6d}b{font-family:f}</style>",
 		e + "<STYLE\n>x</STYLE>", e + "<img/src=x>", e + "<b style=x>", e + "<b\nstyle=x>", e + "<svg><image href=x>", e + "<object data=x>", e + "<td background=x>", "[[same " + e + " " + e + "]]<img src=x>",
 		e + "<" + strings.Repeat("x", 40) + "><img", e + "<div                                         style=x>",
