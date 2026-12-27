@@ -238,7 +238,7 @@ func (r *restorer) form(e entry, text string, end int, final bool) (value string
 }
 
 // argForms are the forms that tool arguments can hold.
-var argForms = map[string]bool{"_first": true, "_last": true, "_digits": true, "_dashed": true, "_dotted": true, "_intl": true}
+var argForms = map[string]bool{"_first": true, "_last": true, "_digits": true, "_dashed": true, "_dotted": true, "_intl": true, "_plus": true, "_plusdashed": true, "_one": true}
 
 // stands reports whether a value at text[start:end] will stand on its own.
 // One glued to other letters, as in xANAx, couldn't be found and hidden again

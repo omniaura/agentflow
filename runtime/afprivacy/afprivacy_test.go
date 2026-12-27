@@ -358,11 +358,11 @@ func TestFormsOfValues(t *testing.T) {
 
 // One number written in several ways is one placeholder with forms.
 func TestPhoneStyles(t *testing.T) {
-	const text = "(415) 555-0123, 415-555-0123, 415.555.0123, +14155550123, phone 4155550123, 1-415-555-0123"
+	const text = "(415) 555-0123, 415-555-0123, 415.555.0123, +14155550123, phone 4155550123, 1-415-555-0123, +1 415 555 0123, +1-415-555-0123"
 	s := newSession(t)
 	out := redact(t, s, text)
 	codes := map[string]bool{}
-	for _, m := range token.FindAllString(out, 5) {
+	for _, m := range token.FindAllString(out, -1) {
 		codes[m] = true
 	}
 	if len(codes) != 1 || !strings.Contains(out, "_dashed") || !strings.Contains(out, "_intl") {
@@ -782,6 +782,19 @@ func TestCopiedCodeComesBackExactly(t *testing.T) {
 	}
 	if back := s.Restore(out); back != code {
 		t.Errorf("got %q", back)
+	}
+}
+
+// All of an assistant message is the model's words, where forms hide again.
+func TestAssistantFieldsAreAnswers(t *testing.T) {
+	m := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
+	_, err := newSession(t).Wrap(m).Complete(context.Background(), afagent.Request{Messages: []afagent.Message{{Role: afagent.User, Content: "(415) 555-0123"},
+		{Role: afagent.Assistant, Parts: []afagent.Part{{Kind: afagent.PartText, Text: "area 415"}}, ToolCalls: []afagent.ToolCall{{Name: "t", Arguments: `{"a":"415"}`}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent := wire(t, m.seen[0]); strings.Contains(sent, "415") {
+		t.Error(sent)
 	}
 }
 

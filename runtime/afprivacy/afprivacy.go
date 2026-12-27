@@ -414,7 +414,7 @@ func (s *Session) add(e entry, of string, inWord bool) {
 	s.index.add(e.value, token, e.kind, inWord)
 	s.stats.Values[e.kind]++
 	// Other ways to write the whole value give it away too.
-	for _, part := range []string{"_spelled", "_digits", "_dashed", "_dotted", "_intl"} {
+	for _, part := range []string{"_spelled", "_digits", "_dashed", "_dotted", "_intl", "_plus", "_plusdashed", "_one"} {
 		if v := e.part(part); v != "" && s.index.all[v] == nil {
 			s.index.add(v, token+part, e.kind, false)
 		}

@@ -61,7 +61,6 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 		m := &req.Messages[i]
 		answer = m.Role == afagent.Assistant
 		str(&m.Content)
-		answer = false
 		m.ToolCalls = slices.Clone(m.ToolCalls)
 		for j := range m.ToolCalls {
 			str(&m.ToolCalls[j].Arguments)
@@ -84,6 +83,7 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 				x.s.opaque()
 			}
 		}
+		answer = false
 		if m.Native != nil {
 			native := *m.Native
 			m.Native = &native

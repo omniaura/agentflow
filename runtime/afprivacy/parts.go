@@ -10,7 +10,7 @@ import (
 // partNames follow a placeholder to mean a form of its value, worked out here
 // and seen only by the user or a tool: the model can ask for an area code
 // without learning it. Longer ones come before their own starts.
-var partNames = []string{"_first", "_last4", "_last", "_initials", "_area", "_domain", "_digits", "_length", "_spelled", "_dashed", "_dotted", "_intl"}
+var partNames = []string{"_first", "_last4", "_last", "_initials", "_area", "_domain", "_digits", "_length", "_spelled", "_dashed", "_dotted", "_intl", "_plusdashed", "_plus", "_one"}
 
 const partUnknown = "?"
 
@@ -71,7 +71,7 @@ func (e entry) part(name string) string {
 				return d
 			}
 		}
-	case "_dashed", "_dotted", "_intl":
+	case "_dashed", "_dotted", "_intl", "_plusdashed", "_plus", "_one":
 		if d := usPhone(e); d != "" {
 			return phoneStyles[name](d)
 		}
@@ -118,11 +118,14 @@ func usPhone(e entry) string {
 // phoneStyles are the ways one number is written. They share a placeholder,
 // so the model can tell that they are the same number.
 var phoneStyles = map[string]func(d string) string{
-	"":        func(d string) string { return "(" + d[:3] + ") " + d[3:6] + "-" + d[6:] },
-	"_dashed": func(d string) string { return d[:3] + "-" + d[3:6] + "-" + d[6:] },
-	"_dotted": func(d string) string { return d[:3] + "." + d[3:6] + "." + d[6:] },
-	"_digits": func(d string) string { return d },
-	"_intl":   func(d string) string { return "+1" + d },
+	"":            func(d string) string { return "(" + d[:3] + ") " + d[3:6] + "-" + d[6:] },
+	"_dashed":     func(d string) string { return d[:3] + "-" + d[3:6] + "-" + d[6:] },
+	"_dotted":     func(d string) string { return d[:3] + "." + d[3:6] + "." + d[6:] },
+	"_digits":     func(d string) string { return d },
+	"_intl":       func(d string) string { return "+1" + d },
+	"_plus":       func(d string) string { return "+1 " + d[:3] + " " + d[3:6] + " " + d[6:] },
+	"_plusdashed": func(d string) string { return "+1-" + d[:3] + "-" + d[3:6] + "-" + d[6:] },
+	"_one":        func(d string) string { return "1-" + d[:3] + "-" + d[3:6] + "-" + d[6:] },
 }
 
 func (e entry) area() string {
