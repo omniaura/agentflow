@@ -83,9 +83,12 @@ type restorer struct {
 	mode   mode
 	action ToolAction
 	held   string
+	half   string // a JSON escape that is not complete yet
 	blocks blocks
 	cut    bool
 	image  addressScan
+	// probe means a copy that only looks ahead, and counts nothing.
+	probe bool
 	// before is the end of the text so far.
 	before string
 	escape jsonEscapes
@@ -93,22 +96,68 @@ type restorer struct {
 }
 
 func (s *Session) restorer(m mode, a ToolAction) *restorer {
-	return &restorer{s: s, mode: m, action: a, blocks: blocks{s: s, args: m.args()}}
+	r := &restorer{s: s, mode: m, action: a}
+	r.blocks = blocks{s: s, args: m.args(), refuse: r.inAddress}
+	return r
 }
 
 func (r *restorer) push(text string) string {
 	if r.mode != modeJSON {
-		text = r.blocks.push(text, false)
+		return r.pushBlocks(text, false)
 	}
-	r.held += text
+	text = r.half + text
+	n := wholeEscapes(text)
+	r.half = text[n:]
+	r.held += text[:n]
 	return r.run(false)
+}
+
+// pushBlocks puts back values piece by piece, so that a block knows what the
+// values before it did to the text.
+func (r *restorer) pushBlocks(text string, final bool) string {
+	var b strings.Builder
+	r.blocks.push(text, final, func(s string, result bool) {
+		r.held += s
+		b.WriteString(r.run(false))
+		if result {
+			r.image.valued = true
+		}
+	})
+	return b.String()
+}
+
+// inAddress reports whether a block that comes now would be in an address.
+func (r *restorer) inAddress() bool {
+	c := *r
+	c.probe = true
+	c.off = nil
+	c.run(true)
+	return c.image.inside() || byte(c.image.last) == '!'
+}
+
+// wholeEscapes is the length of text without a JSON escape cut off at its end.
+func wholeEscapes(text string) int {
+	for i := max(0, len(text)-5); i < len(text); i++ {
+		if text[i] != '\\' {
+			continue
+		}
+		// An odd number of backslashes starts an escape.
+		n := len(text[:i+1]) - len(strings.TrimRight(text[:i+1], "\\"))
+		if n%2 == 1 && (i+1 == len(text) || text[i+1] == 'u' && i+6 > len(text)) {
+			return i
+		}
+	}
+	return len(text)
 }
 
 // flush ends the text and returns what was held back.
 func (r *restorer) flush() string {
 	if r.mode != modeJSON {
-		r.held += r.blocks.push("", true)
+		out := r.pushBlocks("", true)
+		return out + r.run(true)
 	}
+	r.held += r.half
+	r.half = ""
 	return r.run(true)
 }
 
@@ -123,9 +172,28 @@ func (r *restorer) run(final bool) string {
 	var b strings.Builder
 	last := 0
 	emit := func(end int) {
-		b.WriteString(text[last:end])
-		r.off.skip(text[last:end])
-		r.remember(text[last:end])
+		pass := func(s string) {
+			b.WriteString(s)
+			r.off.skip(s)
+			r.remember(s)
+		}
+		for i := last; i < end && r.image.valued; i++ {
+			c := text[i]
+			if c == '\\' && r.mode == modeJSON {
+				c = escapedPunct(text[i:])
+			}
+			if c != '[' && c != ':' {
+				continue
+			}
+			pass(text[last:i])
+			last = i
+			if r.image.breaks(c) {
+				b.WriteByte(' ')
+				r.off.replace("", " ")
+				r.remember(" ")
+			}
+		}
+		pass(text[last:end])
 	}
 	for i := 0; i < len(text); i++ {
 		kind, code, st := r.s.match(text, i)
@@ -190,8 +258,10 @@ func (r *restorer) run(final bool) string {
 			value = "unknown"
 		}
 		out := r.resolve(kind, value, known)
+		inside := r.image.inside()
 		b.WriteString(out)
 		r.remember(out)
+		r.image.valued = r.image.valued || !inside
 		r.off.replace(text[i:end], out)
 		last = end
 		i = end - 1
@@ -287,6 +357,9 @@ func (r *restorer) resolve(kind Kind, value string, known bool) string {
 	s := r.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if r.probe {
+		defer func(st Stats) { s.stats = st }(s.stats)
+	}
 	masked := "[private " + noun(kind) + "]"
 	switch {
 	case !known:
@@ -336,6 +409,18 @@ func (r *restorer) remember(text string) {
 		// The client decodes the JSON before it shows the text.
 		r.image.feed(r.escape.decode(text))
 	}
+}
+
+// escapedPunct returns the "[" or ":" that text starts with as a JSON escape.
+func escapedPunct(text string) byte {
+	switch {
+	case len(text) < 6:
+	case strings.EqualFold(text[:6], `\u005b`):
+		return '['
+	case strings.EqualFold(text[:6], `\u003a`):
+		return ':'
+	}
+	return 0
 }
 
 // jsonEscapes decodes JSON string escapes in text that arrives in pieces.

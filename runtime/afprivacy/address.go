@@ -9,12 +9,18 @@ import "strings"
 // and says no to the rest:
 //
 //   - a web address, up to the next space
-//   - a Markdown image, from ![ to the end of its paragraph unless it has the
-//     plain form ![text](address), and the line of a link reference
+//   - a Markdown image, its text included, from ![ to the end of its paragraph
+//     unless it has the plain form ![text](address), and the line of a link
+//     reference
 //   - everything after an HTML tag, unless it is one of plainTags without
 //     attributes: what follows depends on how a client reads the tag
 //
 // A value left out reads "private".
+//
+// A value could also choose which of the answer's own addresses is loaded, as
+// in ![Phone_482193_area] with an address for each area code. So after the
+// first value no Markdown image starts and, if one came before, no link
+// reference: see breaks.
 type addressScan struct {
 	last    uint64 // the last 8 bytes, in lower case
 	address bool   // in a web address
@@ -22,6 +28,9 @@ type addressScan struct {
 	ref     refState
 	html    htmlScan
 	blank   bool // only space since the last line's end
+	cr      bool // the last byte was "\r"
+	images  bool // a Markdown image came
+	valued  bool // a value came, or a block's result
 }
 
 type imageState byte
@@ -48,10 +57,23 @@ func (s *addressScan) feed(text string) {
 		if c >= 'A' && c <= 'Z' {
 			c |= 0x20
 		}
-		if c != '\r' {
+		// "\r\n" and "\r" end a line as "\n" does.
+		if c != '\n' || !s.cr {
+			if s.cr = c == '\r'; s.cr {
+				c = '\n'
+			}
 			s.next(c)
+		} else {
+			s.cr = false
 		}
 	}
+}
+
+// breaks reports whether a space must come before c, to keep an image or a
+// link reference from starting there.
+func (s *addressScan) breaks(c byte) bool {
+	last := byte(s.last)
+	return s.valued && (c == '[' && last == '!' || c == ':' && last == ']' && s.images)
 }
 
 func space(c byte) bool { return c == ' ' || c == '\n' || c == '\t' || c == '\f' }
@@ -79,7 +101,7 @@ func (s *addressScan) next(c byte) {
 	switch s.image {
 	case noImage:
 		if two == '!'<<8|'[' {
-			s.image = imageText
+			s.image, s.images = imageText, true
 		}
 	case imageText:
 		switch {
@@ -89,9 +111,13 @@ func (s *addressScan) next(c byte) {
 			s.image = imageOdd
 		}
 	case imageMid:
-		s.image = noImage
-		if c == '(' {
+		switch c {
+		case '(':
 			s.image = imageURL
+		case '[':
+			s.image = imageOdd
+		default:
+			s.image = noImage
 		}
 	case imageURL:
 		switch {
@@ -103,7 +129,7 @@ func (s *addressScan) next(c byte) {
 	}
 
 	switch {
-	case s.ref == noRef && two == ']'<<8|':':
+	case two == ']'<<8|':':
 		s.ref = refURL
 	case s.ref == refURL && paragraph, s.ref == refIn && c == '\n':
 		s.ref = noRef
@@ -115,13 +141,15 @@ func (s *addressScan) next(c byte) {
 }
 
 func (s *addressScan) inside() bool {
-	return s.address || s.image == imageURL || s.image == imageOdd || s.ref != noRef || s.html.inside()
+	return s.address || s.image != noImage || s.ref != noRef || s.html.inside()
 }
 
 // htmlScan looks for HTML tags.
 type htmlScan struct {
 	state htmlState
 	name  string
+	// tags means that a tag came, so a blank line may not end the next one.
+	tags bool
 }
 
 type htmlState byte
@@ -163,7 +191,9 @@ func (h *htmlScan) next(c byte, paragraph bool) {
 		switch {
 		case c == '>':
 			h.state = htmlOver
-			if plainTags[strings.Trim(h.name, "/")] || autolink(h.name) {
+			if plainTags[strings.Trim(h.name, "/")] {
+				h.state, h.tags = htmlText, true
+			} else if autolink(h.name) {
 				h.state = htmlText
 			}
 		case !space(c) && len(h.name) < 512:
@@ -177,12 +207,12 @@ func (h *htmlScan) next(c byte, paragraph bool) {
 		}
 	case htmlSpace:
 		if c == '>' {
-			h.state = htmlText
+			h.state, h.tags = htmlText, true
 		} else if c != '/' && !space(c) {
 			h.state = htmlOver
 		}
 	case htmlMaybe:
-		if c == '>' {
+		if c == '>' || c == '<' || h.tags {
 			h.state = htmlOver
 		} else if paragraph {
 			h.state = htmlText

@@ -212,9 +212,11 @@ func (w *walker) file(v *node) bool {
 	return ok
 }
 
-// decode64 decodes base64 with its padding or without.
+var noSpace = strings.NewReplacer(" ", "", "\t", "", "\r", "", "\n", "")
+
+// decode64 decodes base64 with its padding or without, on one line or more.
 func decode64(data string) ([]byte, error) {
-	return base64.RawStdEncoding.DecodeString(strings.TrimRight(strings.TrimSpace(data), "="))
+	return base64.RawStdEncoding.DecodeString(strings.TrimRight(noSpace.Replace(data), "="))
 }
 
 // strayPercent matches percent signs, with their digits if they have two.

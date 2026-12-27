@@ -22,7 +22,8 @@ import (
 // can't be used to work out a value in later ones, blocks don't read secrets
 // or numbers of cards and accounts, count only whole parts of a value, and
 // work only maxBlocks times in an answer. They don't work in tool arguments,
-// which a tool may repeat, or in an image's address.
+// which a tool may repeat, or in an address, and a sort doesn't choose
+// between addresses.
 var (
 	blockHead = regexp.MustCompile(`^\[\[(sort|same|count)(?: ([^\[\]\n]*))?\]\]`)
 	placed    = regexp.MustCompile(`(?i)([a-z]{2,12})\\{0,2}_(\d{6})`)
@@ -41,14 +42,19 @@ const (
 
 var blockStarts = []string{"[[sort", "[[same", "[[count", blockEnd}
 
-// blocks runs ahead of a restorer. push returns the text that is ready, with
+// loads matches what a sort's lines can't hold: images, references, tags and
+// web addresses.
+var loads = regexp.MustCompile(`(?i)!\[|\]:|<|//|http|&#`)
+
+// blocks runs ahead of a restorer. push writes the text that is ready, with
 // the blocks in it worked out but their placeholders still in place.
 type blocks struct {
 	s    *Session
 	held string
 	// args means a tool's arguments, where blocks are refused.
-	args  bool
-	image addressScan
+	args bool
+	// refuse reports whether a block can't work after the text written so far.
+	refuse func() bool
 	// done counts the blocks worked out.
 	done int
 	// noEnd is how much of held is known to hold no block's end.
@@ -57,34 +63,29 @@ type blocks struct {
 	waiting bool
 }
 
-func (b *blocks) push(text string, final bool) string {
+func (b *blocks) push(text string, final bool, write func(s string, result bool)) {
 	if b.waiting && !final && len(b.held)+len(text) < maxBlock && !strings.Contains(b.held[max(0, len(b.held)-len(blockEnd)):]+text, blockEnd) {
 		// Still waiting for the end of a sort block.
 		b.held += text
 		b.noEnd = len(b.held)
-		return ""
+		return
 	}
 	b.waiting = false
 	b.held += text
-	var out strings.Builder
-	write := func(s string) {
-		b.image.feed(s)
-		out.WriteString(s)
-	}
 	for {
 		i := strings.IndexByte(b.held, '[')
 		if i < 0 {
-			write(b.held)
+			write(b.held, false)
 			b.held, b.noEnd = "", 0
-			return out.String()
+			return
 		}
-		write(b.held[:i])
+		write(b.held[:i], false)
 		b.held, b.noEnd = b.held[i:], max(0, b.noEnd-i)
 		n, result, wait := b.block(b.held, final)
 		if wait {
-			return out.String()
+			return
 		}
-		write(result)
+		write(result, n > 1)
 		b.held, b.noEnd = b.held[n:], max(0, b.noEnd-n)
 	}
 }
@@ -117,7 +118,7 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 		}
 		return 1, "[", false
 	}
-	refused := b.done >= maxBlocks || b.image.inside()
+	refused := b.done >= maxBlocks || b.refuse()
 	switch {
 	case m[1] != "sort" && refused:
 		return len(m[0]), "unknown", false
@@ -156,7 +157,7 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 		}
 		read = len(m[0]) + end
 	}
-	if refused {
+	if refused || loads.MatchString(body[:end]) {
 		// The lines as the model wrote them, in its order.
 		return read, strings.Trim(body[:end], "\n"), false
 	}

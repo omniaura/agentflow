@@ -496,6 +496,86 @@ func TestImageAddressesGetNoValues(t *testing.T) {
 	}
 }
 
+// both restores text whole and byte by byte, and checks that they agree.
+func both(t *testing.T, s *Session, m mode, text string) string {
+	t.Helper()
+	r := s.restorer(m, RestoreArgs)
+	whole := r.push(text) + r.flush()
+	r = s.restorer(m, RestoreArgs)
+	got := ""
+	for i := range len(text) {
+		got += r.push(text[i : i+1])
+	}
+	if got += r.flush(); got != whole {
+		t.Errorf("%q in pieces %q, whole %q", text, got, whole)
+	}
+	return whole
+}
+
+func TestValuesDontChooseWhatLoads(t *testing.T) {
+	s := newSession(t)
+	e1, e2, p := redact(t, s, "maria@mail.test"), redact(t, s, "bob@other.test"), redact(t, s, "(415) 555-0123")
+	same := "[[same " + e1 + " " + e2 + "]]"
+	for _, text := range []string{
+		// An escaped "]" in a label, and an address on the next line.
+		"![x][a\\]:b]\n\n[a\\]:b]:\n\\/\\/example.com/" + e1, "![x][a\\]:b]\n\n[a\\]:b]:\n\\/\\/example.com/" + same,
+		// A blank line in a tag that a block of HTML holds.
+		"<x \n<pre\n\nstyle=\"background:url('h\\000074tps:" + e1 + "')\">x</pre>", "<x \n<pre\n\nstyle=\"" + same + "\">x</pre>",
+		"<pre>\n<b\n\nstyle=\"background:url(&sol;&sol;e.test/" + e1 + ")\">x</b></pre>", "<pre >\n<b\n\nstyle=\"" + e1 + "\">",
+		"<style\r@>body{background:url('" + e1 + "')}</style>",
+		"![" + p + "_area]\n\n[415]: https://e.test/415", "![x][" + p + "_area]\n\n[415]: https://e.test/415", "![" + p + "_area][]",
+		"![" + same + "]\n\n[different]: https://e.test/d", "![[[count mail.test: " + e1 + "]]]\n\n[1]: https://e.test/1",
+	} {
+		for _, c := range []struct {
+			m    mode
+			text string
+		}{{modeText, text}, {modeJSON, `{"md":"` + escapeJSON(text) + `"}`}} {
+			out := both(t, s, c.m, c.text)
+			for _, bad := range []string{"maria", "![415", "[415][", "x][415", "different]]", "![different", "![1"} {
+				if strings.Contains(out, bad) {
+					t.Errorf("%q became %q", c.text, out)
+				}
+			}
+		}
+	}
+	for _, c := range []struct {
+		m        mode
+		in, want string
+	}{
+		// The order of a sort doesn't pick an address.
+		{modeText, "![[[sort text 1]]\na " + e1 + "](https://e.test/1)\nb " + e2 + "](https://e.test/2)\n[[end]]", "![a private](https://e.test/1)\nb bob@other.test](https://e.test/2)"},
+		{modeText, "[[sort text 1]]\n![x](https://e.test/1) " + e1 + "\n![x](https://e.test/2) " + e2 + "\n[[end]]", "![x](https://e.test/1) maria@mail.test\n! [x](https://e.test/2) bob@other.test"},
+		{modeText, "![x][415]\n\n[" + p + "_area]: https://e.test/415", "![x][415]\n\n[415] : https://e.test/415"},
+		{modeText, "![x][different]\n\n[" + same + "]: https://e.test/d", "![x][different]\n\n[different] : https://e.test/d"},
+		{modeText, e1 + ": ![x](https://e.test/a) and x[1]: y", "maria@mail.test: ! [x](https://e.test/a) and x[1]: y"},
+		{modeText, e1 + " and x[1]: y", "maria@mail.test and x[1]: y"},
+		{modeText, same + "![x](https://e.test/a)", "different! [x](https://e.test/a)"},
+		{modeJSON, `{"a":"` + e1 + `!\u005bx](u)!\n"}`, `{"a":"maria@mail.test! \u005bx](u)!\n"}`},
+		{modeJSON, `{"a":"![x][415]\n\n[` + p + `_area]\u003A u"}`, `{"a":"![x][415]\n\n[415] \u003A u"}`},
+	} {
+		if out := both(t, s, c.m, c.in); out != c.want {
+			t.Errorf("%q became %q, want %q", c.in, out, c.want)
+		}
+	}
+}
+
+func TestBlocksSeeTheValuesBeforeThem(t *testing.T) {
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), Known(Private, `a"bcd`, "a[bcd", "foo]:")} })
+	e := redact(t, s, "maria@mail.test")
+	for _, v := range []string{`a"bcd`, "a[bcd", "foo]:"} {
+		tok := redact(t, s, v)
+		if !token.MatchString(tok) {
+			t.Fatal(tok)
+		}
+		for _, form := range []string{"<%s@b.test>", "![%s](x)", "%s:", "%s", "![x](y)\n%s"} {
+			out := both(t, s, modeText, fmt.Sprintf(form, tok)+" [[same "+e+" "+e+"]] "+e)
+			if strings.Contains(out, "the same") != strings.Contains(out, "maria") {
+				t.Errorf("%s with %s: %q", form, v, out)
+			}
+		}
+	}
+}
+
 func TestLogsNeverHoldTheMap(t *testing.T) {
 	s := newSession(t)
 	redact(t, s, "maria@mail.test")
@@ -1191,7 +1271,9 @@ func FuzzRoundTrip(f *testing.F) {
 		if whole := s.Restore(out); b.String() != whole {
 			t.Fatalf("in pieces %q, whole %q", b.String(), whole)
 		}
-		if s.Stats().Withheld == 0 && b.String() != text {
+		// After a value, a space keeps an image or a reference from starting.
+		spaces := strings.NewReplacer("! [", "![", "] :", "]:")
+		if s.Stats().Withheld == 0 && spaces.Replace(b.String()) != spaces.Replace(text) {
 			t.Fatalf("%q came back as %q through %q", text, b.String(), out)
 		}
 	})
