@@ -308,6 +308,10 @@ func TestNoPlaceInARequestIsMissed(t *testing.T) {
 		"plain data URI":       `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/plain,` + value + `"}}]}]}`,
 		"data URI in capitals": `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"DATA:;BASE64,` + b64("a,"+value) + `"}}]}]}`,
 		"file address":         `{"input":[{"role":"user","content":[{"type":"input_file","file_url":"data:text/plain;base64,` + b64("a,"+value) + `"}]}]}`,
+		"spaced data URI":      `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/plain; base64;x=y,` + strings.TrimRight(b64("a,"+value), "=") + `"}}]}]}`,
+		"data URI with a %":    `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/plain,50% off ` + value + `"}}]}]}`,
+		"bare base64":          `{"messages":[{"role":"user","content":[{"type":"file","file":{"filename":"a.txt","file_data":"` + b64("a,"+value) + `"}}]}]}`,
+		"document by URL":      `{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"data:text/plain,` + value + `"}}]}]}`,
 		"odd variables":        `{"prompt":{"variables":{"user":{"name":"` + value + `"},"id":["` + value + `"]}},"input":"hi"}`,
 		"schema":               `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"examples":[{"` + value + `":1}],"if":{"const":"` + value + `"},"$comment":"` + value + `"}}}]}`,
 	} {
@@ -316,7 +320,7 @@ func TestNoPlaceInARequestIsMissed(t *testing.T) {
 			continue
 		}
 		sent := (*bodies)[len(*bodies)-1]
-		if strings.Contains(sent, "maria") || strings.Contains(sent, b64("a,"+value)) || !token.MatchString(sent) && !strings.Contains(body, b64("a,"+value)) {
+		if strings.Contains(sent, "maria") || strings.Contains(sent, strings.TrimRight(b64("a,"+value), "=")) || !token.MatchString(sent) && !strings.Contains(body, strings.TrimRight(b64("a,"+value), "=")) {
 			t.Errorf("%s: sent %s", name, sent)
 		}
 	}
@@ -386,7 +390,7 @@ func TestCustomToolsAndErrorsInStreams(t *testing.T) {
 		return []string{`{"type":"response.output_item.added","item":{"type":"custom_tool_call","id":"c","name":"post","input":""}}`,
 			`{"type":"response.custom_tool_call_input.delta","item_id":"c","delta":` + q(tok[:7]) + `}`, `{"type":"response.custom_tool_call_input.delta","item_id":"c","delta":` + q(tok[7:]) + `}`,
 			`{"type":"response.custom_tool_call_input.done","item_id":"c","input":` + q(tok+" "+tok+"_domain [[same "+tok+" "+tok+"]]") + `}`,
-			`{"type":"error","error":{"message":` + q("near "+tok) + `}}`}
+			`{"type":"response.custom_tool_call_input.done","item_id":"other","input":` + q(tok) + `}`, `{"type":"error","error":{"message":` + q("near "+tok) + `}}`}
 	})
 	s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Tool: func(string) afprivacy.ToolAction { return afprivacy.RefuseArgs }})
 	if err != nil {

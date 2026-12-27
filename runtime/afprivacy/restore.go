@@ -85,7 +85,7 @@ type restorer struct {
 	held   string
 	blocks blocks
 	cut    bool
-	image  imageScan
+	image  addressScan
 	// before is the end of the text so far.
 	before string
 	escape jsonEscapes
@@ -159,7 +159,7 @@ func (r *restorer) run(final bool) string {
 				if e.kind != literal {
 					value, end, wait = r.form(e, text, end, final)
 				}
-				if !wait && e.kind != literal && value != "" {
+				if !wait && (e.kind != literal || e.alias) && value != "" {
 					var ok bool
 					if ok, wait = r.stands(text, i, end, value, final); !ok {
 						known = false
@@ -231,7 +231,7 @@ func (r *restorer) form(e entry, text string, end int, final bool) (value string
 		case name == "" || p == "_first" || p == "_last":
 			value = e.part(p)
 		case p == "_spelled" && (name == "_first" || name == "_last"):
-			value = entry{e.part(name), Private}.part(p)
+			value = entry{value: e.part(name), kind: Private}.part(p)
 		default:
 			// Other pairs could spell a value in a way that isn't hidden
 			// again when the answer is sent later.
@@ -267,7 +267,7 @@ func (r *restorer) stands(text string, start, end int, value string, final bool)
 		return true, false
 	}
 	before := r.before + text[:start]
-	before = before[max(0, len(before)-8):]
+	before = before[max(0, len(before)-16):]
 	rest := text[end:]
 	if !final && len(rest) < 24 && (rest == "" || rest[0] == 's' || rest[0] == '\\' || rest[0] >= utf8.RuneSelf) {
 		// What follows is not clear yet.
@@ -322,7 +322,7 @@ func escapeJSON(s string) string {
 
 func (r *restorer) remember(text string) {
 	r.before += text
-	r.before = r.before[max(0, len(r.before)-8):]
+	r.before = r.before[max(0, len(r.before)-16):]
 	switch r.mode {
 	case modeText:
 		r.image.feed(text)
@@ -362,210 +362,6 @@ func (j *jsonEscapes) decode(text string) string {
 		i += n - 1
 	}
 	return b.String()
-}
-
-// imageScan follows text to know when it is inside the address of something
-// a client may load by itself: a Markdown or HTML image, a frame, or CSS. In
-// doubt it says yes: a value is then left out of a place it is rarely wanted.
-type imageScan struct {
-	last uint64 // the last 8 bytes, in lower case
-	// markdown is 1 in an image's description, 2 right after it, and 3 in
-	// its address. depth counts brackets, or parentheses in the address.
-	markdown, depth int
-	angle, fresh    bool // in <...>, and before the address's first character
-	// ref is 1 at a line's start, 2 after "[", 3 after "]:" and 4 in the
-	// address of a reference such as "[r]: https://...".
-	ref     int
-	css     int // open parentheses of a CSS url( or image-set(
-	tag     bool
-	style   bool // in an @import
-	quote   byte // the open quote in a tag or in CSS
-	escaped bool
-	started bool
-	equals  bool // the last character in a tag, but for space, was "="
-	alt     int  // brackets still open around an address in a description
-	// address is on from "http", "//" or an escape to the next space: the
-	// second guard, which doesn't depend on how the text is marked up.
-	address bool
-}
-
-func suffix(s string) (value, mask uint64) {
-	for i := range len(s) {
-		value, mask = value<<8|uint64(s[i]), mask<<8|0xff
-	}
-	return value, mask
-}
-
-func suffixes(words ...string) (out [][2]uint64) {
-	for _, w := range words {
-		v, m := suffix(w)
-		out = append(out, [2]uint64{v, m})
-	}
-	return out
-}
-
-var (
-	loadingTags = suffixes("<img", "<image", "<feimage", "<source", "<video", "<audio", "<iframe", "<frame", "<link", "<script", "<embed", "<object",
-		"<input", "<track", "<body", "<table", "<td", "<use", "<meta", "<base", "<form", "<portal")
-	cssStarts = suffixes("url(", "-set(")
-	cssImport = suffixes("@import")
-)
-
-func (s *imageScan) ends(words [][2]uint64) bool {
-	for _, w := range words {
-		if s.last&w[1] == w[0] {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *imageScan) feed(text string) {
-	if !s.started {
-		s.started, s.ref = true, 1
-	}
-	for i := range len(text) {
-		s.next(text[i])
-	}
-}
-
-func (s *imageScan) next(c byte) {
-	if c >= 'A' && c <= 'Z' {
-		c |= 0x20
-	}
-	if c == '\r' {
-		return
-	}
-	s.last = s.last<<8 | uint64(c)
-	escaped := s.escaped
-	s.escaped = c == '\\' && !escaped
-	blank := s.last&0xffff == '\n'<<8|'\n'
-	switch {
-	case c == ' ', c == '\n', c == '\t', c == '<', c == '>', c == '|':
-		s.address = false
-	case s.last&0xffffffff == 'h'<<24|'t'<<16|'t'<<8|'p', s.last&0xffff == '/'<<8|'/', s.last&0xffff == '&'<<8|'#':
-		s.address = true
-	}
-	s.inMarkdown(c, escaped, blank)
-	s.inRef(c)
-	// Tags and CSS may span lines, and a quote hides what would end them.
-	if s.tag || s.css > 0 || s.style {
-		switch {
-		case s.quote != 0:
-			if c == s.quote && !(escaped && !s.tag) {
-				s.quote = 0
-			}
-			// CSS in an attribute, as in style="background:url(...)".
-			if s.css > 0 && s.tag && s.quote == 0 {
-				s.css = 0
-			}
-			return
-		case (c == '"' || c == '\'') && (!s.tag || s.css > 0 || s.equals):
-			// In a tag, only a quote after "=" opens a value.
-			s.quote, s.equals = c, false
-			return
-		case s.tag && c == '>':
-			s.tag = false
-		case s.css > 0 && c == '(':
-			s.css++
-		case s.css > 0 && c == ')':
-			s.css--
-		case s.style && c == '(':
-			s.css++
-		case s.style && c == ';':
-			s.style = false
-		}
-		if c != ' ' && c != '\n' && c != '\t' {
-			s.equals = c == '='
-		}
-		return
-	}
-	switch {
-	case c == '(' && s.ends(cssStarts):
-		s.css, s.quote = 1, 0
-	case c == 't' && s.ends(cssImport):
-		s.style, s.quote = true, 0
-	case c >= 'a' && c <= 'z' && s.ends(loadingTags):
-		s.tag, s.quote, s.equals = true, 0, false
-	}
-}
-
-func (s *imageScan) inMarkdown(c byte, escaped, blank bool) {
-	if blank && s.markdown != 0 {
-		s.markdown = 0
-	}
-	switch s.markdown {
-	case 0:
-		if c == '[' && !escaped && s.last>>8&0xff == '!' {
-			s.markdown, s.depth = 1, 1
-		}
-	case 1:
-		switch {
-		case escaped:
-		case c == '[':
-			s.depth++
-		case c == ']':
-			// Brackets may not pair up, as in ![`[`](address).
-			s.depth--
-			s.markdown = 2
-		}
-	case 2:
-		switch {
-		case c == '(':
-			s.markdown, s.alt, s.depth, s.fresh, s.angle = 3, s.depth, 1, true, false
-		case s.depth <= 0:
-			s.markdown = 0
-		case c == ']':
-			s.depth--
-		default:
-			s.markdown = 1
-			if c == '[' {
-				s.depth++
-			}
-		}
-	case 3:
-		switch {
-		case escaped:
-		case s.angle:
-			s.angle = c != '>'
-		case c == '<' && s.fresh:
-			s.angle = true
-		case c == '(':
-			s.depth++
-		case c == ')':
-			if s.depth--; s.depth == 0 {
-				s.markdown, s.depth = 0, 0
-				if s.alt > 0 {
-					s.markdown, s.depth = 1, s.alt
-				}
-			}
-		}
-		if c != ' ' && c != '\n' && c != '\t' {
-			s.fresh = false
-		}
-	}
-}
-
-func (s *imageScan) inRef(c byte) {
-	switch {
-	case c == '\n':
-		// A label may span lines, and the address be on the line after it.
-		if s.last>>8&0xff == '\n' || s.ref != 2 && s.ref != 3 {
-			s.ref = 1
-		}
-	case s.ref == 1 && c == '[':
-		s.ref = 2
-	case s.ref == 1 && strings.IndexByte(" \t>-*+.)0123456789", c) < 0:
-		s.ref = 0
-	case s.ref == 2 && s.last&0xffff == ']'<<8|':':
-		s.ref = 3
-	case s.ref == 3 && (c == '/' || c == '&' || c == '\\'):
-		s.ref = 4
-	}
-}
-
-func (s *imageScan) inside() bool {
-	return s.address || s.markdown == 3 || s.ref == 4 || s.tag || s.css > 0 || s.style
 }
 
 // offsets maps positions in one text to the same place in another where

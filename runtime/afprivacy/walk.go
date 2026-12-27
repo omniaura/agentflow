@@ -124,8 +124,7 @@ func (w *walker) walk(n *node, key string, parent *node) {
 				w.member(n, k.str, n.vals[i])
 			}
 		}
-		switch n.text("type") {
-		case "reasoning", "function_call", "custom_tool_call", "mcp_call":
+		if typ := n.text("type"); typ == "reasoning" || typ == "mcp_approval_request" || strings.HasSuffix(typ, "_call") {
 			// Items of the Responses API, which have no role.
 			w.from(start, func(sl *slot) { sl.answer = true })
 		}
@@ -162,13 +161,13 @@ func (w *walker) member(n *node, key string, v *node) {
 				w.free(v.vals[i], k.str)
 			}
 		}
-	case media[key] && v.kind == '"' && w.file(v):
+	case (media[key] || key == "url") && v.kind == '"' && w.file(v):
 	case media[key]:
 		w.s.opaque()
 	case key == "data" && v.kind == '"':
 		switch n.text("type") {
 		case "base64":
-			b, err := base64.StdEncoding.DecodeString(v.str)
+			b, err := decode64(v.str)
 			if err != nil || !textual(n.text("media_type")) {
 				w.s.opaque()
 				return
@@ -201,28 +200,43 @@ func encode64(text string) string { return base64.StdEncoding.EncodeToString([]b
 // file lists a text file given as a data URI, and reports whether v is one.
 func (w *walker) file(v *node) bool {
 	text, encode, ok := textURI(v.str)
+	if !ok && !strings.Contains(v.str, ":") {
+		// A file as bare base64.
+		if b, err := decode64(v.str); err == nil && len(b) > 0 && textFile("", b) {
+			text, encode, ok = string(b), encode64, true
+		}
+	}
 	if ok {
 		w.add(slot{n: v, text: text, encode: encode})
 	}
 	return ok
 }
 
+// decode64 decodes base64 with its padding or without.
+func decode64(data string) ([]byte, error) {
+	return base64.RawStdEncoding.DecodeString(strings.TrimRight(data, "="))
+}
+
 // textURI decodes a data URI of a text file, and returns how to encode it
 // again. Without a type, it is text.
 func textURI(uri string) (text string, encode func(string) string, ok bool) {
 	head, data, found := strings.Cut(uri, ",")
-	low := strings.ToLower(head)
-	mime, isData := strings.CutPrefix(low, "data:")
-	mime, is64 := strings.CutSuffix(mime, ";base64")
-	if kind, _, _ := strings.Cut(mime, ";"); !found || !isData || strings.TrimSpace(kind) != "" && !textual(kind) {
+	params, isData := strings.CutPrefix(strings.ToLower(head), "data:")
+	kind, rest, _ := strings.Cut(params, ";")
+	if !found || !isData || strings.TrimSpace(kind) != "" && !textual(kind) {
 		return "", nil, false
 	}
-	if is64 {
-		b, err := base64.StdEncoding.DecodeString(data)
-		return string(b), func(s string) string { return head + "," + encode64(s) }, err == nil
+	for param := range strings.SplitSeq(rest, ";") {
+		if strings.TrimSpace(param) == "base64" {
+			b, err := decode64(data)
+			return string(b), func(s string) string { return head + "," + encode64(s) }, err == nil
+		}
 	}
 	text, err := url.PathUnescape(data)
-	return text, func(s string) string { return head + "," + url.PathEscape(s) }, err == nil
+	if err != nil {
+		text = data
+	}
+	return text, func(s string) string { return head + "," + url.PathEscape(s) }, true
 }
 
 // redact learns every string first, so a value found in one place is
@@ -557,7 +571,7 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 				x.restoreArgs(v, x.s.action(n.text("name")))
 			case k.str == "error":
 				// More likely to be logged than shown: placeholders stay.
-			case v.kind == '"' && k.str == "input" && x.toolName(n) != "":
+			case v.kind == '"' && k.str == "input" && (x.toolName(n) != "" || strings.Contains(n.text("type"), "tool_call")):
 				out, _ := x.s.whole(v.str, modeValue, x.s.action(x.toolName(n)))
 				v.setStr(out)
 			case v.kind == '"' && k.str == "arguments":

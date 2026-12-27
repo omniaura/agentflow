@@ -330,7 +330,7 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 		}
 	}
 	x.annotations(n)
-	if typ := n.text("type"); typ != "error" {
+	if name != "error" && n.text("type") != "error" {
 		x.restore(n, "", nil, skip)
 	}
 	return before
@@ -432,8 +432,11 @@ func (x *exchange) pieces(n *node) ([]piece, func(scope string) bool) {
 		switch {
 		case prefix == "response.output_text":
 			p.mode = x.textMode()
-		case strings.Contains(prefix, "arguments"), strings.Contains(prefix, "tool_call_input"):
+		case strings.Contains(prefix, "arguments"):
 			p.mode, p.tool = modeArgs, x.tools[n.text("item_id")]
+		case strings.Contains(prefix, "tool_call_input"):
+			// Any text, not JSON.
+			p.mode, p.tool = modeValue, x.tools[n.text("item_id")]
 		}
 		base := n.clone()
 		p.tail = func(rest string) *node {

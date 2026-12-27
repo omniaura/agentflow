@@ -48,20 +48,23 @@ type blocks struct {
 	held string
 	// args means a tool's arguments, where blocks are refused.
 	args  bool
-	image imageScan
+	image addressScan
 	// done counts the blocks worked out.
 	done int
 	// noEnd is how much of held is known to hold no block's end.
 	noEnd int
+	// waiting means that held is a sort block without its end.
+	waiting bool
 }
 
 func (b *blocks) push(text string, final bool) string {
-	if b.noEnd > 0 && !final && len(b.held)+len(text) < maxBlock && !strings.Contains(b.held[max(0, len(b.held)-len(blockEnd)):]+text, blockEnd) {
+	if b.waiting && !final && len(b.held)+len(text) < maxBlock && !strings.Contains(b.held[max(0, len(b.held)-len(blockEnd)):]+text, blockEnd) {
 		// Still waiting for the end of a sort block.
 		b.held += text
 		b.noEnd = len(b.held)
 		return ""
 	}
+	b.waiting = false
 	b.held += text
 	var out strings.Builder
 	write := func(s string) {
@@ -142,6 +145,7 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 	if end < 0 {
 		b.noEnd = max(b.noEnd, limit)
 		if !final && len(text) < maxBlock {
+			b.waiting = true
 			return 0, "", true
 		}
 		// No end came: the lines go on to the first empty one.

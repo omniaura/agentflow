@@ -47,6 +47,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/omniaura/agentflow/runtime/afagent"
@@ -172,6 +173,8 @@ type Stats struct {
 type entry struct {
 	value string
 	kind  Kind
+	// alias is another placeholder for a value that has one.
+	alias bool
 }
 
 // Session holds one conversation's map in memory. It is safe for concurrent
@@ -403,7 +406,7 @@ func (s *Session) add(e entry, of string, inWord bool) {
 	}
 	if d := usPhone(e); d != "" {
 		if plain := phoneStyles[""](d); e.value != plain {
-			s.add(entry{plain, e.kind}, "", false)
+			s.add(entry{value: plain, kind: e.kind}, "", false)
 			if known := s.index.all[e.value]; known != nil {
 				known.inWord = known.inWord || inWord
 				return
@@ -421,7 +424,7 @@ func (s *Session) add(e entry, of string, inWord bool) {
 		}
 	}
 	for _, name := range []string{"_first", "_last"} {
-		if v := (entry{e.part(name), Private}).part("_spelled"); v != "" && s.index.all[v] == nil {
+		if v := (entry{value: e.part(name), kind: Private}).part("_spelled"); v != "" && s.index.all[v] == nil {
 			s.index.add(v, token+name+"_spelled", e.kind, false)
 		}
 	}
@@ -502,7 +505,7 @@ func (s *Session) alias(value, token string) string {
 	if a := s.aliases[token]; a != "" {
 		return a
 	}
-	e := entry{value, literal}
+	e := entry{value: value, kind: literal, alias: true}
 	a := s.token(e)
 	s.byToken[strings.ToLower(a)], s.aliases[token] = e, a
 	return a
@@ -633,10 +636,19 @@ func runeBefore(text string) (rune, bool) {
 	}
 	if len(text) >= 6 && text[len(text)-6:len(text)-4] == `\u` {
 		if v, err := strconv.ParseUint(text[len(text)-4:], 16, 16); err == nil {
-			return rune(v), true
+			return escaped(v), true
 		}
 	}
 	return r, true
+}
+
+// escaped is the character of a \u escape. Half of a pair counts as a letter:
+// which one it is takes both.
+func escaped(v uint64) rune {
+	if utf16.IsSurrogate(rune(v)) {
+		return 'x'
+	}
+	return rune(v)
 }
 
 // runeAfter returns the first character of text and its length. An escape
@@ -651,7 +663,7 @@ func runeAfter(text string) (rune, int) {
 	}
 	if len(text) >= n+5 {
 		if v, err := strconv.ParseUint(text[n+1:n+5], 16, 16); err == nil {
-			return rune(v), n + 5
+			return escaped(v), n + 5
 		}
 	}
 	return 'x', n + 1

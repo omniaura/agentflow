@@ -38,7 +38,7 @@ func (s *Session) PortableJSON(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	changed := dropSigned(n, func(text string) bool {
+	changed := dropRoot(n, func(text string) bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		_, restored := s.replay[text]
@@ -53,7 +53,7 @@ func (s *Session) PortableJSON(data []byte) ([]byte, error) {
 // dropStale removes signed reasoning that would have to change to hide a
 // value: the provider would refuse the whole request over its signature.
 func (s *Session) dropStale(n *node) {
-	dropSigned(n, func(text string) bool {
+	dropRoot(n, func(text string) bool {
 		s.mu.Lock()
 		if raw, ok := s.replay[text]; ok {
 			// What the model wrote can hold a value it was never sent.
@@ -62,6 +62,20 @@ func (s *Session) dropStale(n *node) {
 		s.mu.Unlock()
 		return s.replaceAny(text, true) != text
 	})
+}
+
+// dropRoot is dropSigned for a value that may be a signed block itself.
+func dropRoot(n *node, drop func(text string) bool) bool {
+	list := &node{kind: '[', vals: []*node{n}}
+	if !dropSigned(list, drop) {
+		return false
+	}
+	if len(list.vals) == 0 {
+		*n = node{raw: "null"}
+	} else if list.vals[0] != n {
+		*n = *list.vals[0]
+	}
+	return true
 }
 
 // dropSigned removes the signed blocks whose text drop reports, and reports
