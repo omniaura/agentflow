@@ -39,6 +39,7 @@ type addressScan struct {
 	cr      bool   // the last byte was "\r"
 	images  bool   // a Markdown image came
 	valued  bool   // a value came, or a block's result
+	over    bool   // the text can't be followed any more: see unclear
 	json    bool   // the text is decoded JSON, with stringEdge at its quotes
 	whole   bool   // in a JSON string that starts with an address
 	begun   string // the start of the JSON string, as browsers read an address
@@ -64,7 +65,7 @@ const stringEdge = '\x00'
 // unclear is for text that can't be followed: no value comes after it, and
 // nothing starts that loads by itself.
 func (s *addressScan) unclear() {
-	s.html.state, s.valued, s.images = htmlOver, true, true
+	s.over, s.html.state, s.valued, s.images = true, htmlOver, true, true
 }
 
 type refState byte

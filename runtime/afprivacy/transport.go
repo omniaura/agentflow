@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"slices"
@@ -338,8 +339,6 @@ type replyText struct {
 	scan  addressScan
 	id    string
 	place []int
-	// item is the ID of the last text's item, if the provider gives one.
-	item string
 }
 
 // follow moves the reply called name on to the text id, and returns the
@@ -453,7 +452,7 @@ func (x *exchange) event(name string, n *node) ([]namedEvent, error) {
 	var before []namedEvent
 	if n.text("type") == "response.output_item.added" {
 		// Later events may leave the place out.
-		if _, err := x.item(n.get("item").text("id"), n.get("output_index")); err != nil {
+		if _, err := x.item(n.get("item").text("id"), n.get("output_index"), owner{whole: true, message: n.get("item").text("type") == "message"}); err != nil {
 			return nil, err
 		}
 	}
@@ -482,13 +481,6 @@ func (x *exchange) event(name string, n *node) ([]namedEvent, error) {
 			var last *channel
 			if reply, last, err = x.follow(p.reply, p.id, p.place); err != nil {
 				return nil, err
-			}
-			if id := n.text("item_id"); id != "" {
-				if last == nil && reply.item != "" && reply.item != id && x.texts[p.id] != nil {
-					// Two items at one place: a client may keep them apart.
-					return nil, ErrOrder
-				}
-				reply.item = id
 			}
 			if last != nil {
 				// The text before this one is over.
@@ -532,12 +524,8 @@ func (x *exchange) event(name string, n *node) ([]namedEvent, error) {
 			return nil, err
 		}
 		before = append(before, ended...)
-		scan := &addressScan{}
-		if n.get("item").text("type") == "message" || n.get("part") != nil {
-			// All texts of a reply that are known are handled by now.
-			scan.unclear()
-		}
-		x.restore(n, "", nil, skip, scan)
+		x.message = n.get("item").text("type") == "message" || n.get("part") != nil && !strings.Contains(n.get("part").text("type"), "reasoning") && !strings.Contains(n.get("part").text("type"), "summary")
+		x.restore(n, "", nil, skip, &addressScan{})
 	}
 	return before, nil
 }
@@ -570,12 +558,15 @@ func digits(n *node) string {
 	if n == nil {
 		return "0"
 	}
-	// "-0" is a number too.
-	i, err := strconv.Atoi(n.raw)
-	if n.kind != 0 || err != nil {
+	// "-0" and "2e0" are whole numbers too.
+	f, err := strconv.ParseFloat(n.raw, 64)
+	if n.kind != 0 || err != nil && !errors.Is(err, strconv.ErrRange) {
 		return "0"
 	}
-	return strconv.Itoa(i)
+	if f != math.Trunc(f) || math.Abs(f) > math.MaxInt32 {
+		return strconv.Itoa(math.MaxInt32)
+	}
+	return strconv.Itoa(int(f))
 }
 
 // places are numbers that give the order of a reply's texts.
@@ -587,10 +578,17 @@ func places(numbers ...string) []int {
 	return out
 }
 
+// owner is a place in a reply, and whether an event about the whole item gives
+// its ID. Only messages count: some providers give all items one place.
+type owner struct {
+	place          int
+	whole, message bool
+}
+
 // item is the place of the item that a Responses event is about. Not all
 // providers give it with every event: then the item's ID says it, or it is the
 // next one.
-func (x *exchange) item(id string, index *node) (int, error) {
+func (x *exchange) item(id string, index *node, by owner) (int, error) {
 	at, known := x.items[id]
 	if index != nil {
 		given := places(digits(index))[0]
@@ -599,13 +597,22 @@ func (x *exchange) item(id string, index *node) (int, error) {
 		}
 		at = given
 	} else if id == "" {
-		// It goes on with the last one.
-		at = max(x.lastItem, 0)
+		// It is the only one. After another, a client can't tell either.
+		if x.lastItem > 0 {
+			return 0, ErrOrder
+		}
 	} else if !known {
 		at = x.lastItem + 1
 	}
 	if id != "" {
 		x.items[id] = at
+		// Some providers give an item another ID in its texts' events. But two
+		// items at one place are ones that a client may keep apart.
+		by.place = at
+		if other := x.owners[by]; by.message && other != "" && other != id {
+			return 0, ErrOrder
+		}
+		x.owners[by] = id
 	}
 	x.lastItem = max(at, x.lastItem)
 	return at, nil
@@ -614,7 +621,7 @@ func (x *exchange) item(id string, index *node) (int, error) {
 // replyText returns what a text of a Responses reply is known by. That is its
 // place, as its ID can be left out.
 func (x *exchange) replyText(n *node, prefix string) (id, scope string, place []int, err error) {
-	item, err := x.item(n.text("item_id"), n.get("output_index"))
+	item, err := x.item(n.text("item_id"), n.get("output_index"), owner{whole: n.get("whole") != nil, message: true})
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -692,18 +699,20 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 			return out, noScope, nil
 		}
 	case typ == "response.output_item.done":
-		at := &node{kind: '{'}
-		at.put("item_id", stringNode(n.get("item").text("id")))
-		if v := n.get("output_index"); v != nil {
-			at.put("output_index", v)
-		}
+		at := contentPlace(n, 0)
 		item := strings.TrimSuffix(responsesScope(at), "0")
+		if n.get("item").text("type") != "message" {
+			return nil, func(scope string) bool { return strings.HasPrefix(scope, item) }, nil
+		}
 		_, reply, _, err := x.replyText(at, "")
 		reply = strings.TrimSuffix(reply, "0")
 		return nil, func(scope string) bool { return strings.HasPrefix(scope, item) || strings.HasPrefix(scope, reply) }, err
 	case strings.HasSuffix(typ, ".done") && (n.text("item_id") != "" || n.get("output_index") != nil):
-		_, reply, _, err := x.replyText(n, "")
 		other := responsesScope(n)
+		if part, _ := partText(n); part == nil && !strings.HasPrefix(typ, "response.content_part") {
+			return nil, scopeIs(other), nil
+		}
+		_, reply, _, err := x.replyText(n, "")
 		return nil, func(scope string) bool { return scope == reply || scope == other }, err
 	case strings.HasSuffix(typ, ".delta") && n.get("delta") != nil && n.get("delta").kind == '"' && n.text("delta") != "" && !strings.Contains(typ, "audio.delta"):
 		prefix := strings.TrimSuffix(typ, ".delta")
@@ -804,6 +813,7 @@ func (x *exchange) partPieces(n, part, place *node) ([]piece, error) {
 // contentPlace is the place of the i-th part of the item in event n.
 func contentPlace(n *node, i int) *node {
 	at := &node{kind: '{'}
+	at.put("whole", &node{raw: "true"})
 	at.put("item_id", stringNode(n.get("item").text("id")))
 	if v := n.get("output_index"); v != nil {
 		at.put("output_index", v)

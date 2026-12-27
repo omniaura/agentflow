@@ -539,6 +539,11 @@ type exchange struct {
 	// lastItem is the highest one.
 	items    map[string]int
 	lastItem int
+	// owners are the IDs that text events, and events about whole items, give
+	// for the item at each place.
+	owners map[owner]string
+	// message means that the event is about a message or its parts.
+	message bool
 	// restarts counts, for reasoning without an index, the texts at its place.
 	restarts map[string]int
 	// signatures has the signature of each block of a stream.
@@ -549,7 +554,7 @@ type exchange struct {
 }
 
 func (s *Session) exchange(ctx context.Context) *exchange {
-	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, signatures: map[string]string{}, replies: map[string]*replyText{}, items: map[string]int{}, lastItem: -1, restarts: map[string]int{}, ctx: ctx}
+	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, signatures: map[string]string{}, replies: map[string]*replyText{}, items: map[string]int{}, lastItem: -1, owners: map[owner]string{}, restarts: map[string]int{}, ctx: ctx}
 }
 
 func (x *exchange) restorer(m mode, a ToolAction) *restorer {
@@ -629,7 +634,11 @@ func (s *Session) remember(restored signedText, raw string) {
 func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]bool, scan *addressScan) {
 	switch n.kind {
 	case '{':
-		if typ := n.text("type"); key == "choices" || strings.Contains(typ, "reasoning") || strings.Contains(typ, "summary") {
+		if typ := n.text("type"); x.message && (key == "content" || key == "part") && !knownPart(typ) {
+			// A client may show it with the reply's texts.
+			scan = &addressScan{}
+			scan.unclear()
+		} else if key == "choices" || strings.Contains(typ, "reasoning") || strings.Contains(typ, "summary") {
 			// Another reply, or no part of it.
 			scan = &addressScan{}
 		}
@@ -642,7 +651,7 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 				// A client shows the content first.
 				scan.unclear()
 			}
-			refused = refused || k.str == "refusal" && v.kind == '"' && v.str != ""
+			refused = refused || k.str == "refusal" && v.kind != 0 && (v.kind != '"' || v.str != "")
 		}
 		var off position
 		var annotated *node
@@ -698,11 +707,18 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 		}
 	case '"':
 		if !fixedAt(key, parent) && !media[key] && key != "data" {
-			out, _ := x.whole(n.str, modeText, RestoreArgs, nil)
+			if !scan.over {
+				scan = nil
+			}
+			out, _ := x.whole(n.str, modeText, RestoreArgs, scan)
 			n.setStr(out)
 		}
 	}
 }
+
+// knownPart reports a type of the parts of a reply that exchange.repeats
+// handles.
+func knownPart(typ string) bool { return typ == "output_text" || typ == "text" || typ == "refusal" }
 
 // restoreArgs restores tool arguments that are a JSON object.
 func (x *exchange) restoreArgs(n *node, a ToolAction) {

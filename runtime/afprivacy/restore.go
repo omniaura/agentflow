@@ -163,7 +163,7 @@ func (r *restorer) ahead() *restorer {
 // plainEscapes writes letters, digits and "_" that are JSON escapes as
 // themselves, so that a placeholder is found however it is written.
 func (r *restorer) plainEscapes(text string) string {
-	if !strings.Contains(text, `\u00`) {
+	if !strings.Contains(text, `\u`) {
 		r.pre.skip(text)
 		return text
 	}
@@ -172,7 +172,14 @@ func (r *restorer) plainEscapes(text string) string {
 	for i := 0; i < len(text); {
 		n := escapeLen(text[i:])
 		if n == 6 {
-			if c, err := strconv.ParseUint(text[i+2:i+6], 16, 16); err == nil && c < utf8.RuneSelf && (alnum(byte(c)) || c == '_') {
+			c, err := strconv.ParseUint(text[i+2:i+6], 16, 16)
+			if err != nil {
+				// No escape, unless another text goes on with it.
+				b.WriteString(text[last:i])
+				r.pre.skip(text[last:i])
+				r.pre.replace(`\`, "")
+				last, n = i+1, 1
+			} else if c < utf8.RuneSelf && (alnum(byte(c)) || c == '_') {
 				b.WriteString(text[last:i])
 				r.pre.skip(text[last:i])
 				b.WriteByte(byte(c))
@@ -207,7 +214,8 @@ func wholeEscapes(text string) int {
 		// An odd number of backslashes starts an escape.
 		n := len(text[:i+1]) - len(strings.TrimRight(text[:i+1], "\\"))
 		if n%2 == 1 && (i+1 == len(text) || text[i+1] == 'u' && i+6 > len(text)) {
-			return i
+			// What is left can end in the same way.
+			return wholeEscapes(text[:i])
 		}
 	}
 	return len(text)
@@ -603,8 +611,8 @@ type jsonEscapes struct {
 }
 
 func (j *jsonEscapes) decode(text string) string {
-	// Not a quote's stringEdge.
-	text = j.held + strings.ReplaceAll(text, "\x00", "\uFFFD")
+	// Not a quote's stringEdge, but a control as before.
+	text = j.held + strings.ReplaceAll(text, "\x00", "\x01")
 	j.held = ""
 	if strings.IndexByte(text, '\\') < 0 && (!j.strings || strings.IndexByte(text, '"') < 0) {
 		return text
@@ -629,7 +637,7 @@ func (j *jsonEscapes) decode(text string) string {
 		}
 		var s string
 		if json.Unmarshal([]byte(`"`+text[i:i+n]+`"`), &s) == nil {
-			b.WriteString(strings.ReplaceAll(s, "\x00", "\uFFFD"))
+			b.WriteString(strings.ReplaceAll(s, "\x00", "\x01"))
 		}
 		i += n - 1
 	}
