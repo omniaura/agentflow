@@ -511,14 +511,16 @@ type exchange struct {
 	// texts are all channels, to map positions in finished text.
 	texts map[string]*channel
 	// reply is where the text of a streamed reply stands, over all its
-	// blocks, and ended has the blocks that are over by what the model wrote.
+	// blocks, and ended has the blocks that are over.
 	reply addressScan
-	ended map[string]*channel
-	ctx   context.Context
+	ended []*channel
+	// repeated has the texts of an event that the stream has sent already.
+	repeated map[*node]*channel
+	ctx      context.Context
 }
 
 func (s *Session) exchange(ctx context.Context) *exchange {
-	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, ended: map[string]*channel{}, ctx: ctx}
+	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, ctx: ctx}
 }
 
 func (x *exchange) restorer(m mode, a ToolAction) *restorer {
@@ -584,6 +586,10 @@ func (s *Session) remember(restored, raw string) {
 		return
 	}
 	s.mu.Lock()
+	if old, ok := s.replay[restored]; ok && old != raw {
+		// Two ways to write one text: a signature fits only one of them.
+		raw = unclear
+	}
 	s.replay[restored] = raw
 	s.mu.Unlock()
 }
@@ -625,8 +631,7 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 				x.s.remember(out, v.str)
 				v.setStr(out)
 			case v.kind == '"' && (k.str == "text" || k.str == "content"):
-				if c := x.ended[v.str]; c != nil {
-					// The stream has sent this text already.
+				if c := x.repeated[v]; c != nil {
 					off = c.off
 					v.setStr(c.out.String())
 					continue

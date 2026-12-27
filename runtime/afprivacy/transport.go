@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -308,7 +309,51 @@ func (x *exchange) closeOpen(pick func(*channel) bool) []namedEvent {
 // said keeps a text that is over, as later events may repeat it.
 func (x *exchange) said(c *channel) {
 	if c.image == &x.reply {
-		x.ended[c.raw.String()] = c
+		x.ended = append(x.ended, c)
+	}
+}
+
+// repeats finds the texts in an event that repeat one the stream has sent,
+// which must read the same: the text alone doesn't say where in the reply it
+// stood. An event with the whole reply isn't one: its texts come in order.
+func (x *exchange) repeats(n *node) {
+	x.repeated = map[*node]*channel{}
+	add := func(part *node, id string) {
+		t := part.get("text")
+		if t == nil || t.kind != '"' {
+			return
+		}
+		c := x.texts[id]
+		if c == nil || c.raw.String() != t.str {
+			c = nil
+			for _, e := range x.ended {
+				if e.raw.String() == t.str {
+					c = e
+				}
+			}
+		}
+		if c != nil {
+			x.repeated[t] = c
+		}
+	}
+	switch n.text("type") {
+	case "response.output_text.done":
+		add(n, responsesID(n, "response.output_text"))
+	case "response.content_part.done":
+		add(n.get("part"), responsesID(n, "response.output_text"))
+	case "response.output_item.done":
+		item := n.get("item")
+		if content := item.get("content"); content != nil {
+			for i, part := range content.vals {
+				at := &node{kind: '{'}
+				at.put("item_id", stringNode(item.text("id")))
+				if v := n.get("output_index"); v != nil {
+					at.put("output_index", v)
+				}
+				at.put("content_index", &node{raw: strconv.Itoa(i)})
+				add(part, responsesID(at, "response.output_text"))
+			}
+		}
 	}
 }
 
@@ -346,7 +391,13 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 	}
 	x.annotations(n)
 	if name != "error" && n.text("type") != "error" {
-		x.restore(n, "", nil, skip, &addressScan{})
+		x.repeats(n)
+		scan := &addressScan{}
+		if strings.HasSuffix(n.text("type"), ".done") {
+			// A text that didn't come in pieces goes on where the last ended.
+			scan = &x.reply
+		}
+		x.restore(n, "", nil, skip, scan)
 	}
 	return before
 }

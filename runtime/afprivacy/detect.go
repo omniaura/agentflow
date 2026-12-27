@@ -54,23 +54,29 @@ func Known(kind Kind, values ...string) Detector {
 	for _, v := range values {
 		switch v = strings.TrimSpace(v); {
 		case len(v) >= 5:
-			folded.add(fold(v), v, kind, false)
+			f, _ := foldText(v)
+			folded.add(f, v, kind, false)
 		case len(v) >= 3:
 			exact.add(v, v, kind, false)
 		}
 	}
 	return DetectorFunc(func(_ context.Context, text string) ([]Span, error) {
 		var spans []Span
-		find := func(x *valueIndex, text string) {
+		find := func(x *valueIndex, text string, at []int) {
 			for i := 0; i < len(text) && x.all != nil; i++ {
 				if n, _ := x.at(text, i); n > 0 {
-					spans = append(spans, Span{Start: i, End: i + n, Kind: kind})
+					start, end := i, i+n
+					if at != nil {
+						start, end = at[start], at[end]
+					}
+					spans = append(spans, Span{Start: start, End: end, Kind: kind})
 					i += n - 1
 				}
 			}
 		}
-		find(&exact, text)
-		find(&folded, fold(text))
+		find(&exact, text, nil)
+		f, at := foldText(text)
+		find(&folded, f, at)
 		return spans, nil
 	})
 }
@@ -139,32 +145,61 @@ var commonWords = func() map[string]bool {
 	return m
 }()
 
-// fold lower-cases s where that keeps the offsets the same, as it does for
-// all but a few rare letters.
+// fold lower-cases ASCII only, so offsets stay the same.
 func fold(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := []byte(s)
+			for ; i < len(b); i++ {
+				if b[i] >= 'A' && b[i] <= 'Z' {
+					b[i] |= 0x20
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+// foldText lower-cases s. at maps its offsets to those in s, or is nil if they are
+// the same: a few letters, such as "\u0130", change their length.
+func foldText(s string) (folded string, at []int) {
 	i := 0
 	for i < len(s) && s[i] < utf8.RuneSelf && (s[i] < 'A' || s[i] > 'Z') {
 		i++
 	}
 	if i == len(s) {
-		return s
+		return s, nil
 	}
-	b := []byte(s)
-	for i < len(b) {
-		if b[i] < utf8.RuneSelf {
-			if b[i] >= 'A' && b[i] <= 'Z' {
-				b[i] |= 0x20
-			}
-			i++
-			continue
+	b := append(make([]byte, 0, len(s)+utf8.UTFMax), s[:i]...)
+	for i < len(s) {
+		r, n := rune(s[i]), 1
+		if r >= utf8.RuneSelf {
+			r, n = utf8.DecodeRuneInString(s[i:])
 		}
-		r, n := utf8.DecodeRuneInString(s[i:])
-		if l := unicode.ToLower(r); l != r && utf8.RuneLen(l) == n {
-			utf8.EncodeRune(b[i:], l)
+		from := len(b)
+		if l := unicode.ToLower(r); l != r {
+			b = utf8.AppendRune(b, l)
+		} else {
+			b = append(b, s[i:i+n]...)
+		}
+		if at == nil && len(b)-from != n {
+			at = make([]int, from, len(s)+1)
+			for k := range at {
+				at[k] = k
+			}
+		}
+		if at != nil {
+			for range len(b) - from {
+				at = append(at, i)
+			}
 		}
 		i += n
 	}
-	return string(b)
+	if at != nil {
+		at = append(at, len(s))
+	}
+	return string(b), at
 }
 
 func digit(c byte) bool  { return c >= '0' && c <= '9' }

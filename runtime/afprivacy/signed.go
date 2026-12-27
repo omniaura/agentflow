@@ -50,12 +50,19 @@ func (s *Session) PortableJSON(data []byte) ([]byte, error) {
 	return json.RawMessage(n.String()), nil
 }
 
+// unclear is in the place of what the model wrote if that isn't known.
+const unclear = "\x00"
+
 // dropStale removes signed reasoning that would have to change to hide a
 // value: the provider would refuse the whole request over its signature.
 func (s *Session) dropStale(n *node) {
 	dropRoot(n, func(text string) bool {
 		s.mu.Lock()
 		if raw, ok := s.replay[text]; ok {
+			if raw == unclear {
+				s.mu.Unlock()
+				return true
+			}
 			// What the model wrote can hold a value it was never sent.
 			text = raw
 		}

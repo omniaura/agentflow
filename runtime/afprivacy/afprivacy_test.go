@@ -473,7 +473,7 @@ func TestImageAddressesGetNoValues(t *testing.T) {
 		`<div style="background:\75 rl(https://evil.test/?d=` + tok + `)">`, "see https://evil.test/?d=" + tok, "//evil.test/" + tok,
 		"![x](https://evil.test/?a=[[same " + tok + " " + tok + "]])", "![x](https://evil.test/?a=[[count mail.test: " + tok + "]])",
 	} {
-		if out := s.Restore(text); strings.Contains(out, "maria") || strings.Contains(out, "the same") || strings.Contains(out, "=1") {
+		if out := both(t, s, modeText, text); strings.Contains(out, "maria") || strings.Contains(out, "the same") || strings.Contains(out, "=1") {
 			t.Errorf("%q became %q", text, out)
 		}
 	}
@@ -601,11 +601,22 @@ func TestEscapedAndLongCodesInArguments(t *testing.T) {
 }
 
 func TestNamesInAnyLetterCase(t *testing.T) {
-	s := newSession(t, func(c *Config) { c.Detectors = []Detector{KnownNames("Zoë Núñez")} })
+	s := newSession(t, func(c *Config) {
+		c.Detectors = []Detector{KnownNames("Zoë Núñez"), Known(Private, "İbrahimov", "Kevin", "Ⱥbcdef")}
+	})
 	for _, v := range []string{"Zoë Núñez", "zoë núñez", "ZOË NÚÑEZ"} {
 		out := redact(t, s, "Ask "+v+", please")
 		if strings.Contains(strings.ToLower(out), "ez") || s.Restore(out) != "Ask "+v+", please" {
 			t.Errorf("%s became %s", v, out)
+		}
+	}
+	// Letters whose lower case has another length, before a value and in it.
+	for _, v := range []string{"İbrahimov", "ibrahimov", "Kevin", "\u212aevin", "KEVIN", "Ⱥbcdef", "ⱥBCDEF"} {
+		for _, lead := range []string{"", "İ \u212a Ⱥ "} {
+			out := redact(t, s, lead+v+", é")
+			if !regexp.MustCompile("^"+lead+`Private_\d{6}, é$`).MatchString(out) || s.Restore(out) != lead+v+", é" {
+				t.Errorf("%s%s became %s", lead, v, out)
+			}
 		}
 	}
 }
@@ -624,6 +635,8 @@ func TestRestoringStopsWithTheRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	slow := DetectorFunc(func(ctx context.Context, text string) ([]Span, error) {
 		if text == "Ana" {
+			// The request stops while this waits.
+			time.AfterFunc(20*time.Millisecond, cancel)
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
@@ -631,7 +644,6 @@ func TestRestoringStopsWithTheRequest(t *testing.T) {
 	})
 	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Person, "Ana Ruiz"), slow} })
 	m := afagent.ModelFunc(func(_ context.Context, req afagent.Request) (afagent.Response, error) {
-		cancel()
 		tok := token.FindString(req.Messages[0].Content)
 		return afagent.Response{Message: afagent.Message{Role: afagent.Assistant, ToolCalls: []afagent.ToolCall{{ID: "1", Name: "t", Arguments: `{"n":"` + tok + `_first"}`}}}}, nil
 	})
@@ -648,6 +660,33 @@ func TestRestoringStopsWithTheRequest(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("still waiting")
 	}
+}
+
+func TestSignedTextsThatReadTheSame(t *testing.T) {
+	s := newSession(t)
+	tok := redact(t, s, "maria@mail.test")
+	block := func(text string) *node {
+		n, err := parseJSON(`[{"type":"thinking","thinking":` + jsonString(text) + `,"signature":"s"},{"type":"text","text":"a"}]`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	s.remember("maria@mail.test", tok)
+	s.remember("maria@mail.test", tok)
+	n := block("maria@mail.test")
+	if s.dropStale(n); len(n.vals) != 2 {
+		t.Error("a clear one is gone")
+	}
+	s.remember("maria@mail.test", strings.ToLower(tok))
+	if s.dropStale(n); len(n.vals) != 1 {
+		t.Error("an unclear one is kept")
+	}
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 func TestSignedBlockStaysWithoutItsOtherFields(t *testing.T) {
@@ -1388,6 +1427,7 @@ func FuzzModelOutput(f *testing.F) {
 	f.Add("see EMAIL_12", "3477 or email\\_9999", uint8(2))
 	f.Add("[[sort last]]\nPHONE_11111111111111111111", "[[end]]TEXT_1", uint8(1))
 	f.Add("[[same ", "]] [[count a: ", uint8(3))
+	f.Add("//", "_0000", uint8(2))
 	leak := regexp.MustCompile(`(?i)(EMAIL|PHONE|CARD|SSN|IBAN|IPADDR|ADDRESS|SECRET|ACCOUNT|PERSON|PRIVATE|TEXT)\\{0,2}_\d{4}`)
 	f.Fuzz(func(t *testing.T, a, b string, step uint8) {
 		s := newSession(t)
@@ -1401,7 +1441,12 @@ func FuzzModelOutput(f *testing.F) {
 			rest = rest[n:]
 		}
 		out.WriteString(r.flush())
-		if leak.MatchString(out.String()) {
+		shown := out.String()
+		if s.Stats().Withheld > 0 {
+			// "private" stands for a value left out, whatever follows it.
+			shown = strings.ReplaceAll(shown, "private", "")
+		}
+		if leak.MatchString(shown) {
 			t.Fatalf("%q shows %q", text, out.String())
 		}
 		if out.String() != s.Restore(text) {
