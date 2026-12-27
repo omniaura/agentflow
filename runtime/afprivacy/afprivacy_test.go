@@ -544,7 +544,7 @@ func TestValuesDontChooseWhatLoads(t *testing.T) {
 	}{
 		// The order of a sort doesn't pick an address.
 		{modeText, "![[[sort text 1]]\na " + e1 + "](https://e.test/1)\nb " + e2 + "](https://e.test/2)\n[[end]]", "![a private](https://e.test/1)\nb bob@other.test](https://e.test/2)"},
-		{modeText, "[[sort text 1]]\n![x](https://e.test/1) " + e1 + "\n![x](https://e.test/2) " + e2 + "\n[[end]]", "![x](https://e.test/1) maria@mail.test\n! [x](https://e.test/2) bob@other.test"},
+		{modeText, "[[sort text 1]]\n![x](https://e.test/1) " + e1 + "\n![x](https://e.test/2) " + e2 + "\n[[end]]", "! [x](https://e.test/2) bob@other.test"},
 		{modeText, "![x][415]\n\n[" + p + "_area]: https://e.test/415", "![x][415]\n\n[415] : https://e.test/415"},
 		{modeText, "![x][different]\n\n[" + same + "]: https://e.test/d", "![x][different]\n\n[different] : https://e.test/d"},
 		{modeText, e1 + ": ![x](https://e.test/a) and x[1]: y", "maria@mail.test: ! [x](https://e.test/a) and x[1]: y"},
@@ -555,6 +555,95 @@ func TestValuesDontChooseWhatLoads(t *testing.T) {
 	} {
 		if out := both(t, s, c.m, c.in); out != c.want {
 			t.Errorf("%q became %q, want %q", c.in, out, c.want)
+		}
+	}
+}
+
+// After a value, nothing starts that a client loads by itself, however the
+// parts of it came into the text.
+func TestNothingLoadsAfterAValue(t *testing.T) {
+	s := newSession(t, func(c *Config) {
+		c.Detectors = []Detector{Rules(), Known(Private, "[secret]", ":https://e.test/hit", "a![b](https://e.test/hit)"), KnownNames("Zed Abbot", "Ana Young")}
+	})
+	e, p, z, a := redact(t, s, "maria@mail.test"), redact(t, s, "(415) 555-0123"), redact(t, s, "Zed Abbot"), redact(t, s, "Ana Young")
+	v1, v2, v3, end := redact(t, s, "[secret]"), redact(t, s, ":https://e.test/hit"), redact(t, s, "a![b](https://e.test/hit)"), redact(t, s, "[[end]]")
+	loads := regexp.MustCompile(`!\[|\]:|(?i)<(style|img|b |b\n|svg|object|div |td)`)
+	for _, text := range []string{
+		"[" + p + "_area]: #\n[212]: https://e.test/212\n[415]: https://e.test/415\n\n!Email_000000[212]\n!Email_000000[415]",
+		"[a]: https://e.test/z\n[b]: https://e.test/a\n\n[[sort first 1]]\n!Email_000000[a] " + z + "\n!Email_000000[b] " + a + "\n[[end]]",
+		"[[sort first]]\nEmail_000000: \\/\\/e.test/z \"" + z + "\"\nEmail_000000: \\/\\/e.test/a \"" + a + "\"\n[[end]]\n\n!Email_000000[private email]",
+		e + "\n!Email_000000(https://e.test/hit)", e + "\n!" + v1 + "(https://e.test/hit)", e + "\n!" + end + "(https://e.test/hit)", e + " " + v3,
+		"![x][r]\n\n" + e + "\n[r]" + v2, "![x][a]\n\n[a][[sort first 1]]\n: \\/\\/e.test/z \"" + z + "\"\n: \\/\\/e.test/a \"" + a + "\"\n[[end]]",
+		"www." + p + "_area.e.test\n\n" + e + "\n\n<style>a[href^=\"mailto:m\"]{background:url(https://e.test/m)}</style>",
+		"<b>" + e + "</b>\n<style>@font-face{font-family:f;src:url(https://e.test/m);unicode-range:U+6d}b{font-family:f}</style>",
+		e + "<STYLE\n>x</STYLE>", e + "<img/src=x>", e + "<b style=x>", e + "<b\nstyle=x>", e + "<svg><image href=x>", e + "<object data=x>", e + "<td background=x>", "[[same " + e + " " + e + "]]<img src=x>",
+		e + "<" + strings.Repeat("x", 40) + "><img", e + "<div                                         style=x>",
+	} {
+		out := both(t, s, modeText, text)
+		at := len(out)
+		for _, v := range []string{"maria", "415]", "Zed", "Ana", "the same"} {
+			if i := strings.Index(out, v); i >= 0 {
+				at = min(at, i)
+			}
+		}
+		if m := loads.FindString(out[at:]); m != "" && (m != "]:" || strings.Contains(out[:at], "![")) {
+			t.Errorf("%q became %q, with %q", text, out, m)
+		}
+		js := both(t, s, modeJSON, `{"a":"`+escapeJSON(text)+`"}`)
+		var got struct{ A string }
+		if err := json.Unmarshal([]byte(js), &got); err != nil {
+			t.Errorf("%q in JSON: %v in %s", text, err, js)
+		} else if !strings.Contains(text, "[[") && got.A != out {
+			t.Errorf("%q in JSON: %q, else %q", text, got.A, out)
+		}
+	}
+	// What loads nothing stays as it is.
+	for _, text := range []string{
+		"#include <stdio.h>", "List<String> x = new ArrayList<>();", "a < b && c > d", "x <- 3", "<br /> <b>x</b> <hr/> <br > <https://e.test/a> <x@b.test>", "vector<pair<int,int>> v", "</div>",
+		"dict[str]: 1", "see [x](https://e.test)", "wow! (yes) [ok]", "<3", "<",
+	} {
+		if out := both(t, s, modeText, e+" "+text); out != "maria@mail.test "+text {
+			t.Errorf("%q became %q", text, out)
+		}
+	}
+	for in, want := range map[string]string{
+		`{"a":"` + e + ` !\\u005b ]\\u003a \u003cimg x\u003e"}`: `{"a":"maria@mail.test !\\u005b ]\\u003a \u003c img x\u003e"}`,
+		`{"a":"![x](u) ` + e + ` ]\\u003a"}`:                    `{"a":"![x](u) maria@mail.test ]\\u003a"}`,
+		`[[end]] ![x](u)`:                                       ` ![x](u)`,
+	} {
+		m := modeJSON
+		if in[0] == '[' {
+			m = modeText
+		}
+		if out := both(t, s, m, in); out != want {
+			t.Errorf("%s became %s", in, out)
+		}
+	}
+	// What comes later can't change whether an earlier image loads.
+	if out := both(t, s, modeText, "`![x](u) [[sort first 1]]\n` "+z+"\n"+a+"\n[[end]]"); !strings.Contains(out, "Zed Abbot\nAna") {
+		t.Error(out)
+	}
+	if out := both(t, s, modeText, "[a]: /u\n\"![x](u)\n"+e+"\""); strings.Contains(out, "maria") {
+		t.Error(out)
+	}
+}
+
+func TestPositionsAfterBlocksAndSpaces(t *testing.T) {
+	s := newSession(t)
+	e, o := redact(t, s, "maria@mail.test"), redact(t, s, "bob@other.test")
+	for _, c := range []struct {
+		m    mode
+		text string
+		part string
+	}{
+		{modeText, e + " ![a](b) hi", "!"}, {modeText, e + " ![a](b) hi", "[a]"}, {modeText, e + " ![a](b) hi", "hi"},
+		{modeText, "[[same " + e + " " + o + "]] hello", "hello"}, {modeText, "é [[count mail.test: " + e + "]] of " + o + " hello", "hello"},
+		{modeJSON, `{"t":"\u0041 ` + e + ` hello"}`, "hello"},
+	} {
+		out, at := s.whole(c.text, c.m, RestoreArgs)
+		from := utf8.RuneCountInString(c.text[:strings.Index(c.text, c.part)])
+		if got := string([]rune(out)[at(from, false):at(from+len(c.part), true)]); got != c.part {
+			t.Errorf("%q in %q is %q in %q", c.part, c.text, got, out)
 		}
 	}
 }
@@ -602,7 +691,7 @@ func TestEscapedAndLongCodesInArguments(t *testing.T) {
 
 func TestNamesInAnyLetterCase(t *testing.T) {
 	s := newSession(t, func(c *Config) {
-		c.Detectors = []Detector{KnownNames("Zoë Núñez"), Known(Private, "İbrahimov", "Kevin", "Ⱥbcdef")}
+		c.Detectors = []Detector{KnownNames("Zoë Núñez"), Known(Private, "İbrahimov", "Kevin", "Ⱥbcdef", "Σίσυφος")}
 	})
 	for _, v := range []string{"Zoë Núñez", "zoë núñez", "ZOË NÚÑEZ"} {
 		out := redact(t, s, "Ask "+v+", please")
@@ -611,7 +700,7 @@ func TestNamesInAnyLetterCase(t *testing.T) {
 		}
 	}
 	// Letters whose lower case has another length, before a value and in it.
-	for _, v := range []string{"İbrahimov", "ibrahimov", "Kevin", "\u212aevin", "KEVIN", "Ⱥbcdef", "ⱥBCDEF"} {
+	for _, v := range []string{"İbrahimov", "ibrahimov", "Kevin", "\u212aevin", "KEVIN", "Ⱥbcdef", "ⱥBCDEF", "Σίσυφος", "ΣΊΣΥΦΟΣ", "σίσυφοσ"} {
 		for _, lead := range []string{"", "İ \u212a Ⱥ "} {
 			out := redact(t, s, lead+v+", é")
 			if !regexp.MustCompile("^"+lead+`Private_\d{6}, é$`).MatchString(out) || s.Restore(out) != lead+v+", é" {
@@ -1395,7 +1484,7 @@ func FuzzRoundTrip(f *testing.F) {
 			t.Fatalf("in pieces %q, whole %q", b.String(), whole)
 		}
 		// After a value, a space keeps an image or a reference from starting.
-		spaces := strings.NewReplacer("! [", "![", "] :", "]:")
+		spaces := strings.NewReplacer("! [", "![", "] :", "]:", "< ", "<")
 		if s.Stats().Withheld == 0 && spaces.Replace(b.String()) != spaces.Replace(text) {
 			t.Fatalf("%q came back as %q through %q", text, b.String(), out)
 		}
@@ -1500,6 +1589,39 @@ func FuzzNoValueInTags(f *testing.F) {
 					t.Fatalf("%q puts the value in %s of <%s>", before+tok+after, k, tag.name)
 				}
 			}
+		}
+	})
+}
+
+// Whatever comes after a value, nothing starts there that a client loads by
+// itself. In JSON it is the same, and the JSON stays valid.
+func FuzzNothingLoadsAfterAValue(f *testing.F) {
+	f.Add("[", "_area]: #\n![x][415]", false)
+	f.Add("![x][a]\n\n", "[a][[sort first 1]]\n: /u \"Email_1\"\n[[end]]", false)
+	f.Add("", "!Email_000000(u)<img src=x><b style=y>", true)
+	f.Add("!", " !\\u005b<\\", true)
+	image := regexp.MustCompile(`(?i)!\[|<(style|svg|iframe|object)[\s/>]|<(img|image|video|div|b|td)[\s/]+[a-z]`)
+	f.Fuzz(func(t *testing.T, before, after string, inJSON bool) {
+		if !utf8.ValidString(before + after) {
+			return
+		}
+		s := newSession(t)
+		text, m := before+redact(t, s, "maria@mail.test")+after, modeText
+		if inJSON {
+			b, _ := json.Marshal(map[string]string{"a": text})
+			text, m = string(b), modeJSON
+		}
+		out := both(t, s, m, text)
+		if inJSON {
+			var v struct{ A string }
+			if err := json.Unmarshal([]byte(out), &v); err != nil {
+				t.Fatalf("%q became %q: %v", text, out, err)
+			}
+			out = v.A
+		}
+		_, rest, ok := strings.Cut(out, "maria@mail.test")
+		if m := image.FindString(rest); ok && !strings.Contains(before, "maria") && m != "" {
+			t.Fatalf("%q became %q, with %q", text, out, m)
 		}
 	})
 }

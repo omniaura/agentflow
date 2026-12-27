@@ -161,6 +161,22 @@ func fold(s string) string {
 	return s
 }
 
+// foldRune returns one lower-case letter for all that differ only in case, as
+// the three forms of the Greek sigma do.
+func foldRune(r rune) rune {
+	l := unicode.ToLower(r)
+	if r < utf8.RuneSelf {
+		return l
+	}
+	least := l
+	for f := unicode.SimpleFold(l); f != l; f = unicode.SimpleFold(f) {
+		if f < least && unicode.ToLower(f) == f {
+			least = f
+		}
+	}
+	return least
+}
+
 // foldText lower-cases s. at maps its offsets to those in s, or is nil if they are
 // the same: a few letters, such as "\u0130", change their length.
 func foldText(s string) (folded string, at []int) {
@@ -178,7 +194,7 @@ func foldText(s string) (folded string, at []int) {
 			r, n = utf8.DecodeRuneInString(s[i:])
 		}
 		from := len(b)
-		if l := unicode.ToLower(r); l != r {
+		if l := foldRune(r); l != r {
 			b = utf8.AppendRune(b, l)
 		} else {
 			b = append(b, s[i:i+n]...)

@@ -297,7 +297,6 @@ func (x *exchange) closeOpen(pick func(*channel) bool) []namedEvent {
 			continue
 		}
 		rest := c.close()
-		x.said(c)
 		if rest != "" {
 			out = append(out, namedEvent{c.event, c.tail(rest)})
 		}
@@ -306,53 +305,53 @@ func (x *exchange) closeOpen(pick func(*channel) bool) []namedEvent {
 	return out
 }
 
-// said keeps a text that is over, as later events may repeat it.
-func (x *exchange) said(c *channel) {
-	if c.image == &x.reply {
-		x.ended = append(x.ended, c)
-	}
-}
-
-// repeats finds the texts in an event that repeat one the stream has sent,
-// which must read the same: the text alone doesn't say where in the reply it
-// stood. An event with the whole reply isn't one: its texts come in order.
+// repeats finds the texts in an event that the stream may have sent already.
+// A repeat must read the same, and only its place says which text it is. A
+// text that is new goes on where the last one ended. An event with the whole
+// reply isn't one of these: its texts come in order.
 func (x *exchange) repeats(n *node) {
 	x.repeated = map[*node]*channel{}
 	add := func(part *node, id string) {
 		t := part.get("text")
-		if t == nil || t.kind != '"' {
+		if typ := part.text("type"); t == nil || t.kind != '"' || typ != "output_text" && typ != "response.output_text.done" {
 			return
 		}
 		c := x.texts[id]
-		if c == nil || c.raw.String() != t.str {
-			c = nil
-			for _, e := range x.ended {
-				if e.raw.String() == t.str {
-					c = e
-				}
-			}
+		if c == nil {
+			c = &channel{restorer: x.restorer(x.textMode(), RestoreArgs)}
+			c.image = &x.reply
+			c.add(t.str)
+			c.close()
+			x.texts[id] = c
+		} else if c.raw.String() != t.str {
+			// It isn't clear what this is, so it gets no values.
+			c = &channel{restorer: x.restorer(x.textMode(), RestoreArgs)}
+			c.image.html.state = htmlOver
+			c.add(t.str)
+			c.close()
 		}
-		if c != nil {
-			x.repeated[t] = c
-		}
+		x.repeated[t] = c
 	}
+	const text = "response.output_text"
 	switch n.text("type") {
-	case "response.output_text.done":
-		add(n, responsesID(n, "response.output_text"))
+	case text + ".done":
+		add(n, responsesID(n, text))
 	case "response.content_part.done":
-		add(n.get("part"), responsesID(n, "response.output_text"))
+		add(n.get("part"), responsesID(n, text))
 	case "response.output_item.done":
 		item := n.get("item")
-		if content := item.get("content"); content != nil {
-			for i, part := range content.vals {
-				at := &node{kind: '{'}
-				at.put("item_id", stringNode(item.text("id")))
-				if v := n.get("output_index"); v != nil {
-					at.put("output_index", v)
-				}
-				at.put("content_index", &node{raw: strconv.Itoa(i)})
-				add(part, responsesID(at, "response.output_text"))
+		content := item.get("content")
+		if content == nil {
+			return
+		}
+		for i, part := range content.vals {
+			at := &node{kind: '{'}
+			at.put("item_id", stringNode(item.text("id")))
+			if v := n.get("output_index"); v != nil {
+				at.put("output_index", v)
 			}
+			at.put("content_index", &node{raw: strconv.Itoa(i)})
+			add(part, responsesID(at, text))
 		}
 	}
 }
@@ -385,19 +384,13 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 		p.n.setStr(c.add(p.n.str))
 		if ends(p.scope) {
 			p.n.setStr(p.n.str + c.close())
-			x.said(c)
 			x.open = slices.DeleteFunc(x.open, func(o *channel) bool { return o == c })
 		}
 	}
 	x.annotations(n)
 	if name != "error" && n.text("type") != "error" {
 		x.repeats(n)
-		scan := &addressScan{}
-		if strings.HasSuffix(n.text("type"), ".done") {
-			// A text that didn't come in pieces goes on where the last ended.
-			scan = &x.reply
-		}
-		x.restore(n, "", nil, skip, scan)
+		x.restore(n, "", nil, skip, &addressScan{})
 	}
 	return before
 }
@@ -406,14 +399,14 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 func (x *exchange) annotations(n *node) {
 	if n.text("type") == "response.output_text.annotation.added" {
 		if c := x.texts[responsesID(n, "response.output_text")]; c != nil && n.get("annotation") != nil {
-			mapAnnotation(n.get("annotation"), c.off)
+			mapAnnotation(n.get("annotation"), c.position)
 		}
 	}
 	if choices := n.get("choices"); choices != nil {
 		for _, ch := range choices.vals {
 			if a := ch.get("delta").get("annotations"); a != nil {
 				if c := x.texts[index(ch)+".content"]; c != nil {
-					mapAnnotations(a, c.off)
+					mapAnnotations(a, c.position)
 				}
 			}
 		}
@@ -427,14 +420,22 @@ func index(n *node) string {
 	return "0"
 }
 
-func responsesID(n *node, prefix string) string {
-	id := prefix + "/" + n.text("item_id")
-	for _, k := range []string{"output_index", "content_index", "summary_index"} {
-		if v := n.get(k); v != nil {
-			id += "/" + v.raw
-		}
+// responsesID is the place of a text: its item, and its index there. Not all
+// providers send the item's own index with every event.
+func responsesID(n *node, prefix string) string { return prefix + "/" + responsesScope(n) }
+
+func responsesScope(n *node) string {
+	id := n.text("item_id")
+	if v := n.get("output_index"); id == "" && v != nil {
+		id = v.raw
 	}
-	return id
+	if v := n.get("summary_index"); v != nil {
+		return id + "/summary/" + v.raw
+	}
+	if v := n.get("content_index"); v != nil {
+		return id + "/" + v.raw
+	}
+	return id + "/0"
 }
 
 // noScope and allScopes say which texts an event ends.
@@ -489,12 +490,18 @@ func (x *exchange) pieces(n *node) ([]piece, func(scope string) bool) {
 			x.tools[item.text("id")] = item.text("name")
 		}
 	case typ == "response.output_item.done":
-		return nil, scopeIs(n.get("item").text("id"))
+		at := &node{kind: '{'}
+		at.put("item_id", stringNode(n.get("item").text("id")))
+		if v := n.get("output_index"); v != nil {
+			at.put("output_index", v)
+		}
+		item := strings.TrimSuffix(responsesScope(at), "0")
+		return nil, func(scope string) bool { return strings.HasPrefix(scope, item) }
 	case strings.HasSuffix(typ, ".done") && n.text("item_id") != "":
-		return nil, scopeIs(n.text("item_id"))
+		return nil, scopeIs(responsesScope(n))
 	case strings.HasSuffix(typ, ".delta") && n.get("delta") != nil && n.get("delta").kind == '"' && !strings.Contains(typ, "audio.delta"):
 		prefix := strings.TrimSuffix(typ, ".delta")
-		p := piece{n: n.get("delta"), id: responsesID(n, prefix), scope: n.text("item_id"), mode: modeText}
+		p := piece{n: n.get("delta"), id: responsesID(n, prefix), scope: responsesScope(n), mode: modeText}
 		switch {
 		case prefix == "response.output_text":
 			p.mode, p.reply = x.textMode(), true

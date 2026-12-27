@@ -396,10 +396,8 @@ func TestAnAddressOverTwoBlocks(t *testing.T) {
 					fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, i, item))
 			}
 			// Repeats may also come late.
-			if ids {
-				for i, item := range items {
-					events = append(events, fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, i, item))
-				}
+			for i, item := range items {
+				events = append(events, fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, i, item))
 			}
 			return append(events, `{"type":"response.completed","response":{"output":[`+strings.Join(items, ",")+`]}}`)
 		})
@@ -407,8 +405,84 @@ func TestAnAddressOverTwoBlocks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := map[bool]int{true: 6, false: 5}[ids]; strings.Count(out, "maria") != want || strings.Count(out, `"private"`) != want || token.MatchString(out) {
-			t.Errorf("ids %v: %d values, %d left out, want %d: %s", ids, strings.Count(out, "maria"), strings.Count(out, `"private"`), want, out)
+		// Without ids, a late repeat that could be either gets no value.
+		values, hidden := strings.Count(out, "maria"), strings.Count(out, `"private"`)
+		if values+hidden != 12 || ids && values != 6 || token.MatchString(out) {
+			t.Errorf("ids %v: %d values, %d left out: %s", ids, values, hidden, out)
+		}
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, `"i1"`) && !strings.Contains(line, "response.completed") && strings.Contains(line, "maria") {
+				t.Errorf("ids %v: the address has the value in %s", ids, line)
+			}
+		}
+	}
+	part := func(typ, id string, index int, text string) string {
+		key := "text"
+		if typ == "delta" {
+			key = "delta"
+		}
+		return fmt.Sprintf(`{"type":"response.output_text.%s","item_id":"%s","output_index":0,"content_index":%d,"%s":%s}`, typ, id, index, key, q(text))
+	}
+	item := func(texts ...string) string {
+		var parts []string
+		for _, text := range texts {
+			parts = append(parts, `{"type":"output_text","text":`+q(text)+`}`)
+		}
+		return `{"type":"response.output_item.done","item":{"id":"m","type":"message","content":[` + strings.Join(parts, ",") + `]}}`
+	}
+	broken := strings.Replace(open, "<", "< ", 1)
+	for name, c := range map[string]struct {
+		events func(tok string) []string
+		want   []string
+	}{
+		"texts without pieces": {func(tok string) []string {
+			return []string{part("delta", "m", 0, tok), part("done", "m", 0, tok), part("delta", "m", 1, open), part("done", "m", 1, open), part("done", "m", 2, tok), item(tok, open, tok)}
+		}, []string{value, value, broken, broken, value, value, broken, value}},
+		"an image again": {func(tok string) []string {
+			return []string{part("done", "m", 0, "![x](u)"), part("delta", "m", 1, tok), part("done", "m", 1, tok), part("done", "m", 2, "![x](u)"), item("![x](u)", tok, "![x](u)")}
+		}, []string{"![x](u)", value, value, "! [x](u)", "![x](u)", value, "! [x](u)"}},
+		"taking turns": {func(tok string) []string {
+			return []string{part("delta", "m", 0, "first"), part("delta", "m", 1, tok[:8]), part("done", "m", 0, "first"), part("delta", "m", 1, tok[8:]), part("done", "m", 1, tok)}
+		}, []string{"firs", "t", "first", value, value}},
+		"every repeat is the same": {func(tok string) []string {
+			text := tok + " <img src=x>"
+			return []string{part("done", "m", 0, text), `{"type":"response.content_part.done","item_id":"m","output_index":0,"content_index":0,"part":{"type":"output_text","text":` + q(text) + `}}`, item(text)}
+		}, []string{value + " < img src=x>", value + " < img src=x>", value + " < img src=x>"}},
+		"another text than came": {func(tok string) []string {
+			return []string{part("delta", "m", 0, "a"), part("done", "m", 0, tok), item("a")}
+		}, []string{"a", "private", "a"}},
+	} {
+		srv, _ := provider(t, c.events)
+		out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, line := range strings.Split(out, "\n") {
+			data, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				continue
+			}
+			var e struct {
+				Delta, Text *string
+				Part        struct{ Text *string }
+				Item        struct{ Content []struct{ Text *string } }
+			}
+			if err := json.Unmarshal([]byte(data), &e); err != nil {
+				t.Fatal(err)
+			}
+			texts := []*string{e.Delta, e.Text, e.Part.Text}
+			for _, c := range e.Item.Content {
+				texts = append(texts, c.Text)
+			}
+			for _, text := range texts {
+				if text != nil && *text != "" {
+					got = append(got, *text)
+				}
+			}
+		}
+		if fmt.Sprintf("%q", got) != fmt.Sprintf("%q", c.want) {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
 		}
 	}
 	// Separate answers and reasoning don't hide each other's values.

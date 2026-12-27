@@ -510,10 +510,8 @@ type exchange struct {
 	open  []*channel
 	// texts are all channels, to map positions in finished text.
 	texts map[string]*channel
-	// reply is where the text of a streamed reply stands, over all its
-	// blocks, and ended has the blocks that are over.
+	// reply is where the text of a streamed reply stands, over all its blocks.
 	reply addressScan
-	ended []*channel
 	// repeated has the texts of an event that the stream has sent already.
 	repeated map[*node]*channel
 	ctx      context.Context
@@ -557,13 +555,13 @@ func (s *Session) action(tool string) ToolAction {
 }
 
 // whole restores a complete string.
-func (s *Session) whole(text string, m mode, a ToolAction) (string, offsets) {
+func (s *Session) whole(text string, m mode, a ToolAction) (string, position) {
 	return s.restorer(m, a).whole(text)
 }
 
 // whole is Session.whole for a text of this answer. Texts of one reply share
 // a scan: a client may join them.
-func (x *exchange) whole(text string, m mode, a ToolAction, scan *addressScan) (string, offsets) {
+func (x *exchange) whole(text string, m mode, a ToolAction, scan *addressScan) (string, position) {
 	r := x.restorer(m, a)
 	if scan != nil {
 		r.image = scan
@@ -571,11 +569,15 @@ func (x *exchange) whole(text string, m mode, a ToolAction, scan *addressScan) (
 	return r.whole(text)
 }
 
-func (r *restorer) whole(text string) (string, offsets) {
+// position maps a position in a text, which ends a range or not, to where it is
+// in the text a user sees.
+type position func(pos int, end bool) int
+
+func (r *restorer) whole(text string) (string, position) {
 	out := r.push(text)
 	out += r.flush()
 	if out != text {
-		return out, r.off
+		return out, r.position
 	}
 	return out, nil
 }
@@ -606,7 +608,7 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 		}
 		x.mapCitation(n)
 		signed := n.text("signature") != ""
-		var off offsets
+		var off position
 		var annotated *node
 		for i, k := range n.keys {
 			v := n.vals[i]
@@ -632,7 +634,7 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 				v.setStr(out)
 			case v.kind == '"' && (k.str == "text" || k.str == "content"):
 				if c := x.repeated[v]; c != nil {
-					off = c.off
+					off = c.position
 					v.setStr(c.out.String())
 					continue
 				}
@@ -688,12 +690,12 @@ func number0(n *node, key string) (int, bool) {
 	return i, err == nil
 }
 
-func mapRange(n *node, start, end string, off offsets) {
+func mapRange(n *node, start, end string, off position) {
 	if s, ok := number0(n, start); ok {
-		n.put(start, &node{raw: strconv.Itoa(off.at(s, false))})
+		n.put(start, &node{raw: strconv.Itoa(off(s, false))})
 	}
 	if e, ok := number0(n, end); ok {
-		n.put(end, &node{raw: strconv.Itoa(off.at(e, true))})
+		n.put(end, &node{raw: strconv.Itoa(off(e, true))})
 	}
 }
 
@@ -704,13 +706,13 @@ func (x *exchange) mapCitation(n *node) {
 		return
 	}
 	if d, ok := number0(n, "document_index"); ok && d >= 0 && d < len(x.docs) && x.docs[d] != nil {
-		mapRange(n, "start_char_index", "end_char_index", *x.docs[d])
+		mapRange(n, "start_char_index", "end_char_index", x.docs[d].at)
 	}
 }
 
 // mapAnnotations moves annotations' ranges from the model's text to the
 // restored text.
-func mapAnnotations(list *node, off offsets) {
+func mapAnnotations(list *node, off position) {
 	if off == nil {
 		return
 	}
@@ -719,7 +721,7 @@ func mapAnnotations(list *node, off offsets) {
 	}
 }
 
-func mapAnnotation(a *node, off offsets) {
+func mapAnnotation(a *node, off position) {
 	mapRange(a, "start_index", "end_index", off)
 	if c := a.get("url_citation"); c != nil {
 		mapRange(c, "start_index", "end_index", off)

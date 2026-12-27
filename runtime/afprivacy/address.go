@@ -18,9 +18,10 @@ import "strings"
 // A value left out reads "private".
 //
 // A value could also choose which of the answer's own addresses is loaded, as
-// in ![Phone_482193_area] with an address for each area code. So after the
-// first value no Markdown image starts and, if one came before, no link
-// reference: see breaks.
+// in ![Phone_482193_area] with an address for each area code, or a style sheet
+// could. So after the first value nothing starts that a client may load by
+// itself: no Markdown image, no tag but plainTags and, if an image came
+// before, no link reference. A space breaks them: see breaks and startsTag.
 type addressScan struct {
 	last    uint64 // the last 8 bytes, in lower case
 	address bool   // in a web address
@@ -31,6 +32,7 @@ type addressScan struct {
 	cr      bool // the last byte was "\r"
 	images  bool // a Markdown image came
 	valued  bool // a value came, or a block's result
+	refs    bool // a link reference may have come in this paragraph
 }
 
 type imageState byte
@@ -85,7 +87,7 @@ func (s *addressScan) next(c byte) {
 	switch {
 	case space(c) || c == '<' || c == '>':
 		s.address = false
-	case four == 'h'<<24|'t'<<16|'t'<<8|'p', two == '/'<<8|'/', two == '&'<<8|'#':
+	case four == 'h'<<24|'t'<<16|'t'<<8|'p', four == 'w'<<24|'w'<<16|'w'<<8|'.', two == '/'<<8|'/', two == '&'<<8|'#':
 		s.address = true
 	}
 
@@ -96,12 +98,17 @@ func (s *addressScan) next(c byte) {
 		s.blank = false
 	}
 	if paragraph {
-		s.image = noImage
+		s.image, s.refs = noImage, false
 	}
 	switch s.image {
 	case noImage:
 		if two == '!'<<8|'[' {
 			s.image, s.images = imageText, true
+			if s.refs {
+				// It may be in the title of the reference, which what comes
+				// next could end.
+				s.image = imageOdd
+			}
 		}
 	case imageText:
 		switch {
@@ -130,7 +137,7 @@ func (s *addressScan) next(c byte) {
 
 	switch {
 	case two == ']'<<8|':':
-		s.ref = refURL
+		s.ref, s.refs = refURL, true
 	case s.ref == refURL && paragraph, s.ref == refIn && c == '\n':
 		s.ref = noRef
 	case s.ref == refURL && !space(c):
@@ -225,4 +232,47 @@ func autolink(s string) bool {
 	}
 	s = strings.TrimPrefix(s, "mailto:")
 	return strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || strings.Contains(s, "@") && !strings.ContainsAny(s, "/=")
+}
+
+// activeTags do something without attributes. Other tags need one to load
+// anything.
+var activeTags = func() map[string]bool {
+	m := map[string]bool{}
+	for _, t := range strings.Fields("style script svg math iframe object xmp plaintext noembed noframes noscript template textarea title") {
+		m[t] = true
+	}
+	return m
+}()
+
+// maxTag is how much text may come before it is clear whether a tag starts.
+const maxTag = 32
+
+// startsTag reports whether text, which starts with "<", starts a tag that can
+// load something. That isn't clear yet if text ends too early.
+func startsTag(text string) (tag, clear bool) {
+	if len(text) < 2 {
+		return false, false
+	}
+	if !letter(text[1]) {
+		return false, true
+	}
+	end := strings.IndexAny(text, " \n\t\f\r/>")
+	if end < 0 || end > maxTag {
+		return true, len(text) > maxTag
+	}
+	name := strings.ToLower(text[1:end])
+	if text[end] == '>' {
+		return activeTags[name], true
+	}
+	if text[end] == '/' && (name == "http:" || name == "https:") {
+		return false, true
+	}
+	rest := strings.TrimLeft(text[end:], " \n\t\f\r")
+	switch {
+	case !plainTags[name] || len(text)-len(rest) > maxTag:
+		return true, true
+	case rest == "" || rest == "/":
+		return true, false
+	}
+	return rest[0] != '>' && !strings.HasPrefix(rest, "/>"), true
 }

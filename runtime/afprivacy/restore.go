@@ -95,12 +95,17 @@ type restorer struct {
 	// before is the end of the text so far.
 	before string
 	escape jsonEscapes
-	off    offsets
+	// off maps positions in the text with its blocks worked out to those in
+	// the restored one, and pre those in the model's text to the former.
+	off, pre offsets
 }
+
+// position maps a position in the model's text to the restored one.
+func (r *restorer) position(pos int, end bool) int { return r.off.at(r.pre.at(pos, end), end) }
 
 func (s *Session) restorer(m mode, a ToolAction) *restorer {
 	r := &restorer{s: s, mode: m, action: a, image: &addressScan{}, ctx: context.Background()}
-	r.blocks = blocks{s: s, args: m.args(), refuse: r.inAddress}
+	r.blocks = blocks{s: s, args: m.args(), refuse: r.refuses}
 	return r
 }
 
@@ -108,7 +113,7 @@ func (r *restorer) push(text string) string {
 	if r.mode == modeJSON || r.mode == modeArgs {
 		text = r.half + text
 		n := wholeEscapes(text)
-		text, r.half = plainEscapes(text[:n]), text[n:]
+		text, r.half = r.plainEscapes(text[:n]), text[n:]
 	}
 	if r.mode != modeJSON {
 		return r.pushBlocks(text, false)
@@ -121,48 +126,66 @@ func (r *restorer) push(text string) string {
 // values before it did to the text.
 func (r *restorer) pushBlocks(text string, final bool) string {
 	var b strings.Builder
-	r.blocks.push(text, final, func(s string, result bool) {
+	r.blocks.push(text, final, func(raw, s string, result bool) {
+		if raw == s {
+			r.pre.skip(s)
+		} else {
+			r.pre.replace(raw, s)
+		}
+		// What comes next depends on values.
+		r.image.valued = r.image.valued || result
 		r.held += s
 		b.WriteString(r.run(false))
-		if result {
-			r.image.valued = true
-		}
 	})
 	return b.String()
 }
 
-// inAddress reports whether a block that comes now would be in an address.
-func (r *restorer) inAddress() bool {
+// refuses reports whether a block with body can't work here: in an address, or
+// where it could end a code span with an image in it.
+func (r *restorer) refuses(body string) bool {
 	c, image := *r, *r.image
 	c.probe, c.image = true, &image
 	c.off = nil
 	c.run(true)
-	return c.image.inside() || byte(c.image.last) == '!'
+	return c.image.inside() || c.image.images && strings.Contains(body, "`")
 }
 
 // plainEscapes writes letters, digits and "_" that are JSON escapes as
 // themselves, so that a placeholder is found however it is written.
-func plainEscapes(text string) string {
+func (r *restorer) plainEscapes(text string) string {
 	if !strings.Contains(text, `\u00`) {
+		r.pre.skip(text)
 		return text
 	}
 	var b strings.Builder
-	for i := 0; i < len(text); i++ {
-		if text[i] != '\\' || i+1 == len(text) {
-			b.WriteByte(text[i])
-			continue
-		}
-		if i+6 <= len(text) && text[i+1] == 'u' {
+	last := 0
+	for i := 0; i < len(text); {
+		n := escapeLen(text[i:])
+		if n == 6 {
 			if c, err := strconv.ParseUint(text[i+2:i+6], 16, 16); err == nil && c < utf8.RuneSelf && (alnum(byte(c)) || c == '_') {
+				b.WriteString(text[last:i])
+				r.pre.skip(text[last:i])
 				b.WriteByte(byte(c))
-				i += 5
-				continue
+				r.pre.replace(text[i:i+6], string(rune(c)))
+				last = i + 6
 			}
 		}
-		b.WriteString(text[i : i+2])
-		i++
+		i += n
 	}
+	b.WriteString(text[last:])
+	r.pre.skip(text[last:])
 	return b.String()
+}
+
+// escapeLen is the length of the JSON escape or the byte that text starts with.
+func escapeLen(text string) int {
+	switch {
+	case text[0] != '\\' || len(text) < 2 || strings.IndexByte(`"\/bfnrtu`, text[1]) < 0:
+		return 1
+	case text[1] == 'u' && len(text) >= 6:
+		return 6
+	}
+	return 2
 }
 
 // wholeEscapes is the length of text without a JSON escape cut off at its end.
@@ -202,31 +225,22 @@ func (r *restorer) run(final bool) string {
 	text := r.held
 	var b strings.Builder
 	last := 0
-	emit := func(end int) {
-		pass := func(s string) {
-			b.WriteString(s)
-			r.off.skip(s)
-			r.remember(s)
-		}
-		for i := last; i < end && r.image.valued; i++ {
-			c := text[i]
-			if c == '\\' && r.mode == modeJSON {
-				c = escapedPunct(text[i:])
+	emit := func(end int) { r.show(&b, text[last:end], text[end:], true) }
+	for i := 0; i < len(text); i++ {
+		if !final && !r.mode.args() && r.char(text[i:]) == '<' {
+			if _, clear := startsTag(r.plain(text[i:])); !clear {
+				emit(i)
+				r.held = text[i:]
+				return b.String()
 			}
-			if c != '[' && c != ':' {
+		}
+		if r.mode == modeJSON || r.mode == modeArgs {
+			if n := escapeLen(text[i:]); n > 1 {
+				// No placeholder starts within an escape.
+				i += n - 1
 				continue
 			}
-			pass(text[last:i])
-			last = i
-			if r.image.breaks(c) {
-				b.WriteByte(' ')
-				r.off.replace("", " ")
-				r.remember(" ")
-			}
 		}
-		pass(text[last:end])
-	}
-	for i := 0; i < len(text); i++ {
 		kind, code, st := r.s.match(text, i)
 		if st == matchNone || st == matchPartial && final {
 			continue
@@ -291,11 +305,10 @@ func (r *restorer) run(final bool) string {
 			value = "unknown"
 		}
 		out := r.resolve(kind, value, known)
-		inside := r.image.inside()
-		b.WriteString(out)
-		r.remember(out)
-		r.image.valued = r.image.valued || !inside
-		r.off.replace(text[i:end], out)
+		r.image.valued = r.image.valued || !r.image.inside()
+		from := b.Len()
+		r.show(&b, out, "", false)
+		r.off.replace(text[i:end], b.String()[from:])
 		last = end
 		i = end - 1
 	}
@@ -444,16 +457,69 @@ func (r *restorer) remember(text string) {
 	}
 }
 
-// escapedPunct returns the "[" or ":" that text starts with as a JSON escape.
-func escapedPunct(text string) byte {
-	switch {
-	case len(text) < 6:
-	case strings.EqualFold(text[:6], `\u005b`):
-		return '['
-	case strings.EqualFold(text[:6], `\u003a`):
-		return ':'
+// show writes s, which text comes after. All that a user sees goes through it,
+// so that after a value nothing starts that a client loads by itself. With
+// track, it records where s stays the same.
+func (r *restorer) show(b *strings.Builder, s, after string, track bool) {
+	last := 0
+	pass := func(end int) {
+		b.WriteString(s[last:end])
+		if track {
+			r.off.skip(s[last:end])
+		}
+		r.remember(s[last:end])
+		last = end
+	}
+	if !r.mode.args() && r.image.valued {
+		for i := 0; i < len(s); {
+			c, n := r.char(s[i:]), 1
+			if r.mode == modeJSON {
+				n = escapeLen(s[i:])
+			}
+			switch c {
+			case '[', ':':
+				pass(i)
+				if r.image.breaks(c) {
+					b.WriteByte(' ')
+					if track {
+						r.off.replace("", " ")
+					}
+					r.remember(" ")
+				}
+			case '<':
+				if tag, _ := startsTag(r.plain(s[i:] + after[:min(len(after), 6*maxTag)])); tag {
+					pass(i + n)
+					b.WriteByte(' ')
+					if track {
+						r.off.replace("", " ")
+					}
+					r.remember(" ")
+				}
+			}
+			i += n
+		}
+	}
+	pass(len(s))
+}
+
+// char is the character text starts with, if it is one that can start markup.
+func (r *restorer) char(text string) byte {
+	if text[0] != '\\' || r.mode != modeJSON || escapeLen(text) != 6 {
+		return text[0]
+	}
+	if c, err := strconv.ParseUint(text[2:6], 16, 16); err == nil && c < utf8.RuneSelf {
+		return byte(c)
 	}
 	return 0
+}
+
+// plain is the start of text as a client reads it.
+func (r *restorer) plain(text string) string {
+	if r.mode != modeJSON {
+		return text[:min(len(text), 2*maxTag)]
+	}
+	var j jsonEscapes
+	return j.decode(text[:min(len(text), 12*maxTag)])
 }
 
 // jsonEscapes decodes JSON string escapes in text that arrives in pieces.
@@ -527,7 +593,8 @@ func (o *offsets) replace(from, to string) {
 func (o offsets) at(pos int, end bool) int {
 	delta := 0
 	for _, s := range o {
-		if pos < s.from || pos == s.from && !(s.from == s.fromEnd) {
+		inserted := s.from == s.fromEnd && s.to != s.toEnd
+		if pos < s.from || pos == s.from && (s.from != s.fromEnd || inserted && end) {
 			break
 		}
 		if pos >= s.fromEnd {
