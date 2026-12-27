@@ -1262,18 +1262,19 @@ session, err := afprivacy.New(afprivacy.Config{
 agent := &SupportAgent{Model: session.Wrap(model), Tools: impl, ValidateToolCall: session.CheckToolCall}
 ```
 
-The model reads `EMAIL_zqk7m2x` where the user wrote an email. A known person is `PERSON_zq` and a code, and their first name alone is the same code with `_first`. `send_email` runs with the real address, and the user sees the real address.
+The model reads `Email_482193` where the user wrote an email. A known person is `Person_` and a code, and their first name alone is the same code with `_first`. `send_email` runs with the real address, and the user sees the real address.
 
 - **Nothing to store.** A placeholder is a keyed hash of its value, so a value has the same one in every request with the same key, and prompt caching still works. The map is rebuilt in memory from each request. Messages the agent returns hold real values, so what you save does too.
 - **The key** is derived from a secret you already keep for the user. Never log or send it: whoever has it can test guesses against placeholders. Rotating it changes the placeholders, which costs one prompt-cache miss.
-- **Detectors.** `Rules` finds formats: emails, phones, cards, US social security numbers, IBANs, public IP addresses, street addresses, API keys, and what follows a label such as `password:` or `account number`. It leaves out dates of birth. `Known` and `KnownNames` find values you supply. `Detector` is the interface for your own, such as a local model. If one fails, the request isn't sent.
+- **Forms of a value.** The model can't read a hidden value, but it can write a form of it: `Phone_110394_area`, `Email_482193_domain`, `Person_300121_last_spelled`. It can also ask for lines in order (`[[sort last]]` ... `[[end]]`), a comparison (`[[same CODE CODE]]`) or a count (`[[count gmail.com: CODE CODE]]`). They are worked out as the answer is restored, so the user sees the result and the model never does. When the saved answer is sent in a later turn, the results are hidden again, except the order, counts, lengths and comparisons.
+- **Detectors.** `Rules` finds formats: emails, phones, cards, US social security numbers, IBANs, public IP addresses, street addresses, API keys, and what follows a label such as `password:` or `account number`. It also finds passwords and keys near a word for one, and long random strings. It leaves out dates of birth. `Known` and `KnownNames` find values you supply. `Detector` is the interface for your own, such as a local model. If one fails, the request isn't sent.
 - **Tools.** `Config.Tool` picks what each tool gets: the real values, a description such as `[private email]`, or a refusal. `CheckToolCall` refuses a call with a placeholder the model altered or made up.
 - **SDK clients.** Code that calls the OpenAI or Anthropic SDK directly passes `session.Middleware` to `option.WithMiddleware`. It reads Chat Completions, Responses, Messages and Embeddings requests, and refuses to send others. Use it or `Wrap`, not both.
 - **Schemas.** A placeholder can't match `"format": "email"`, so such limits are left out of the schemas sent to the provider. Check the restored values yourself.
 - **Saved threads.** Signed reasoning is only valid with the exact text the model wrote. Save `session.Portable(messages)`, which leaves out blocks that only this session can send back.
 - **Trimmed text.** If provider state you can't read, such as encrypted reasoning, may mention a value that is no longer in the messages, call `session.Prime` with the trimmed text.
 
-It is not anonymity. It doesn't find names you didn't supply, or indirect descriptions, and images, PDFs and audio pass through (`Stats().Opaque` counts them). The model can't read a hidden value, so it can't spell it, sort by it or count its characters; `Config.Allow` exempts values a task must read. A value is replaced as it is written, so two spellings of one phone number get two placeholders. A real value given to a tool goes wherever that tool sends it.
+It is not anonymity. It doesn't find names you didn't supply, or indirect descriptions, and images, PDFs and audio pass through (`Stats().Opaque` counts them). The model can't read a hidden value, so a task that depends on one in a way the forms below don't cover won't work; `Config.Allow` exempts values a task must read. A value is replaced as it is written, so two spellings of one phone number get two placeholders. A real value given to a tool goes wherever that tool sends it.
 
 ### Threads in your database
 

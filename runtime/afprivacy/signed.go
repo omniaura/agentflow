@@ -57,7 +57,7 @@ func (s *Session) dropStale(n *node) {
 		s.mu.Lock()
 		_, exact := s.replay[text]
 		s.mu.Unlock()
-		return !exact && s.replaceAny(text) != text
+		return !exact && s.replaceAny(text, true) != text
 	})
 }
 

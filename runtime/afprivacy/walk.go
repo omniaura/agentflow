@@ -27,11 +27,21 @@ type slot struct {
 	n *node
 	// doc, when set, records how the string's positions changed.
 	doc *offsets
+	// answer means the model wrote it.
+	answer bool
 }
 
 // collect lists the strings under n to redact. free is inside a tool's
 // arguments, where every string and key is the user's data.
 func (s *Session) collect(n *node, key string, free bool, slots *[]slot, docs *[]*offsets) {
+	if n.kind == '{' && !free && n.text("role") == "assistant" {
+		from := len(*slots)
+		defer func() {
+			for i := range (*slots)[from:] {
+				(*slots)[from+i].answer = true
+			}
+		}()
+	}
 	switch n.kind {
 	case '{':
 		if !free && n.text("type") == "document" {
@@ -117,7 +127,7 @@ func (s *Session) redactSlots(ctx context.Context, slots []slot, roots ...*node)
 			sl.n.setStr(out)
 			*sl.doc = off
 		default:
-			sl.n.setStr(s.replaceAny(sl.n.str))
+			sl.n.setStr(s.replaceAny(sl.n.str, sl.answer))
 		}
 	}
 	return nil
@@ -220,7 +230,7 @@ func (s *Session) learnAny(ctx context.Context, text string) error {
 
 // replaceAny is replace, for text that may be JSON. The text around the
 // replaced values stays byte for byte the same.
-func (s *Session) replaceAny(text string) string {
+func (s *Session) replaceAny(text string, answer bool) string {
 	s.mu.Lock()
 	raw, ok := s.replay[text]
 	s.mu.Unlock()
@@ -229,7 +239,8 @@ func (s *Session) replaceAny(text string) string {
 	}
 	n := embedded(text)
 	if n == nil {
-		return s.replace(text)
+		out, _ := s.replaceIn(text, false, answer)
+		return out
 	}
 	var b strings.Builder
 	last := 0
@@ -322,7 +333,7 @@ func rejectsPlaceholder(pattern string) bool {
 	if err != nil {
 		return strings.Contains(pattern, "@")
 	}
-	if re.MatchString("EMAIL_zqk7m2x") {
+	if re.MatchString("Email_482193") {
 		return false
 	}
 	for _, sample := range []string{"ana.ruiz@mail.test", "+14155550123", "415-555-0123", "(415) 555-0123", "4155550123",

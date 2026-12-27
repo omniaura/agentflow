@@ -71,7 +71,7 @@ func Known(kind Kind, values ...string) Detector {
 
 // KnownNames finds people the host knows, such as the user and their
 // contacts, by full name and by each part of it. "Ana Ruiz" and "Ana" read as
-// the same person, as PERSON_zqk7m2x and PERSON_zqk7m2x_first, unless two
+// the same person, as Person_482193 and Person_482193_first, unless two
 // people share the part. A part that is also a common word, such as "May", is
 // found only within the full name.
 //
@@ -156,6 +156,8 @@ func alnum(c byte) bool  { return digit(c) || letter(c) }
 // scan is one pass over text that tries a rule only where one can start.
 func scan(text string) []Span {
 	var spans []Span
+	// passwords and keys are where a word for one last ended.
+	passwords, keys := -1<<20, -1<<20
 	found := func(start, end int, k Kind) int {
 		spans = append(spans, Span{Start: start, End: end, Kind: k})
 		return end - 1
@@ -163,6 +165,12 @@ func scan(text string) []Span {
 	for i := 0; i < len(text); i++ {
 		c := text[i]
 		start := i == 0 || !alnum(text[i-1])
+		if i-min(max(passwords, keys), i) <= cueReach && wordStart(text, i) {
+			if e, ok := cuedSecret(text, i, i-passwords <= cueReach, i-keys <= cueReach); ok {
+				i = found(i, e, Secret)
+				continue
+			}
+		}
 		switch {
 		case c == '@':
 			if s, e, ok := email(text, i); ok {
@@ -194,6 +202,14 @@ func scan(text string) []Span {
 				i = e - 1
 			} else if s, e, k := labelled(text, i); k != "" {
 				i = found(s, e, k)
+			} else if e, ok := randomString(text, i); ok {
+				i = found(i, e, Secret)
+			} else if n := cueWord(text, i, passwordWords); n > 0 {
+				passwords = i + n
+				i += n - 1
+			} else if n := cueWord(text, i, keyWords); n > 0 {
+				keys = i + n
+				i += n - 1
 			}
 		}
 	}
@@ -649,8 +665,8 @@ func init() {
 
 var (
 	// link is what may stand between a label and its value.
-	link = regexp.MustCompile("^(?i:s\\b)?(?i:(?: |_)?(?:numbers?|no|num|id|code|identification)\\b\\.?)?(?: ?\\([A-Za-z]{2,5}\\))?[\"'*_`\\])]{0,3}" +
-		"(\\s{0,2}(?:[:=#]|(?i:is|was|of|are)\\b)|,)?[\"'*_`\\[(]{0,3}\\s{0,3}[\"'*_`\\[(]{0,3}")
+	link = regexp.MustCompile("^(?i:s\\b)?(?i:(?: |_)?(?:numbers?|no|num|id|code|identification)\\b\\.?)?(?: ?\\([A-Za-z]{2,5}\\))?[\"'*_`\\])>]{0,3}" +
+		"(\\s{0,2}(?:[:=#]|(?i:is|was|of|are)\\b:?)|,)?[\"'*_`\\[(]{0,3}\\s{0,3}[\"'*_`\\[(]{0,3}")
 	secretValue  = regexp.MustCompile(`^[^\s"'<>\x60]{4,128}`)
 	pinValue     = regexp.MustCompile(`^\d{3,8}\b`)
 	accountValue = regexp.MustCompile(`^[A-Z0-9](?:[A-Z0-9]|[ -][0-9A-Z]*\d){4,24}\b`)
@@ -677,7 +693,7 @@ func labelled(text string, i int) (int, int, Kind) {
 					v[1]--
 				}
 				// "The password is required" has no password.
-				if val := rest[at : at+v[1]]; len(val) < 4 || !explicit && !random(val) || !strings.ContainsFunc(val, func(r rune) bool { return !unicode.IsLetter(r) && r != '-' && r != '.' }) {
+				if val := rest[at : at+v[1]]; len(val) < 4 || !explicit && !random(val) || codeLike(val) || !strings.ContainsFunc(val, func(r rune) bool { return !unicode.IsLetter(r) && r != '-' && r != '.' }) {
 					v = nil
 				}
 			}
@@ -693,6 +709,133 @@ func labelled(text string, i int) (int, int, Kind) {
 		return e + at, e + at + v[1], l.kind
 	}
 	return 0, 0, ""
+}
+
+// cueReach is how far after a word such as "password" a value may be.
+const cueReach = 60
+
+var (
+	passwordWords = []string{"password", "passwd", "passcode", "passphrase", "credentials"}
+	keyWords      = []string{"api key", "apikey", "secret", "token", "bearer", "authorization", "credentials", "private key", "access key"}
+)
+
+func cueWord(text string, i int, words []string) int {
+	for _, w := range words {
+		if e := i + len(w); text[i]|0x20 == w[0] && e <= len(text) && sameLabel(text[i:e], w) {
+			return len(w)
+		}
+	}
+	return 0
+}
+
+func wordStart(text string, i int) bool {
+	return strings.IndexByte(" \t\n\"'`<>|,;*", text[i]) < 0 && (i == 0 || strings.IndexByte(" \t\n\"'`>|(*=:", text[i-1]) >= 0)
+}
+
+// cuedSecret finds a word that looks like a password or key, at text[i:],
+// shortly after the text spoke of one.
+func cuedSecret(text string, i int, password, key bool) (int, bool) {
+	e := i
+	for e < len(text) && e-i <= maxKey && strings.IndexByte(" \t\r\n\"'`<>|,;", text[e]) < 0 {
+		e++
+	}
+	for e > i && strings.IndexByte(".,;:)]}*_?", text[e-1]) >= 0 {
+		e--
+	}
+	w := text[i:e]
+	if len(w) < 6 || strings.Contains(w, "://") || codeLike(w) {
+		return 0, false
+	}
+	var upper, lower, digits, symbols int
+	for j := range len(w) {
+		switch c := w[j]; {
+		case digit(c):
+			digits++
+		case c >= 'A' && c <= 'Z':
+			upper++
+		case c >= 'a' && c <= 'z':
+			lower++
+		case strings.IndexByte("@#$!%^&*", c) >= 0:
+			symbols++
+		}
+	}
+	if password && len(w) <= 64 {
+		if _, _, mail := email(text, i+max(0, strings.IndexByte(w, '@'))); mail {
+			return 0, false
+		}
+		mixed := upper > 0 && lower > 0
+		if symbols > 0 && upper+lower >= 3 && (digits > 0 || mixed) || digits > 0 && mixed && len(w) >= 8 && !strings.ContainsAny(w, "-/._") {
+			return e, true
+		}
+		// "The password for the portal is welcome123."
+		before := strings.TrimRight(text[max(0, i-6):i], " ")
+		if digits > 0 && digits+upper+lower == len(w) && upper+lower >= 3 && (strings.HasSuffix(before, " is") || strings.HasSuffix(before, ":")) {
+			return e, true
+		}
+	}
+	return e, key && len(w) >= 16 && digits >= 3 && upper+lower >= 2 && !strings.ContainsAny(w, "/\\+@") && strings.Trim(w, keyChars) == ""
+}
+
+const keyChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-."
+
+// codeLike reports a word of source code: a call, an index, a variable.
+func codeLike(w string) bool {
+	return codeWord.MatchString(w) || strings.HasPrefix(w, "${") || strings.HasPrefix(w, "$(") || strings.HasPrefix(w, "{{") || strings.HasPrefix(w, "--")
+}
+
+var codeWord = regexp.MustCompile(`^[&*!]?\$?[A-Za-z_][A-Za-z0-9_.]*(?:[(\[{]|::|->|:=|==|!=|$[A-Z])|^\$?[A-Za-z_][A-Za-z_]*(?:[._][A-Za-z_]+)*$`)
+
+// nameWords are parts of names in code. Random text of this length has one
+// less than once in 10,000 times.
+var nameWords = strings.Fields("float uint int32 int64 convert test masked string bytes server client http json error config vector simd shift extend " +
+	"packed amd64 arm64 wasm sha256 sha512 aes128 aes256 ecdsa utf8 utf16 base64 load store round mul128 add64 field point curve width value index block")
+
+// randomString finds a long key with no word for it: letters of both cases
+// and digits that change kind nearly every second character. Random text does
+// so 6 times in 10, and even generated names in code only 1 time in 3.
+func randomString(text string, i int) (int, bool) {
+	e, digits, changes := i, 0, 0
+	class := func(c byte) int {
+		switch {
+		case digit(c):
+			return 1
+		case c >= 'A' && c <= 'Z':
+			return 2
+		}
+		return 3
+	}
+	seen := [4]bool{}
+	for ; e < len(text) && e-i <= maxKey && (alnum(text[e]) || text[e] == '_' || text[e] == '-'); e++ {
+		if !alnum(text[e]) {
+			continue
+		}
+		k := class(text[e])
+		seen[k] = true
+		if k == 1 {
+			digits++
+		}
+		if e > i && alnum(text[e-1]) && class(text[e-1]) != k {
+			changes++
+		}
+	}
+	n := e - i
+	if n < 24 || digits < 4 || !seen[2] || !seen[3] || changes*20 < n*9 {
+		return 0, false
+	}
+	for _, w := range nameWords {
+		if strings.Contains(fold(text[i:e]), w) {
+			return 0, false
+		}
+	}
+	// Part of an address or a path is an ID, and needed as it is.
+	from := i
+	for from > 0 && i-from < 256 && strings.IndexByte(" \t\n\"'<>()", text[from-1]) < 0 {
+		from--
+	}
+	if i > 0 && text[i-1] == '.' || e < len(text) && text[e] == '(' {
+		return 0, false
+	}
+	return e, !strings.ContainsAny(text[from:i], "/+=") && (e == len(text) || strings.IndexByte("/+=", text[e]) < 0)
 }
 
 // random reports a word that looks like a secret with no "is" or ":" before

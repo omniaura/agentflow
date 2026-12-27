@@ -25,7 +25,7 @@ import (
 
 const value = "maria@mail.test"
 
-var token = regexp.MustCompile(`EMAIL_zq[a-z2-9]{5}`)
+var token = regexp.MustCompile(`Email_\d{6}`)
 
 func session(t *testing.T) *afprivacy.Session {
 	t.Helper()
@@ -91,7 +91,7 @@ func check(t *testing.T, s *streamed, resp afagent.Response) {
 	if len(resp.Message.ToolCalls) != 1 || s.args.String() != args || resp.Message.ToolCalls[0].Arguments != args || resp.Message.ToolCalls[0].Name != "send" {
 		t.Errorf("args %q, calls %+v", s.args.String(), resp.Message.ToolCalls)
 	}
-	if b, _ := json.Marshal(resp.Message); strings.Contains(string(b), "_zq") {
+	if b, _ := json.Marshal(resp.Message); token.Match(b) || strings.Contains(string(b), "Email_") {
 		t.Errorf("a placeholder is left in %s", b)
 	}
 }
@@ -195,7 +195,7 @@ func TestMessagesStreamAndSignedThinking(t *testing.T) {
 		return []string{
 			`{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"c","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}`,
 			`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
-			d(0, `{"type":"thinking_delta","thinking":`+q("They are "+tok[:4])+`}`), `{"type":"ping"}`, d(0, `{"type":"thinking_delta","thinking":`+q(tok[4:]+" or EMAIL_zq2")+`}`),
+			d(0, `{"type":"thinking_delta","thinking":`+q("They are "+tok[:4])+`}`), `{"type":"ping"}`, d(0, `{"type":"thinking_delta","thinking":`+q(tok[4:]+" or Email_22222")+`}`),
 			d(0, `{"type":"signature_delta","signature":"sig"}`), stop(0),
 			`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
 			d(1, `{"type":"text_delta","text":`+q("Hi "+tok[:10])+`}`), d(1, `{"type":"text_delta","text":`+q(tok[10:])+`}`), stop(1),
@@ -218,7 +218,7 @@ func TestMessagesStreamAndSignedThinking(t *testing.T) {
 	if _, err := m.Complete(context.Background(), next); err != nil {
 		t.Fatal(err)
 	}
-	if want := q("They are " + first + " or EMAIL_zq2"); !strings.Contains((*bodies)[1], want) {
+	if want := q("They are " + first + " or Email_22222"); !strings.Contains((*bodies)[1], want) {
 		t.Errorf("signed thinking changed: want %s in %s", want, (*bodies)[1])
 	}
 }

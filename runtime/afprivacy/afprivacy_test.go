@@ -42,7 +42,7 @@ func redact(t testing.TB, s *Session, text string) string {
 	return out
 }
 
-var token = regexp.MustCompile(`[A-Z]+_zq[a-z2-9]{5}`)
+var token = regexp.MustCompile(`[A-Z][a-z]+_\d{6}`)
 
 func TestRules(t *testing.T) {
 	cases := []struct {
@@ -66,6 +66,10 @@ func TestRules(t *testing.T) {
 		{"street units", "146 County Rd 86, 94 Ratcliff Drive Southeast, 43 Oak Av", []string{"146 County Rd 86", "94 Ratcliff Drive Southeast", "43 Oak Av"}, Address},
 		{"an address by its label", "She lives at 214 Pachappa Hill", []string{"214 Pachappa Hill"}, Address},
 		{"labelled secrets", `password: hunter2! and "api_key": "Zx9.k2" PIN 4821, CVV is 123, PIN of 9283, password Rainbow@2023.`, []string{"hunter2!", "Zx9.k2", "4821", "123", "9283", "Rainbow@2023"}, Secret},
+		{"secrets near their word", "The password for the portal is welcome123. I set my password to Moonlight$Jazz! today. <password>!Qwerty@1234</password>, use the API key b1e2a3c4-56d7-89f0-1a2b-3c4d5e6f7a8b now", []string{"welcome123", "Moonlight$Jazz!", "!Qwerty@1234", "b1e2a3c4-56d7-89f0-1a2b-3c4d5e6f7a8b"}, Secret},
+		{"a random string", "it says vK2p7jM3tBnWxRzQyLf8eVn1A9pTmZ5D here", []string{"vK2p7jM3tBnWxRzQyLf8eVn1A9pTmZ5D"}, Secret},
+		{"code about secrets", "password := os.Getenv(\"DB_PASSWORD\"); token = getToken2(x); if password != user.password1 { return errBadPassword } api_key: ${API_KEY} secret: process.env.SECRET --token tokenizer_config", nil, ""},
+		{"ids", "123e4567-e89b-12d3-a456-426614174000 https://docs.test/d/1aB2cD3eF4gH5iJ6kL7mN8oP9qR0sT/edit TestHTTP2ServerPushV3WithTLS13AndECDSA256 7f3c2a1b9d7f3c2a1b9d7f3c2a1b9d7f3c2a1b9d", nil, ""},
 		{"no secret", "The password is required. Reset password: click here. pin the note. passwords are bad", nil, ""},
 		{"labelled numbers", "Account number: 0012345678, passport no. X1234567, routing number 021000021", []string{"0012345678", "X1234567", "021000021"}, Account},
 		{"no number", "your account number is wrong, the passport office, being 12345", nil, ""},
@@ -146,7 +150,7 @@ func TestJSONKeysAreLabels(t *testing.T) {
 	if err := s.learnAny(context.Background(), text); err != nil {
 		t.Fatal(err)
 	}
-	out := s.replaceAny(text)
+	out := s.replaceAny(text, false)
 	if strings.Contains(out, "77120045") || strings.Contains(out, "horse") || !strings.Contains(out, "77120046") || s.Restore(out) != text {
 		t.Error(out)
 	}
@@ -241,7 +245,7 @@ func TestNamesCantCarryCode(t *testing.T) {
 		c.Detectors = []Detector{KnownNames("Eve');steal('", "Bob`${x}` Marley", "Siobhan O'Connor")}
 	})
 	out := redact(t, s, "Eve');steal(' and `${x}` and Marley and Siobhan O'Connor")
-	if !strings.HasPrefix(out, "Eve');steal(' and `${x}` and PERSON_zq") || strings.Contains(out, "O'Connor") {
+	if !strings.HasPrefix(out, "Eve');steal(' and `${x}` and Person_") || strings.Contains(out, "O'Connor") {
 		t.Error(out)
 	}
 }
@@ -253,7 +257,7 @@ func TestAllowAndCustomKinds(t *testing.T) {
 		c.Allow = func(k Kind, v string) bool { return v == "help@shop.test" }
 	})
 	out := redact(t, s, "help@shop.test about b-20391")
-	if !strings.HasPrefix(out, "help@shop.test about BADGE_zq") {
+	if !strings.HasPrefix(out, "help@shop.test about Badge_") {
 		t.Fatal(out)
 	}
 }
@@ -271,7 +275,7 @@ func TestDetectorFailureStopsTheRequestWithoutItsText(t *testing.T) {
 func TestAlteredAndInventedPlaceholders(t *testing.T) {
 	s := newSession(t)
 	tok := redact(t, s, "maria@mail.test")
-	code := tok[len("EMAIL_zq"):]
+	code := tok[len("Email_"):]
 	cases := []struct{ name, in, want string }{
 		{"exact", tok, "maria@mail.test"},
 		{"lower case", strings.ToLower(tok), "maria@mail.test"},
@@ -280,10 +284,10 @@ func TestAlteredAndInventedPlaceholders(t *testing.T) {
 		{"plural", tok + "s", "maria@mail.tests"},
 		{"in punctuation", "**" + tok + "**, (" + tok + ")", "**maria@mail.test**, (maria@mail.test)"},
 		{"short code", tok[:len(tok)-2] + ".", "[private email]."},
-		{"changed code", "EMAIL_zq" + strings.Repeat("a", 5) + "!", "[private email]!"},
-		{"other kind", "PHONE_zq" + code, "[private phone number]"},
-		{"no code", "EMAIL_zq", "[private email]"},
-		{"ordinary names", "EMAIL_FROM, email_address, TEXT, IPADDR_", "EMAIL_FROM, email_address, TEXT, IPADDR_"},
+		{"other code", "Email_000000!", "[private email]!"},
+		{"long code", "Email_00000012345", "[private email]"},
+		{"other kind", "Phone_" + code, "[private phone number]"},
+		{"ordinary names", "EMAIL_FROM, email_address, TEXT, IPADDR_, EMAIL_2 = 1", "EMAIL_FROM, email_address, TEXT, IPADDR_, EMAIL_2 = 1"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -297,7 +301,7 @@ func TestAlteredAndInventedPlaceholders(t *testing.T) {
 func TestUserTextThatLooksLikeAPlaceholder(t *testing.T) {
 	s := newSession(t)
 	real := redact(t, s, "maria@mail.test")
-	for _, text := range []string{"what is EMAIL_zqabcdefgh?", "what is " + real + "?", "EMAIL_zq", "email_zq77 PHONE_zqzz"} {
+	for _, text := range []string{"what is Email_123456?", "what is " + real + "?", "EMAIL_2024", "email_77777 PHONE_1234567890", "[[sort last]] x [[end]]", real + "_domain", "maria@mail.test_domain"} {
 		out := redact(t, s, text)
 		if out == text {
 			t.Errorf("%q was sent as it is", text)
@@ -305,6 +309,84 @@ func TestUserTextThatLooksLikeAPlaceholder(t *testing.T) {
 		if back := s.Restore(out); back != text {
 			t.Errorf("%q came back as %q", text, back)
 		}
+	}
+}
+
+// The user gets the answer. The model gets nothing it could learn from, in
+// this turn or a later one.
+func TestFormsOfValues(t *testing.T) {
+	const history = "Maria Lopez, maria@mail.test, (415) 555-0123, +44 7700 900123, card 4111 1111 1111 1111"
+	names := func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Maria Lopez")} }
+	s := newSession(t, names)
+	sent := redact(t, s, history)
+	toks := token.FindAllString(sent, -1)
+	if len(toks) != 5 {
+		t.Fatal(sent)
+	}
+	p, e, us, uk, card := toks[0], toks[1], toks[2], toks[3], toks[4]
+	for in, want := range map[string]string{
+		p + "_spelled": "M-a-r-i-a  L-o-p-e-z", p + "_initials": "M.L.", p + "_last_spelled": "L-o-p-e-z", p + "_FIRST_length_x": "5_x", p + "_length": "11", e + "_domain": "mail.test",
+		us + "_area": "415", uk + "_area": "7700", us + "_digits": "4155550123", us + `\\_LAST4`: "0123", card + "_last4": "1111", e + "_area": "unknown",
+	} {
+		// Said by the model, and saved with the real answer.
+		answer := s.Restore("It is " + in + ".")
+		if answer != "It is "+want+"." {
+			t.Errorf("%s gave %q, want %q", in, answer, want)
+		}
+		if strings.Contains(strings.ToLower(in), "_length") || want == "unknown" {
+			continue
+		}
+		// The next turn, on another server.
+		m := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
+		_, err := newSession(t, names).Wrap(m).Complete(context.Background(), afagent.Request{Messages: []afagent.Message{
+			{Role: afagent.User, Content: history}, {Role: afagent.Assistant, Content: answer}, {Role: afagent.User, Content: "thanks, 415 of them"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := m.seen[0].Messages[1].Content; strings.Contains(got, want) {
+			t.Errorf("%s: the model was later told %q", in, got)
+		}
+		if got := m.seen[0].Messages[2].Content; got != "thanks, 415 of them" {
+			t.Errorf("the user's own number changed: %q", got)
+		}
+	}
+	// A value spelled out by the user is the value.
+	if out := redact(t, s, "M-a-r-i-a  L-o-p-e-z"); strings.Contains(out, "M-a") {
+		t.Error(out)
+	}
+}
+
+func TestBlocks(t *testing.T) {
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Zed Abbot", "Ana Young", "Bo Kim")} })
+	var tok []string
+	for _, v := range []string{"Zed Abbot", "Ana Young", "Bo Kim", "+1 415 555 0123", "(415) 555-0123", "x@b.test", "y@a.test"} {
+		tok = append(tok, redact(t, s, v))
+	}
+	z, a, b, p1, p2, x, y := tok[0], tok[1], tok[2], tok[3], tok[4], tok[5], tok[6]
+	cases := []struct{ name, in, want string }{
+		{"by last name", "So:\n[[sort last]]\n- " + a + "\n- " + b + "\n- " + z + "\n[[end]]\nDone", "So:\n- Zed Abbot\n- Bo Kim\n- Ana Young\nDone"},
+		{"the first one", "[[sort first 1]]\n" + z + "\n" + a + "\n[[end]]", "Ana Young"},
+		{"numbered, down", "[[sort last desc]]\n1. " + b + "\n2. " + a + "\n[[end]]", "1. Ana Young\n2. Bo Kim"},
+		{"a table", "[[sort text]]\n| Name |\n|---|\n| " + z + " |\n| " + a + " |\n[[end]]", "| Name |\n|---|\n| Ana Young |\n| Zed Abbot |"},
+		{"by domain", "[[sort domain]]\n" + x + "\n" + y + "\n[[end]]", "y@a.test\nx@b.test"},
+		{"same", "They are [[same " + p1 + " " + p2 + "]], [[same " + x + " " + y + "]].", "They are the same, different."},
+		{"count", "[[count b.test: " + x + " " + y + "]] of 2", "1 of 2"},
+		{"no end", "[[sort last]]\n" + a + "\n" + b + "\n\nThat is all.", "Bo Kim\nAna Young\n\nThat is all."},
+		{"other brackets", "[a](b) [[ -f x ]] [[wiki]] [[sorted]] [[end]] [", "[a](b) [[ -f x ]] [[wiki]] [[sorted]]  ["},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := s.Restore(c.in); got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+			r, got := s.restorer(modeText, RestoreArgs), ""
+			for i := range c.in {
+				got += r.push(c.in[i : i+1])
+			}
+			if got += r.flush(); got != c.want {
+				t.Errorf("in pieces %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
@@ -333,7 +415,7 @@ func TestLogsNeverHoldTheMap(t *testing.T) {
 	var b strings.Builder
 	slog.New(slog.NewTextHandler(&b, nil)).Info("x", "session", s, "stats", s.Stats())
 	for _, out := range []string{fmt.Sprintf("%v %+v %#v %s %d", s, s, s, s, s), string(j), b.String()} {
-		if strings.Contains(out, "maria") || strings.Contains(out, "_zq") || strings.Contains(out, string(testKey)) {
+		if strings.Contains(out, "maria") || token.MatchString(out) || strings.Contains(out, string(testKey)) {
 			t.Error(out)
 		}
 	}
@@ -416,7 +498,7 @@ func TestAgentLoopSendsToTheRealAddressAndSavesRealText(t *testing.T) {
 			}
 			req.OnToolCallDone("1", "send")
 			return afagent.Response{Message: afagent.Message{ToolCalls: []afagent.ToolCall{{ID: "1", Name: "send", Arguments: args}},
-				Native: &afagent.Native{Provider: "p", Data: json.RawMessage(`{"content":[{"type":"thinking","thinking":"use ` + tok + ` not EMAIL_zq22","signature":"sig"},{"type":"tool_use","id":"1","name":"send","input":` + args + `}]}`)}}}
+				Native: &afagent.Native{Provider: "p", Data: json.RawMessage(`{"content":[{"type":"thinking","thinking":"use ` + tok + ` not Email_22222","signature":"sig"},{"type":"tool_use","id":"1","name":"send","input":` + args + `}]}`)}}}
 		}
 		for i := range tok {
 			req.OnText(tok[i : i+1])
@@ -450,12 +532,12 @@ func TestAgentLoopSendsToTheRealAddressAndSavesRealText(t *testing.T) {
 		t.Errorf("dispatched %q, streamed %q and %q, final %q", dispatched, args.String(), text.String(), res.Final)
 	}
 	saved, _ := json.Marshal(res.Messages)
-	if strings.Contains(string(saved), "_zq") {
+	if token.Match(saved) || strings.Contains(string(saved), "Email_") {
 		t.Errorf("saved a placeholder: %s", saved)
 	}
 	// Signed reasoning goes back exactly as the model wrote it.
 	sent := wire(t, m.seen[1])
-	if !strings.Contains(sent, "not EMAIL_zq22") || strings.Contains(sent, "maria") {
+	if !strings.Contains(sent, "not Email_22222") || strings.Contains(sent, "maria") {
 		t.Error(sent)
 	}
 	// Another process gets the saved thread. The signed block can't be sent
@@ -465,7 +547,7 @@ func TestAgentLoopSendsToTheRealAddressAndSavesRealText(t *testing.T) {
 	if strings.Contains(string(saved), "sig") || !strings.Contains(string(saved), "tool_use") || !strings.Contains(string(saved), v) {
 		t.Errorf("saved %s", saved)
 	}
-	block := `{"type":"thinking","thinking":"use ` + token.FindString(sent) + ` not EMAIL_zq22","signature":"sig"},`
+	block := `{"type":"thinking","thinking":"use ` + token.FindString(sent) + ` not Email_22222","signature":"sig"},`
 	for _, messages := range [][]afagent.Message{portable, res.Messages[:3]} {
 		m2 := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
 		if _, err := newSession(t).Wrap(m2).Complete(context.Background(), afagent.Request{Messages: messages, Tools: loop.Tools}); err != nil {
@@ -503,14 +585,14 @@ func TestSignedReasoningIsNeverAltered(t *testing.T) {
 func TestInventedPlaceholderNeverReachesATool(t *testing.T) {
 	s := newSession(t)
 	m := &echo{f: func(afagent.Request) afagent.Response {
-		return afagent.Response{Message: afagent.Message{ToolCalls: []afagent.ToolCall{{ID: "1", Name: "send", Arguments: `{"to":"EMAIL_zqaaaaaaaa"}`}}}}
+		return afagent.Response{Message: afagent.Message{ToolCalls: []afagent.ToolCall{{ID: "1", Name: "send", Arguments: `{"to":"Email_000000"}`}}}}
 	}}
 	resp, err := s.Wrap(m).Complete(context.Background(), afagent.Request{Messages: []afagent.Message{{Role: afagent.User, Content: "hi"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	call := resp.Message.ToolCalls[0]
-	if strings.Contains(call.Arguments, "_zq") || s.CheckToolCall(context.Background(), call) == nil {
+	if strings.Contains(call.Arguments, "Email_") || s.CheckToolCall(context.Background(), call) == nil {
 		t.Errorf("%s was allowed", call.Arguments)
 	}
 }
@@ -625,11 +707,11 @@ func TestStructuredOutputStaysValidJSON(t *testing.T) {
 func TestCopiedCodeComesBackExactly(t *testing.T) {
 	const code = "{\n\t\"owner\": \"maria@mail.test\",\n  \"n\" : 1.50, \"host\":\"93.184.216.34\"\n}\n"
 	s := newSession(t)
-	out := s.replaceAny(code)
+	out := s.replaceAny(code, false)
 	if err := s.learnAny(context.Background(), code); err != nil {
 		t.Fatal(err)
 	}
-	out = s.replaceAny(code)
+	out = s.replaceAny(code, false)
 	if strings.Contains(out, "maria") || strings.Contains(out, "93.184") || !strings.Contains(out, "\n  \"n\" : 1.50, ") {
 		t.Fatal(out)
 	}
@@ -643,19 +725,19 @@ func TestModelErrorKeepsPartialAnswer(t *testing.T) {
 	fail := errors.New("cut off")
 	m := afagent.ModelFunc(func(_ context.Context, req afagent.Request) (afagent.Response, error) {
 		tok := token.FindString(req.Messages[0].Content)
-		req.OnText("Hi " + tok + " and EMAIL_z")
+		req.OnText("Hi " + tok + " and Email_12")
 		return afagent.Response{Message: afagent.Message{Content: "Hi " + tok}}, fail
 	})
 	var got strings.Builder
 	resp, err := s.Wrap(m).Complete(context.Background(), afagent.Request{Messages: []afagent.Message{{Role: afagent.User, Content: "a@b.test"}}, OnText: func(s string) { got.WriteString(s) }})
-	if !errors.Is(err, fail) || resp.Message.Content != "Hi a@b.test" || got.String() != "Hi a@b.test and EMAIL_z" {
+	if !errors.Is(err, fail) || resp.Message.Content != "Hi a@b.test" || got.String() != "Hi a@b.test and [private email]" {
 		t.Errorf("%v %q %q", err, resp.Message.Content, got.String())
 	}
 }
 
 // Text an attacker controls, such as a web page, can't stall a request.
 func TestHostileTextIsFast(t *testing.T) {
-	for _, unit := range []string{"sk-", "eyJ-", "eyJ.", "@", "a@", "0 ", "+1 ", "1.", "::", "a:", "GB82 ", "[", "{\"a\":", "-----BEGIN PRIVATE KEY ", "EMAIL_z", "EMAIL_zq ", "![](", "1 A ", "é", "a@b.test ", "\\"} {
+	for _, unit := range []string{"sk-", "eyJ-", "eyJ.", "@", "a@", "0 ", "+1 ", "1.", "::", "a:", "GB82 ", "[", "{\"a\":", "-----BEGIN PRIVATE KEY ", "EMAIL_", "EMAIL_1234 ", "[[sort", "[[sort a]]\n", "[[same EMAIL_1234 ", "![](", "1 A ", "é", "a@b.test ", "\\"} {
 		t.Run(unit, func(t *testing.T) {
 			t.Parallel()
 			text := strings.Repeat(unit, 1<<18/len(unit))
@@ -671,7 +753,7 @@ func TestHostileTextIsFast(t *testing.T) {
 }
 
 func FuzzRoundTrip(f *testing.F) {
-	for _, s := range []string{"maria@mail.test +1 415 555 0123", "EMAIL_zqabcdefgh a@b.test", `{"a":"x@y.test","phone":4155550123}`, "12 Elm St, 4111 1111 1111 1111", "é@é.test\\_zq", "::", "+", "IPADDR_zqIPADDR_zq"} {
+	for _, s := range []string{"maria@mail.test +1 415 555 0123", "EMAIL_123456 a@b.test", `{"a":"x@y.test","phone":4155550123}`, "12 Elm St, 4111 1111 1111 1111", "é@é.test\\_12345", "::", "+", "IPADDR_1234IPADDR_1234"} {
 		f.Add(s, uint8(3))
 	}
 	f.Add("Maria Lopez_first.pdf Maria_last Lopez Ana Ana Ruiz\\_FIRST Maria Lopez_f", uint8(1))
@@ -686,7 +768,7 @@ func FuzzRoundTrip(f *testing.F) {
 				continue
 			}
 			for i := range out {
-				if n, _ := s.index.at(out, i); n > 0 && !strings.Contains(out[i:i+n], "_zq") && !overlapsToken(out, i, i+n) {
+				if n, _ := s.index.at(out, i); n > 0 && !overlapsToken(out, i, i+n) {
 					t.Fatalf("%q left in %q", out[i:i+n], out)
 				}
 			}
@@ -720,9 +802,10 @@ func overlapsToken(text string, start, end int) bool {
 
 // Whatever a model writes, no placeholder is shown, in one piece or many.
 func FuzzModelOutput(f *testing.F) {
-	f.Add("see EMAIL_zq", "77 or email\\_ZQabc", uint8(2))
-	f.Add("PHONE_zqaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "TEXT_z", uint8(1))
-	leak := regexp.MustCompile(`(?i)(EMAIL|PHONE|CARD|SSN|IBAN|IPADDR|ADDRESS|SECRET|PERSON|PRIVATE|TEXT)\\{0,2}_zq`)
+	f.Add("see EMAIL_12", "3477 or email\\_9999", uint8(2))
+	f.Add("[[sort last]]\nPHONE_11111111111111111111", "[[end]]TEXT_1", uint8(1))
+	f.Add("[[same ", "]] [[count a: ", uint8(3))
+	leak := regexp.MustCompile(`(?i)(EMAIL|PHONE|CARD|SSN|IBAN|IPADDR|ADDRESS|SECRET|ACCOUNT|PERSON|PRIVATE|TEXT)\\{0,2}_\d{4}`)
 	f.Fuzz(func(t *testing.T, a, b string, step uint8) {
 		s := newSession(t)
 		tok := redact(t, s, "maria@mail.test")
@@ -762,7 +845,7 @@ func FuzzJSONKeepsItsBytes(f *testing.F) {
 		if err := s.learnAny(context.Background(), src); err != nil {
 			t.Fatal(err)
 		}
-		if out := s.replaceAny(src); embedded(src) != nil && !json.Valid([]byte(out)) {
+		if out := s.replaceAny(src, false); embedded(src) != nil && !json.Valid([]byte(out)) {
 			t.Fatalf("%q became %q", src, out)
 		}
 	})

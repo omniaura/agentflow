@@ -33,8 +33,8 @@ const (
 	matchFull
 )
 
-// match looks for a placeholder's start at s[i:]: a kind, the marker, and
-// then its code, which starts at the returned offset. Letter case and a
+// match looks for a placeholder's start at s[i:]: a kind, an underscore,
+// and then its digits, which start at the returned offset. Letter case and a
 // Markdown escape before the underscore don't matter.
 func (s *Session) match(text string, i int) (Kind, int, matchState) {
 	c := text[i] | 0x20
@@ -61,44 +61,15 @@ func (s *Session) match(text string, i int) (Kind, int, matchState) {
 			j++
 		}
 		tail := text[j:]
-		if len(tail) < len(marker) {
-			if strings.EqualFold(tail, marker[:len(tail)]) {
-				partial = matchPartial
-			}
+		if tail == "" || tail == "_" {
+			partial = matchPartial
 			continue
 		}
-		if strings.EqualFold(tail[:len(marker)], marker) {
-			return k, j + len(marker), matchFull
+		if tail[0] == '_' && digit(tail[1]) {
+			return k, j + 1, matchFull
 		}
 	}
 	return "", 0, partial
-}
-
-const (
-	partNone    = -1
-	partUnknown = -2
-)
-
-// partAt reports which of nameParts is at text[i:]. With more, text may go
-// on, and it is partUnknown while that could still make one.
-func partAt(text string, i int, more bool) int {
-	rest := text[i:]
-	for n := 0; n < 2 && strings.HasPrefix(rest, `\`); n++ {
-		rest = rest[1:]
-	}
-	for p, part := range nameParts {
-		if len(rest) >= len(part) && strings.EqualFold(rest[:len(part)], part) {
-			return p
-		}
-		if more && len(rest) < len(part) && strings.EqualFold(rest, part[:len(rest)]) {
-			return partUnknown
-		}
-	}
-	return partNone
-}
-
-func isCode(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 func wordy(r rune) bool  { return unicode.IsLetter(r) || unicode.IsDigit(r) }
@@ -111,21 +82,37 @@ type restorer struct {
 	mode   mode
 	action ToolAction
 	held   string
+	blocks blocks
+	cut    bool
 	image  imageScan
 	off    offsets
 }
 
 func (s *Session) restorer(m mode, a ToolAction) *restorer {
-	return &restorer{s: s, mode: m, action: a}
+	return &restorer{s: s, mode: m, action: a, blocks: blocks{s: s}}
 }
 
 func (r *restorer) push(text string) string {
+	if r.mode == modeText {
+		text = r.blocks.push(text, false)
+	}
 	r.held += text
 	return r.run(false)
 }
 
 // flush ends the text and returns what was held back.
-func (r *restorer) flush() string { return r.run(true) }
+func (r *restorer) flush() string {
+	if r.mode == modeText {
+		r.held += r.blocks.push("", true)
+	}
+	return r.run(true)
+}
+
+// stop is flush for a text that was cut off, maybe inside a placeholder.
+func (r *restorer) stop() string {
+	r.cut = true
+	return r.flush()
+}
 
 func (r *restorer) run(final bool) string {
 	text := r.held
@@ -147,43 +134,52 @@ func (r *restorer) run(final bool) string {
 			return b.String()
 		}
 		end := code
-		for end < len(text) && end-code < maxCode && isCode(text[end]) {
+		for end < len(text) && end-code < maxCode && digit(text[end]) {
 			end++
 		}
-		var value string
-		known := false
-		if end-code >= codeLen {
-			var e entry
-			token := string(kind) + marker + strings.ToLower(text[code:code+codeLen])
-			r.s.mu.Lock()
-			e, known = r.s.byToken[token]
-			r.s.mu.Unlock()
-			if known {
-				value, end = e.value, code+codeLen
-				if kind == Person {
-					switch p := partAt(text, end, !final); p {
-					case partNone:
-					case partUnknown:
-						emit(i)
-						r.held = text[i:]
-						return b.String()
-					default:
-						r.s.mu.Lock()
-						part, ok := r.s.byToken[token+nameParts[p]]
-						r.s.mu.Unlock()
-						if ok {
-							value = part.value
-							end += strings.Index(text[end:], "_") + len(nameParts[p])
-						}
-					}
-				}
-			}
-		}
-		if !known && !final && end == len(text) && end-code < maxCode {
+		if !final && end == len(text) && end-code < codeLen {
 			// The rest of the code may still come.
 			emit(i)
 			r.held = text[i:]
 			return b.String()
+		}
+		var value string
+		known := false
+		if end-code >= codeLen {
+			r.s.mu.Lock()
+			e, ok := r.s.byToken[strings.ToLower(string(kind)+"_"+text[code:code+codeLen])]
+			r.s.mu.Unlock()
+			if ok {
+				known, value, end = true, e.value, code+codeLen
+				// Forms can follow each other, as in _last_spelled.
+				for e.kind != literal {
+					p, n := partAt(text, end, !final)
+					if p == partUnknown {
+						emit(i)
+						r.held = text[i:]
+						return b.String()
+					}
+					if p == "" {
+						break
+					}
+					end += n
+					if value = e.part(p); value == "" {
+						value = "unknown"
+						break
+					}
+					e = entry{value, Private}
+				}
+			}
+		}
+		if !known && !final && end == len(text) && end-code < maxCode {
+			emit(i)
+			r.held = text[i:]
+			return b.String()
+		}
+		if !known && end-code < minCode && !(r.cut && end == len(text)) {
+			// A constant such as EMAIL_2.
+			i = end - 1
+			continue
 		}
 		emit(i)
 		out := r.resolve(kind, value, known)
@@ -192,6 +188,15 @@ func (r *restorer) run(final bool) string {
 		r.off.replace(text[i:end], out)
 		last = end
 		i = end - 1
+	}
+	if r.cut && strings.HasSuffix(text, "_") {
+		// Don't show the start of a placeholder.
+		for i := max(last, len(text)-20); i < len(text); i++ {
+			if k, _, st := r.s.match(text, i); st == matchPartial {
+				text = text[:i] + "[private " + noun(k) + "]"
+				break
+			}
+		}
 	}
 	emit(len(text))
 	r.held = ""

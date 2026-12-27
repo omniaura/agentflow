@@ -257,6 +257,10 @@ func (b *sseBody) write(lines []string, data string) {
 }
 
 func (b *sseBody) end() {
+	// Texts still open here were not ended by the provider.
+	for _, c := range b.x.open {
+		c.cut = true
+	}
 	for _, e := range b.x.closeOpen(func(*channel) bool { return true }) {
 		b.write(eventLine(e.name), e.n.String())
 	}

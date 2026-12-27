@@ -1,7 +1,7 @@
 // Package afprivacy keeps private values out of model requests. Before a
 // request leaves for a provider it replaces emails, phone numbers, cards,
 // keys and other private values with placeholders such as
-// EMAIL_zqk7m2x, and it puts the real values back in the answer, in
+// Email_482193, and it puts the real values back in the answer, in
 // streamed text and in tool calls.
 //
 //	key, err := afprivacy.DeriveKey(userKey, "chat", threadID)
@@ -16,6 +16,13 @@
 // placeholder in every request of a conversation without anything being
 // stored: the map from placeholders to values is rebuilt in memory from each
 // request. Text the host saves always holds real values.
+//
+// # Forms
+//
+// The model can't read a hidden value, but it can write a form of its
+// placeholder, such as Phone_110394_area, or put lines in a sort block. The
+// result is worked out as the answer is restored: the user sees it and the
+// model never does. Note tells the model how.
 //
 // # Limits
 //
@@ -32,7 +39,6 @@ import (
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/base32"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -63,7 +69,7 @@ const (
 	Person  Kind = "PERSON"
 	// Private is any other value a host wants hidden.
 	Private Kind = "PRIVATE"
-	// literal is user text that already looks like a placeholder.
+	// literal is user text that looks like a placeholder or a block.
 	literal Kind = "TEXT"
 )
 
@@ -114,12 +120,16 @@ type Config struct {
 
 // Note is added to the system prompt, so the model copies placeholders and
 // doesn't guess at what they hide.
-const Note = "Private values in this conversation, such as names and emails, are written as codes like PERSON_zq or EMAIL_zq plus 5 characters. " +
-	"A person's code is their full name; the code with _first or _last after it is that part of the name. " +
+const Note = "Private values in this conversation, such as names and emails, are written as codes: a type and 6 digits, like Person_ or Email_ and then the digits. " +
 	"Each code stands for one real value, and the user sees the real value in its place. " +
-	"To mention a person or value, or pass it to a tool, copy its code exactly. " +
+	"To mention a value, or pass it to a tool, copy its code exactly. A person's code is their full name. " +
 	"Never write a name or value of your own instead of a code, never make up a code, and don't talk about codes. " +
-	"Answer normally in every other way. If a task depends on the hidden letters or digits themselves, such as an area code or alphabetical order, say you can't do that part."
+	"You can't read what a code hides, but you can write a form of it, and the user sees the result: add _first, _last or _initials to a person, " +
+	"_area, _last4 or _digits to a phone, _domain to an email, and _length or _spelled to any code. " +
+	"To put lines in order, write [[sort last]] on a line, then the lines, then [[end]]: they are sorted by the first code in each line. " +
+	"Use [[sort first]] for first names, [[sort text]] for other values, and add a number to keep only that many lines, as in [[sort last 1]]. " +
+	"Write [[same CODE CODE]] to say whether two values are the same, and [[count TEXT: CODE CODE]] for how many values contain a text. " +
+	"Use these whenever the answer depends on hidden letters or digits, and answer normally in every other way."
 
 // DeriveKey derives a conversation's Config.Key from a secret the host
 // already keeps for the user. scope names the conversation. Nothing needs
@@ -167,6 +177,8 @@ type Session struct {
 	byToken map[string]entry
 	aliases map[string]string
 	index   valueIndex
+	// parts finds the forms of values.
+	parts valueIndex
 	// scanned holds hashes of the texts already read, not the texts.
 	scanned map[[16]byte]struct{}
 	// replay maps restored model output to what the model wrote, so sending
@@ -281,10 +293,21 @@ func (s *Session) learn(ctx context.Context, text string) error {
 		}
 	}
 	for i := 0; i < len(text); i++ {
+		if text[i] == '[' {
+			for _, b := range blockStarts {
+				if strings.HasPrefix(text[i:], b) {
+					spans = append(spans, Span{Start: i, End: i + len(b), Kind: literal})
+				}
+			}
+			continue
+		}
 		if _, code, st := s.match(text, i); st == matchFull {
 			end := code
-			for end < len(text) && isCode(text[end]) {
+			for end < len(text) && digit(text[end]) {
 				end++
+			}
+			if end-code < minCode {
+				continue
 			}
 			spans = append(spans, Span{Start: i, End: end, Kind: literal})
 			i = end - 1
@@ -324,16 +347,14 @@ func merge(spans []Span) []Span {
 }
 
 const (
-	// 5 characters are 33 million codes: enough that a changed code is not
-	// another value's, and short because each one costs tokens.
-	codeLen = 5
-	// maxCode bounds how much of a malformed code is swallowed.
-	maxCode = 24
-	marker  = "_zq"
+	// 6 digits are two tokens for most models and a million codes: enough
+	// that a changed or made-up code is not another value's.
+	codeLen = 6
+	// minCode is the fewest digits that are taken for a malformed code, so
+	// that a constant such as EMAIL_2 is left alone, and maxCode the most.
+	minCode = 4
+	maxCode = 12
 )
-
-// The alphabet leaves out l, o, 0 and 1.
-var codes = base32.NewEncoding("abcdefghijkmnpqrstuvwxyz23456789").WithPadding(base32.NoPadding)
 
 // add gives e a placeholder. of is the full name e is a part of, or empty,
 // and inWord means e was found as part of a longer
@@ -345,38 +366,48 @@ func (s *Session) add(e entry, of string, inWord bool) {
 		return
 	}
 	if of != "" {
-		s.add(entry{value: of, kind: e.kind}, "", false)
-		for _, part := range nameParts {
-			token := s.index.all[of].token + part
-			if s.byToken[token] == e {
-				s.index.add(e.value, token, inWord)
+		full := entry{value: of, kind: e.kind}
+		s.add(full, "", false)
+		for _, part := range []string{"_first", "_last"} {
+			if full.part(part) == e.value {
+				s.index.add(e.value, s.index.all[of].token+part, inWord)
 				return
 			}
 		}
 	}
 	token := s.token(e)
-	s.byToken[token] = e
+	s.byToken[strings.ToLower(token)] = e
 	s.index.add(e.value, token, inWord)
 	s.stats.Values[e.kind]++
-	if words := strings.Fields(e.value); e.kind == Person && len(words) > 1 {
-		s.byToken[token+nameParts[0]] = entry{words[0], e.kind}
-		s.byToken[token+nameParts[1]] = entry{words[len(words)-1], e.kind}
+	// Other ways to write the whole value give it away too.
+	for _, part := range []string{"_spelled", "_digits"} {
+		if v := e.part(part); len(v) >= 7 && s.index.all[v] == nil {
+			s.index.add(v, token+part, false)
+		}
+	}
+	for _, name := range []string{"_first", "_last"} {
+		if v := (entry{e.part(name), Private}).part("_spelled"); len(v) >= 5 && s.index.all[v] == nil {
+			s.index.add(v, token+name+"_spelled", false)
+		}
+	}
+	for _, part := range partNames {
+		if v := e.part(part); part != "_length" && len(v) >= 2 && s.parts.all[v] == nil {
+			s.parts.add(v, token+part, false)
+		}
 	}
 }
 
-// nameParts follow a full name's placeholder to mean a part of the name.
-var nameParts = [2]string{"_first", "_last"}
-
-// token returns a placeholder for e that is not in use.
+// token returns a placeholder for e that is not in use. The caller holds mu.
 func (s *Session) token(e entry) string {
+	name := string(e.kind[:1]) + strings.ToLower(string(e.kind[1:]))
 	for n := byte(0); ; n++ {
 		m := hmac.New(sha256.New, s.key)
 		m.Write([]byte{n})
 		io.WriteString(m, string(e.kind))
 		m.Write([]byte{0})
 		io.WriteString(m, e.value)
-		token := string(e.kind) + marker + codes.EncodeToString(m.Sum(nil))[:codeLen]
-		if _, taken := s.byToken[token]; !taken {
+		token := fmt.Sprintf("%s_%06d", name, binary.BigEndian.Uint64(m.Sum(nil))%1e6)
+		if _, taken := s.byToken[strings.ToLower(token)]; !taken {
 			return token
 		}
 	}
@@ -389,6 +420,12 @@ func (s *Session) replace(text string) string {
 }
 
 func (s *Session) replaceMapped(text string, mapped bool) (string, offsets) {
+	return s.replaceIn(text, mapped, false)
+}
+
+// replaceIn is replace. In the model's own earlier words, answer, it also
+// finds the forms of values, such as an area code: they were codes there.
+func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if raw, ok := s.replay[text]; ok {
@@ -399,15 +436,16 @@ func (s *Session) replaceMapped(text string, mapped bool) (string, offsets) {
 	last := 0
 	for i := 0; i < len(text); {
 		n, token := s.index.at(text, i)
+		if n == 0 && answer {
+			n, token = s.parts.at(text, i)
+		}
 		if n == 0 {
 			i++
 			continue
 		}
-		if partAt(text, i+n, false) != partNone {
-			if _, name := s.byToken[token+nameParts[0]]; name {
-				// "Ana Ruiz_first.pdf" is not about Ana's first name.
-				token = s.alias(text[i:i+n], token)
-			}
+		if p, _ := partAt(text, i+n, false); p != "" {
+			// "Ana Ruiz_first.pdf" is not about Ana's first name.
+			token = s.alias(text[i:i+n], token)
 		}
 		b.WriteString(text[last:i])
 		if mapped {
@@ -425,7 +463,8 @@ func (s *Session) replaceMapped(text string, mapped bool) (string, offsets) {
 	return b.String(), off
 }
 
-// alias returns another placeholder for a full name, which has no parts.
+// alias returns another placeholder for value, for text that goes on as if it
+// were one of the placeholder's forms.
 // The caller holds mu.
 func (s *Session) alias(value, token string) string {
 	if a := s.aliases[token]; a != "" {
@@ -433,7 +472,7 @@ func (s *Session) alias(value, token string) string {
 	}
 	e := entry{value, literal}
 	a := s.token(e)
-	s.byToken[a], s.aliases[token] = e, a
+	s.byToken[strings.ToLower(a)], s.aliases[token] = e, a
 	return a
 }
 

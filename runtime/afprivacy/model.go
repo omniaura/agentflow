@@ -22,7 +22,7 @@ func (s *Session) Wrap(m afagent.Model) afagent.Model {
 		}
 		flush := x.callbacks(&req)
 		resp, err := m.Complete(ctx, req)
-		flush()
+		flush(err != nil)
 		return x.response(resp), err
 	})
 }
@@ -31,10 +31,11 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 	var slots []slot
 	var natives []*node
 	var done []func() error
+	answer := false
 	str := func(p *string) {
 		if *p != "" {
 			n := &node{kind: '"', str: *p}
-			slots = append(slots, slot{n: n})
+			slots = append(slots, slot{n: n, answer: answer})
 			done = append(done, func() error { *p = n.str; return nil })
 		}
 	}
@@ -56,7 +57,9 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 	req.Messages = slices.Clone(req.Messages)
 	for i := range req.Messages {
 		m := &req.Messages[i]
+		answer = m.Role == afagent.Assistant
 		str(&m.Content)
+		answer = false
 		m.ToolCalls = slices.Clone(m.ToolCalls)
 		for j := range m.ToolCalls {
 			str(&m.ToolCalls[j].Arguments)
@@ -81,7 +84,11 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 			m.Native = &native
 			if err := raw(&native.Data, "Message.Native", func(n *node) {
 				natives = append(natives, n)
+				from := len(slots)
 				x.s.collect(n, "", false, &slots, &x.docs)
+				for i := range slots[from:] {
+					slots[from+i].answer = slots[from+i].answer || m.Role == afagent.Assistant
+				}
 			}); err != nil {
 				return req, err
 			}
@@ -125,7 +132,7 @@ func textual(mime string) bool {
 
 // callbacks restores streamed output, and returns what to call when the
 // model is done.
-func (x *exchange) callbacks(req *afagent.Request) func() {
+func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 	text, reasoning := x.s.restorer(x.textMode(), RestoreArgs), x.s.restorer(modeText, RestoreArgs)
 	type args struct {
 		*restorer
@@ -189,7 +196,12 @@ func (x *exchange) callbacks(req *afagent.Request) func() {
 			onCall(id, name)
 		}
 	}
-	return func() { endReasoning(); endText(); endCall() }
+	return func(cut bool) {
+		text.cut, reasoning.cut = cut, cut
+		endReasoning()
+		endText()
+		endCall()
+	}
 }
 
 func (x *exchange) response(resp afagent.Response) afagent.Response {
