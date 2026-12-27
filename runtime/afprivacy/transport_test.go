@@ -340,17 +340,6 @@ func TestNoPlaceInARequestIsMissed(t *testing.T) {
 	}
 }
 
-func TestBase64OnMoreLines(t *testing.T) {
-	for _, uri := range []string{"YSA=", "YS\r\nA=", "YSA\n=", "YSA"} {
-		if text, _, ok := textURI("data:text/plain;base64," + uri); !ok || text != "a " {
-			t.Errorf("%q is read as %q", uri, text)
-		}
-	}
-	if b, err := decode64("YQ=\r\n="); err != nil || string(b) != "a" {
-		t.Errorf("%q, %v", b, err)
-	}
-}
-
 // A contact may be called like a provider: routing must not change.
 func TestSettingsStay(t *testing.T) {
 	srv, bodies := provider(t, func(string) []string { return []string{`{}`} })

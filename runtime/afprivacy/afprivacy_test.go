@@ -1288,6 +1288,17 @@ func overlapsToken(text string, start, end int) bool {
 	return false
 }
 
+func TestBase64OnMoreLines(t *testing.T) {
+	for _, uri := range []string{"YSA=", "YS\r\nA=", "YSA\n=", "YSA"} {
+		if text, _, ok := textURI("data:text/plain;base64," + uri); !ok || text != "a " {
+			t.Errorf("%q is read as %q", uri, text)
+		}
+	}
+	if b, err := decode64("YQ=\r\n="); err != nil || string(b) != "a" {
+		t.Errorf("%q, %v", b, err)
+	}
+}
+
 // Whatever a model writes, no placeholder is shown, in one piece or many.
 func FuzzModelOutput(f *testing.F) {
 	f.Add("see EMAIL_12", "3477 or email\\_9999", uint8(2))
