@@ -535,11 +535,7 @@ func (s *Session) remember(restored, raw string) {
 	if restored == raw {
 		return
 	}
-	const most = 4096 // texts; one that is forgotten is dropped or written anew
 	s.mu.Lock()
-	if len(s.replay) >= most {
-		clear(s.replay)
-	}
 	s.replay[restored] = raw
 	s.mu.Unlock()
 }
