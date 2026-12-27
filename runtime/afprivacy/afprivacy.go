@@ -194,9 +194,9 @@ type Session struct {
 	parts valueIndex
 	// scanned holds hashes of the texts already read, not the texts.
 	scanned map[[16]byte]struct{}
-	// replay maps restored model output to what the model wrote, so sending
-	// it back is byte for byte the same: signed reasoning must be.
-	replay map[string]string
+	// replay maps a signed text, as restored, to what the model wrote, so that
+	// sending it back is byte for byte the same.
+	replay map[signedText]string
 	stats  Stats
 }
 
@@ -221,7 +221,7 @@ func New(cfg Config) (*Session, error) {
 	s := &Session{
 		cfg: cfg, key: slices.Clone(cfg.Key), kinds: kinds,
 		byToken: map[string]entry{}, aliases: map[string]string{},
-		scanned: map[[16]byte]struct{}{}, replay: map[string]string{},
+		scanned: map[[16]byte]struct{}{}, replay: map[signedText]string{},
 	}
 	s.cfg.Key = nil
 	s.stats.Values = map[Kind]int{}

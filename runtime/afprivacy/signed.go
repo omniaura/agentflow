@@ -38,10 +38,10 @@ func (s *Session) PortableJSON(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	changed := dropRoot(n, func(text string) bool {
+	changed := dropRoot(n, func(t signedText) bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		_, restored := s.replay[text]
+		_, restored := s.replay[t]
 		return restored
 	})
 	if !changed {
@@ -50,29 +50,26 @@ func (s *Session) PortableJSON(data []byte) ([]byte, error) {
 	return json.RawMessage(n.String()), nil
 }
 
-// unclear is in the place of what the model wrote if that isn't known.
-const unclear = "\x00"
+// signedText is a text in a block with a signature. The signature is part of
+// it because the model can write two texts that are restored to the same one.
+type signedText struct{ signature, text string }
 
 // dropStale removes signed reasoning that would have to change to hide a
 // value: the provider would refuse the whole request over its signature.
 func (s *Session) dropStale(n *node) {
-	dropRoot(n, func(text string) bool {
+	dropRoot(n, func(t signedText) bool {
 		s.mu.Lock()
-		if raw, ok := s.replay[text]; ok {
-			if raw == unclear {
-				s.mu.Unlock()
-				return true
-			}
+		if raw, ok := s.replay[t]; ok {
 			// What the model wrote can hold a value it was never sent.
-			text = raw
+			t.text = raw
 		}
 		s.mu.Unlock()
-		return s.replaceAny(text, true) != text
+		return s.replaceAny(t.text, true) != t.text
 	})
 }
 
 // dropRoot is dropSigned for a value that may be a signed block itself.
-func dropRoot(n *node, drop func(text string) bool) bool {
+func dropRoot(n *node, drop func(signedText) bool) bool {
 	list := &node{kind: '[', vals: []*node{n}}
 	if !dropSigned(list, drop) {
 		return false
@@ -87,13 +84,13 @@ func dropRoot(n *node, drop func(text string) bool) bool {
 
 // dropSigned removes the signed blocks whose text drop reports, and reports
 // whether there were any.
-func dropSigned(n *node, drop func(text string) bool) bool {
+func dropSigned(n *node, drop func(signedText) bool) bool {
 	changed := false
 	for i := 0; i < len(n.vals); i++ {
 		v := n.vals[i]
 		if v.kind == '{' && v.text("signature") != "" && slices.ContainsFunc([]string{"thinking", "text", "summary"}, func(k string) bool {
 			t := v.get(k)
-			return t != nil && t.kind == '"' && drop(t.str)
+			return t != nil && t.kind == '"' && drop(signedText{v.text("signature"), t.str})
 		}) {
 			changed = true
 			switch {

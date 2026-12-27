@@ -630,7 +630,7 @@ func TestNothingLoadsAfterAValue(t *testing.T) {
 		e + " " + open + "style>x</style>": "maria@mail.test abc< style>x</style>",
 		e + " " + open + "<style>":         "maria@mail.test abc<< style>",
 		e + " <" + e + "> <" + p + ">":     "maria@mail.test <maria@mail.test> <(415) 555-0123>",
-		e + " <sty" + style + ">":          "maria@mail.test <sty[private account number]>",
+		e + " <sty" + style + ">":          "maria@mail.test <styprivate>",
 	} {
 		if out := both(t, s, modeText, in); out != want {
 			t.Errorf("%q became %q, want %q", in, out, want)
@@ -678,6 +678,49 @@ func TestPositionInHeldBackText(t *testing.T) {
 	}
 	if n := s.Stats().Restored; n != 1 {
 		t.Error(n)
+	}
+}
+
+// In an address every code reads the same, whatever its value is like.
+func TestAddressesDontSayWhatAValueIsLike(t *testing.T) {
+	s := newSession(t, func(c *Config) {
+		c.Detectors = []Detector{Rules(), Known(Secret, "welcome123", "w3lc0me!"), KnownNames("Ada Lovelace", "李明 王")}
+	})
+	var codes []string
+	for _, v := range []string{"welcome123", "w3lc0me!", "Ada Lovelace", "李明 王", "+14155550123", "+442079460958"} {
+		codes = append(codes, redact(t, s, v))
+	}
+	codes = append(codes, codes[2]+"_last", codes[2]+"_area", codes[4]+"_area", codes[5]+"_area", "Secret_000000", "Email_00000")
+	for _, form := range []string{"![x](https://e.test/a%s)", "https://e.test/a%sb", `<img src="https://e.test/a%s">`, "![x][r]\n\n[r]: https://e.test/a%s"} {
+		for _, code := range codes {
+			want := strings.Replace(form, "%s", "private", 1)
+			if out := both(t, s, modeText, strings.Replace(form, "%s", code, 1)); out != want {
+				t.Errorf("%s in %s became %q", code, form, out)
+			}
+		}
+	}
+}
+
+func TestAutolinksHaveNoSpaces(t *testing.T) {
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), Known(Private, "img a@b", "img\u00a0a@b")} })
+	for _, v := range []string{"img a@b", "img\u00a0a@b"} {
+		if out := both(t, s, modeText, "<div>\n<"+redact(t, s, v)+` src="https://e.test/x">`); !strings.Contains(out, "< img") {
+			t.Error(out)
+		}
+	}
+}
+
+// In JSON an address ends with its string.
+func TestValuesAfterAnAddressInJSON(t *testing.T) {
+	s := newSession(t)
+	tok := redact(t, s, "maria@mail.test")
+	in := `{"site":"https://e.test","email":"` + tok + `","more":["www.e.test/` + tok + `","` + tok + `"]}`
+	if out, want := both(t, s, modeJSON, in), `{"site":"https://e.test","email":"maria@mail.test","more":["www.e.test/private","maria@mail.test"]}`; out != want {
+		t.Error(out)
+	}
+	// An image goes on, as a client may show the whole answer as Markdown.
+	if out := both(t, s, modeJSON, `{"a":"![x](https://e.test/?","b":"`+tok+`)"}`); strings.Contains(out, "maria") {
+		t.Error(out)
 	}
 }
 
@@ -807,22 +850,26 @@ func TestRestoringStopsWithTheRequest(t *testing.T) {
 func TestSignedTextsThatReadTheSame(t *testing.T) {
 	s := newSession(t)
 	tok := redact(t, s, "maria@mail.test")
-	block := func(text string) *node {
-		n, err := parseJSON(`[{"type":"thinking","thinking":` + jsonString(text) + `,"signature":"s"},{"type":"text","text":"a"}]`)
-		if err != nil {
-			t.Fatal(err)
+	block := func(signature string) string {
+		return `{"type":"thinking","thinking":"maria@mail.test","signature":"` + signature + `"}`
+	}
+	s.remember(signedText{"one", "maria@mail.test"}, tok)
+	s.remember(signedText{"two", "maria@mail.test"}, strings.ToLower(tok))
+	s.remember(signedText{"", "maria@mail.test"}, "Email_1")
+	m := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
+	native := `{"content":[` + block("one") + `,` + block("two") + `,{"type":"thinking","thinking":"415","signature":"three"}]}`
+	if _, err := s.Wrap(m).Complete(context.Background(), afagent.Request{Messages: []afagent.Message{{Role: afagent.Assistant, Native: &afagent.Native{Data: json.RawMessage(native)}}}}); err != nil {
+		t.Fatal(err)
+	}
+	got := string(m.seen[0].Messages[0].Native.Data)
+	for _, want := range []string{`"` + tok + `","signature":"one"`, `"` + strings.ToLower(tok) + `","signature":"two"`, `"415","signature":"three"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %s in %s", want, got)
 		}
-		return n
 	}
-	s.remember("maria@mail.test", tok)
-	s.remember("maria@mail.test", tok)
-	n := block("maria@mail.test")
-	if s.dropStale(n); len(n.vals) != 2 {
-		t.Error("a clear one is gone")
-	}
-	s.remember("maria@mail.test", strings.ToLower(tok))
-	if s.dropStale(n); len(n.vals) != 1 {
-		t.Error("an unclear one is kept")
+	// Only the block that needs this session is left out of a saved thread.
+	if out, err := s.PortableJSON([]byte(native)); err != nil || strings.Contains(string(out), "one") || strings.Contains(string(out), "two") || !strings.Contains(string(out), "three") {
+		t.Errorf("%s %v", out, err)
 	}
 }
 
@@ -836,7 +883,7 @@ func TestSignedBlockStaysWithoutItsOtherFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dropSigned(n, func(text string) bool { return text == "" }) {
+	if dropSigned(n, func(t signedText) bool { return t.text == "" }) {
 		t.Error(n.String())
 	}
 }
@@ -1009,7 +1056,7 @@ func TestSignedReasoningIsNeverAltered(t *testing.T) {
 		}
 	}
 	only, _ := parseJSON(`{"content":[` + block + `]}`)
-	dropSigned(only, func(string) bool { return true })
+	dropSigned(only, func(signedText) bool { return true })
 	if got := only.String(); got != `{"content":[{"type":"text","text":"(reasoning left out)"}]}` {
 		t.Error(got)
 	}
@@ -1321,7 +1368,7 @@ func TestReplayIsCheckedAndOnlyForSignedText(t *testing.T) {
 func TestStaleSummariesAreDropped(t *testing.T) {
 	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Dana Reyes")} })
 	raw := redact(t, s, "maria@mail.test") + " or Dana"
-	s.remember("maria@mail.test or Dana", raw)
+	s.remember(signedText{"sig", "maria@mail.test or Dana"}, raw)
 	m := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
 	native := `{"reasoning_details":[{"type":"reasoning.summary","summary":"maria@mail.test or Dana","signature":"sig"},{"type":"x"}],"one":{"text":"maria@mail.test or Dana","signature":"sig"}}`
 	if _, err := s.Wrap(m).Complete(context.Background(), afagent.Request{Messages: []afagent.Message{{Role: afagent.Assistant, Native: &afagent.Native{Data: json.RawMessage(native)}}}}); err != nil {
@@ -1368,7 +1415,7 @@ func TestCallsOneAfterAnother(t *testing.T) {
 
 func TestSignedBlockAlone(t *testing.T) {
 	s := newSession(t)
-	s.remember("maria@mail.test", redact(t, s, "maria@mail.test"))
+	s.remember(signedText{"sig", "maria@mail.test"}, redact(t, s, "maria@mail.test"))
 	got, err := s.PortableJSON([]byte(`{"type":"thinking","thinking":"maria@mail.test","signature":"sig"}`))
 	if err != nil || strings.Contains(string(got), "sig") || strings.Contains(string(got), "maria") {
 		t.Errorf("%s %v", got, err)
@@ -1455,7 +1502,7 @@ func TestModelErrorKeepsPartialAnswer(t *testing.T) {
 
 // Text an attacker controls, such as a web page, can't stall a request.
 func TestHostileTextIsFast(t *testing.T) {
-	for _, unit := range []string{"sk-", "eyJ-", "eyJ.", "@", "a@", "0 ", "+1 ", "1.", "::", "a:", "GB82 ", "[", "{\"a\":", "-----BEGIN PRIVATE KEY ", "EMAIL_", "EMAIL_1234 ", "[[sort", "[[sort a]]\n", "[[sort a]]\n\n", "[[same EMAIL_1234 ", "![](", "1 A ", "é", "a@b.test ", "\\"} {
+	for _, unit := range []string{"sk-", "eyJ-", "eyJ.", "@", "a@", "0 ", "+1 ", "1.", "::", "a:", "GB82 ", "[", "{\"a\":", "-----BEGIN PRIVATE KEY ", "EMAIL_", "EMAIL_1234 ", "[[sort", "[[sort a]]\n", "[[sort a]]\n\n", "[[same EMAIL_1234 ", "![](", "<", "1 A ", "é", "a@b.test ", "\\"} {
 		t.Run(unit, func(t *testing.T) {
 			t.Parallel()
 			text := strings.Repeat(unit, 1<<18/len(unit))

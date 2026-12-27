@@ -58,9 +58,10 @@ type slot struct {
 	n *node
 	// doc, when set, records how the string's positions changed.
 	doc *offsets
-	// answer means the model wrote it, and signed that it is reasoning with
-	// a signature.
-	answer, signed bool
+	// answer means the model wrote it.
+	answer bool
+	// signature is that of the block of reasoning it is in, if any.
+	signature string
 	// encode, when set, encodes the text of a file that n holds.
 	encode func(text string) string
 	text   string
@@ -118,7 +119,7 @@ func (w *walker) walk(n *node, key string, parent *node) {
 		if n.text("type") == "document" {
 			w.docs = append(w.docs, nil)
 		}
-		request := parent == nil && (n.get("messages") != nil || n.get("input") != nil)
+		request := parent == nil && (isRequest(n))
 		for i, k := range n.keys {
 			if !request || !settings[k.str] {
 				w.member(n, k.str, n.vals[i])
@@ -131,8 +132,8 @@ func (w *walker) walk(n *node, key string, parent *node) {
 		if n.text("role") == "assistant" {
 			w.from(start, func(sl *slot) { sl.answer = true })
 		}
-		if n.text("signature") != "" {
-			w.from(start, func(sl *slot) { sl.signed = true })
+		if signature := n.text("signature"); signature != "" {
+			w.from(start, func(sl *slot) { sl.signature = signature })
 		}
 	case '[':
 		for _, v := range n.vals {
@@ -273,8 +274,8 @@ func (w *walker) redact(ctx context.Context, roots ...*node) error {
 			if out := s.replace(sl.n.raw); out != sl.n.raw {
 				*sl.n = *stringNode(out)
 			}
-		case sl.signed:
-			sl.n.setStr(s.replayed(sl.n.str))
+		case sl.signature != "":
+			sl.n.setStr(s.replayed(signedText{sl.signature, sl.n.str}))
 		case sl.encode != nil:
 			if out := s.replaceAny(sl.text, false); out != sl.text {
 				sl.n.setStr(sl.encode(out))
@@ -292,14 +293,14 @@ func (w *walker) redact(ctx context.Context, roots ...*node) error {
 
 // replayed returns what the model wrote for a restored text it signed.
 // dropStale has removed the ones that can't be sent.
-func (s *Session) replayed(text string) string {
+func (s *Session) replayed(t signedText) string {
 	s.mu.Lock()
-	raw, ok := s.replay[text]
+	raw, ok := s.replay[t]
 	s.mu.Unlock()
 	if ok {
-		text = raw
+		t.text = raw
 	}
-	return s.replaceAny(text, true)
+	return s.replaceAny(t.text, true)
 }
 
 // learnNode learns a string, or a number such as {"phone": 4155550123}, for
@@ -512,13 +513,15 @@ type exchange struct {
 	texts map[string]*channel
 	// reply is where the text of a streamed reply stands, over all its blocks.
 	reply addressScan
+	// signatures has the signature of each block of a stream.
+	signatures map[string]string
 	// repeated has the texts of an event that the stream has sent already.
 	repeated map[*node]*channel
 	ctx      context.Context
 }
 
 func (s *Session) exchange(ctx context.Context) *exchange {
-	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, ctx: ctx}
+	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, signatures: map[string]string{}, ctx: ctx}
 }
 
 func (x *exchange) restorer(m mode, a ToolAction) *restorer {
@@ -583,15 +586,11 @@ func (r *restorer) whole(text string) (string, position) {
 }
 
 // remember keeps what the model wrote for a text it signs.
-func (s *Session) remember(restored, raw string) {
-	if restored == raw {
+func (s *Session) remember(restored signedText, raw string) {
+	if restored.text == raw || restored.signature == "" {
 		return
 	}
 	s.mu.Lock()
-	if old, ok := s.replay[restored]; ok && old != raw {
-		// Two ways to write one text: a signature fits only one of them.
-		raw = unclear
-	}
 	s.replay[restored] = raw
 	s.mu.Unlock()
 }
@@ -630,7 +629,7 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 					in = scan
 				}
 				out, _ := x.whole(v.str, modeText, RestoreArgs, in)
-				x.s.remember(out, v.str)
+				x.s.remember(signedText{n.text("signature"), out}, v.str)
 				v.setStr(out)
 			case v.kind == '"' && (k.str == "text" || k.str == "content"):
 				if c := x.repeated[v]; c != nil {

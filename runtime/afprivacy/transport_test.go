@@ -497,6 +497,39 @@ func TestAnAddressOverTwoBlocks(t *testing.T) {
 			t.Errorf("%s: got %q, want %q", name, got, c.want)
 		}
 	}
+	// A text can start in the event that announces it.
+	for name, reply := range map[string]func(tok string) []string{
+		"messages": func(tok string) []string {
+			return []string{`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":` + q(open) + `}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":` + q(tok+`">`) + `}}`, `{"type":"content_block_stop","index":0}`}
+		},
+		"messages, next block": func(tok string) []string {
+			return []string{`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":` + q(open) + `}}`, `{"type":"content_block_stop","index":0}`,
+				`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":` + q(tok+`">`) + `}}`, `{"type":"content_block_stop","index":1}`}
+		},
+		"responses, part": func(tok string) []string {
+			return []string{`{"type":"response.content_part.added","item_id":"m","output_index":0,"content_index":0,"part":{"type":"output_text","text":` + q(open) + `}}`, part("delta", "m", 0, tok), part("done", "m", 0, open+tok)}
+		},
+		"responses, item and part": func(tok string) []string {
+			return []string{`{"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message","content":[{"type":"output_text","text":` + q(open) + `}]}}`,
+				`{"type":"response.content_part.added","item_id":"m","output_index":0,"content_index":0,"part":{"type":"output_text","text":` + q(open) + `}}`, part("delta", "m", 0, tok), part("done", "m", 0, open+tok), item(open + tok)}
+		},
+	} {
+		srv, _ := provider(t, reply)
+		out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
+		if err != nil || strings.Contains(out, "maria") || token.MatchString(out) || !strings.Contains(out, "private") {
+			t.Errorf("%s: %v %s", name, err, out)
+		}
+	}
+	// A code over the start and the first piece comes back whole.
+	split, _ := provider(t, func(tok string) []string {
+		return []string{`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":` + q("Hi "+tok[:8]) + `}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":` + q(tok[8:]) + `}}`, `{"type":"content_block_stop","index":0}`, `{"type":"message_stop"}`}
+	})
+	whole, err := post(t, session(t), split.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
+	if err != nil || !strings.Contains(whole, `"text":"Hi "`) || !strings.Contains(whole, `"text":"`+value+`"`) || strings.Contains(whole, "Email") {
+		t.Errorf("%v %s", err, whole)
+	}
 	// Separate answers and reasoning don't hide each other's values.
 	srv, _ := provider(t, func(tok string) []string {
 		return []string{`{"choices":[{"index":0,"message":{"content":` + q(open) + `}},{"index":1,"message":{"content":` + q(tok) + `}}],` +
@@ -505,6 +538,19 @@ func TestAnAddressOverTwoBlocks(t *testing.T) {
 	out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
 	if err != nil || strings.Count(out, "maria") != 2 {
 		t.Errorf("%v %s", err, out)
+	}
+}
+
+func TestStoredPrompts(t *testing.T) {
+	srv, bodies := provider(t, func(string) []string { return []string{`{}`} })
+	if _, err := post(t, session(t), srv.URL+"/v1/responses", `{"model":"m","prompt":{"id":"p","variables":{"who":"`+value+`"}}}`); err != nil {
+		t.Fatal(err)
+	}
+	if sent := (*bodies)[0]; !token.MatchString(sent) || !strings.Contains(sent, `"id":"p"`) || !strings.Contains(sent, "instructions") {
+		t.Error(sent)
+	}
+	if _, err := post(t, session(t), srv.URL+"/v1/completions", `{"model":"m","prompt":"`+value+`"}`); !errors.Is(err, afprivacy.ErrUnsupported) {
+		t.Error(err)
 	}
 }
 

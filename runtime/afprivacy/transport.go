@@ -3,6 +3,7 @@ package afprivacy
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -88,7 +89,7 @@ func (f roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { ret
 // body redacts a request body.
 func (x *exchange) body(ctx context.Context, path string, body []byte) ([]byte, error) {
 	root, err := parseJSON(string(body))
-	if err != nil || root.kind != '{' || root.get("messages") == nil && root.get("input") == nil {
+	if err != nil || root.kind != '{' || !isRequest(root) {
 		return nil, ErrUnsupported
 	}
 	x.jsonText = structured(root)
@@ -102,6 +103,14 @@ func (x *exchange) body(ctx context.Context, path string, body []byte) ([]byte, 
 		addNote(root, path)
 	}
 	return []byte(root.String()), nil
+}
+
+// isRequest reports a request of a known format. The text of a Responses
+// request can be a stored prompt with its variables. A prompt that is a string
+// belongs to an older format.
+func isRequest(root *node) bool {
+	prompt := root.get("prompt")
+	return root.get("messages") != nil || root.get("input") != nil || prompt != nil && prompt.kind == '{'
 }
 
 func structured(root *node) bool {
@@ -156,9 +165,10 @@ func addNote(root *node, path string) {
 type channel struct {
 	*restorer
 	id, scope, event string
-	// signed means a signature may follow the text.
-	signed   bool
-	raw, out strings.Builder
+	// signature, when set, returns the signature of the text's block, which
+	// comes after it. A text that was cut off has none.
+	signature func() string
+	raw, out  strings.Builder
 	// tail makes the event that carries text held back at the end.
 	tail func(text string) *node
 }
@@ -173,8 +183,8 @@ func (c *channel) add(text string) string {
 func (c *channel) close() string {
 	rest := c.flush()
 	c.out.WriteString(rest)
-	if c.signed {
-		c.s.remember(c.out.String(), c.raw.String())
+	if c.signature != nil {
+		c.s.remember(signedText{c.signature(), c.out.String()}, c.raw.String())
 	}
 	return rest
 }
@@ -185,7 +195,10 @@ type piece struct {
 	id, scope string
 	mode      mode
 	tool      string
-	signed    bool
+	// signed is the block in exchange.signatures that the text is in.
+	signed string
+	// event is the name of the event that tail makes, if it isn't this one's.
+	event string
 	// reply means text of the reply, which may come in more than one block.
 	reply bool
 	tail  func(string) *node
@@ -336,22 +349,16 @@ func (x *exchange) repeats(n *node) {
 	switch n.text("type") {
 	case text + ".done":
 		add(n, responsesID(n, text))
-	case "response.content_part.done":
+	case "response.content_part.added", "response.content_part.done":
 		add(n.get("part"), responsesID(n, text))
-	case "response.output_item.done":
+	case "response.output_item.added", "response.output_item.done":
 		item := n.get("item")
 		content := item.get("content")
 		if content == nil {
 			return
 		}
 		for i, part := range content.vals {
-			at := &node{kind: '{'}
-			at.put("item_id", stringNode(item.text("id")))
-			if v := n.get("output_index"); v != nil {
-				at.put("output_index", v)
-			}
-			at.put("content_index", &node{raw: strconv.Itoa(i)})
-			add(part, responsesID(at, text))
+			add(part, responsesID(contentPlace(n, i), text))
 		}
 	}
 }
@@ -368,7 +375,10 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 	for _, p := range pieces {
 		c := x.texts[p.id]
 		if c == nil {
-			c = &channel{restorer: x.restorer(p.mode, x.s.action(p.tool)), id: p.id, scope: p.scope, signed: p.signed}
+			c = &channel{restorer: x.restorer(p.mode, x.s.action(p.tool)), id: p.id, scope: p.scope}
+			if p.signed != "" {
+				c.signature = func() string { return x.signatures[p.signed] }
+			}
 			if p.reply {
 				c.image = &x.reply
 			}
@@ -380,7 +390,7 @@ func (x *exchange) event(name string, n *node) []namedEvent {
 		if p.tool != "" {
 			c.action = x.s.action(p.tool)
 		}
-		c.tail, c.event = p.tail, name
+		c.tail, c.event = p.tail, cmp.Or(p.event, name)
 		p.n.setStr(c.add(p.n.str))
 		if ends(p.scope) {
 			p.n.setStr(p.n.str + c.close())
@@ -448,46 +458,34 @@ func scopeIs(id string) func(string) bool {
 // pieces finds the partial texts in an event, and which scopes' texts it
 // ends. Texts can take turns, and other events can come between the pieces of
 // one, so only an event that says so ends a text.
-func (x *exchange) pieces(n *node) ([]piece, func(scope string) bool) {
+func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool) {
 	if choices := n.get("choices"); choices != nil {
 		return x.chatPieces(n, choices)
 	}
 	typ := n.text("type")
 	switch {
 	case typ == "content_block_start":
-		x.tools[index(n)] = n.get("content_block").text("name")
+		block := n.get("content_block")
+		x.tools[index(n)] = block.text("name")
+		return x.blockPieces(n, block), noScope
 	case typ == "content_block_stop":
 		return nil, scopeIs(index(n))
 	case typ == "message_delta", typ == "message_stop", typ == "error",
 		typ == "response.completed", typ == "response.incomplete", typ == "response.failed":
 		return nil, allScopes
 	case typ == "content_block_delta":
-		d := n.get("delta")
-		for _, k := range []string{"text", "thinking", "partial_json"} {
-			v := d.get(k)
-			if v == nil || v.kind != '"' {
-				continue
-			}
-			p := piece{n: v, id: index(n) + "." + k, scope: index(n), mode: modeText}
-			switch k {
-			case "text":
-				p.mode, p.reply = x.textMode(), true
-			case "thinking":
-				p.signed = true
-			case "partial_json":
-				p.mode, p.tool = modeArgs, x.tools[index(n)]
-			}
-			base := n.clone()
-			p.tail = func(rest string) *node {
-				e := base.clone()
-				e.get("delta").put(k, stringNode(rest))
-				return e
-			}
-			return []piece{p}, noScope
-		}
+		return x.blockPieces(n, n.get("delta")), noScope
+	case typ == "response.content_part.added":
+		return x.partPieces(n, n.get("part"), n), noScope
 	case typ == "response.output_item.added":
 		if item := n.get("item"); item != nil {
 			x.tools[item.text("id")] = item.text("name")
+			if content := item.get("content"); content != nil && content.kind == '[' {
+				for i, part := range content.vals {
+					out = append(out, x.partPieces(n, part, contentPlace(n, i))...)
+				}
+			}
+			return out, noScope
 		}
 	case typ == "response.output_item.done":
 		at := &node{kind: '{'}
@@ -520,6 +518,80 @@ func (x *exchange) pieces(n *node) ([]piece, func(scope string) bool) {
 		return []piece{p}, noScope
 	}
 	return nil, noScope
+}
+
+// blockPieces finds the partial texts in from: a delta of a content block in the
+// Messages API, or the start of a block, which can hold text already.
+func (x *exchange) blockPieces(n, from *node) (out []piece) {
+	at := index(n)
+	if v := from.text("signature"); v != "" {
+		x.signatures[at] = v
+	}
+	for _, k := range []string{"text", "thinking", "partial_json"} {
+		v := from.get(k)
+		if v == nil || v.kind != '"' || v.str == "" {
+			continue
+		}
+		p := piece{n: v, id: at + "." + k, scope: at, mode: modeText, event: "content_block_delta"}
+		typ := k + "_delta"
+		switch k {
+		case "text":
+			p.mode, p.reply = x.textMode(), true
+		case "thinking":
+			p.signed = at
+		case "partial_json":
+			p.mode, p.tool, typ = modeArgs, x.tools[at], "input_json_delta"
+		}
+		p.tail = func(rest string) *node {
+			e, d := &node{kind: '{'}, &node{kind: '{'}
+			d.put("type", stringNode(typ))
+			d.put(k, stringNode(rest))
+			e.put("type", stringNode("content_block_delta"))
+			e.put("index", &node{raw: at})
+			e.put("delta", d)
+			return e
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// partPieces finds the text that a part of an item in the Responses API starts
+// with, which is at place.
+func (x *exchange) partPieces(n, part, place *node) []piece {
+	v := part.get("text")
+	if part.text("type") != "output_text" || v == nil || v.kind != '"' || v.str == "" {
+		return nil
+	}
+	const text = "response.output_text"
+	if x.texts[responsesID(place, text)] != nil {
+		// The item and then its part can both say what it starts with.
+		return nil
+	}
+	p := piece{n: v, id: responsesID(place, text), scope: responsesScope(place), mode: x.textMode(), reply: true, event: text + ".delta"}
+	p.tail = func(rest string) *node {
+		e := &node{kind: '{'}
+		e.put("type", stringNode(text+".delta"))
+		for _, k := range []string{"item_id", "output_index", "content_index"} {
+			if v := place.get(k); v != nil {
+				e.put(k, v.clone())
+			}
+		}
+		e.put("delta", stringNode(rest))
+		return e
+	}
+	return []piece{p}
+}
+
+// contentPlace is the place of the i-th part of the item in event n.
+func contentPlace(n *node, i int) *node {
+	at := &node{kind: '{'}
+	at.put("item_id", stringNode(n.get("item").text("id")))
+	if v := n.get("output_index"); v != nil {
+		at.put("output_index", v)
+	}
+	at.put("content_index", &node{raw: strconv.Itoa(i)})
+	return at
 }
 
 func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) bool) {
@@ -569,9 +641,12 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 				if r.get("index") == nil {
 					at = fmt.Sprint(i)
 				}
+				if v := r.text("signature"); v != "" {
+					x.signatures[scope+".details."+at] = v
+				}
 				for _, k := range []string{"text", "summary"} {
 					base := r.clone()
-					add(piece{n: r.get(k), id: "details." + at + "." + k, mode: modeText, signed: true, tail: tail(func(d *node, rest string) {
+					add(piece{n: r.get(k), id: "details." + at + "." + k, mode: modeText, signed: scope + ".details." + at, tail: tail(func(d *node, rest string) {
 						item := base.clone()
 						item.put(k, stringNode(rest))
 						d.put("reasoning_details", &node{kind: '[', vals: []*node{item}})

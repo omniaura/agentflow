@@ -1,6 +1,9 @@
 package afprivacy
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // addressScan follows the text of an answer to know where a value must not
 // go: into an address that a client may load by itself, which would send the
@@ -189,7 +192,7 @@ func (h *htmlScan) inside() bool {
 
 // autolink reports the inside of <...> that is an address and not a tag.
 func autolink(s string) bool {
-	if strings.ContainsAny(s, "<\"'`\\&") {
+	if strings.ContainsAny(s, "<\"'`\\&") || strings.ContainsFunc(s, unicode.IsSpace) {
 		return false
 	}
 	s = strings.TrimPrefix(s, "mailto:")

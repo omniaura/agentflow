@@ -110,7 +110,7 @@ func (r *restorer) position(pos int, end bool) int {
 }
 
 func (s *Session) restorer(m mode, a ToolAction) *restorer {
-	r := &restorer{s: s, mode: m, action: a, image: &addressScan{}, ctx: context.Background()}
+	r := &restorer{s: s, mode: m, action: a, image: &addressScan{}, escape: jsonEscapes{strings: true}, ctx: context.Background()}
 	r.blocks = blocks{s: s, args: m.args(), refuse: r.inAddress}
 	return r
 }
@@ -415,6 +415,13 @@ func (r *restorer) resolve(kind Kind, value string, known bool) string {
 	}
 	masked := "[private " + noun(kind) + "]"
 	switch {
+	case !r.mode.args() && r.image.inside():
+		// A client loads images without asking, so a value in an image's
+		// address would be sent to whoever wrote that address. No web
+		// address gets one: what counts as an image differs by client. First,
+		// as whether a code fits here can depend on its value.
+		s.stats.Withheld++
+		return "private"
 	case !known:
 		s.stats.Unknown++
 		if r.mode.args() {
@@ -427,12 +434,6 @@ func (r *restorer) resolve(kind Kind, value string, known bool) string {
 	case r.mode.args() && r.action == RefuseArgs:
 		s.stats.Withheld++
 		return withheldPrefix + noun(kind) + "]"
-	case !r.mode.args() && r.image.inside():
-		// A client loads images without asking, so a value in an image's
-		// address would be sent to whoever wrote that address. No web
-		// address gets one: what counts as an image differs by client.
-		s.stats.Withheld++
-		return "private"
 	}
 	s.stats.Restored++
 	if r.mode == modeText || r.mode == modeValue {
@@ -502,7 +503,7 @@ func (r *restorer) show(b *strings.Builder, s, after string, track bool) {
 					r.remember(" ")
 				}
 			case '<':
-				if tag, _ := startsTag(r.plain(s[i:] + after[:min(len(after), 6*maxTag)])); tag {
+				if tag, _ := startsTag(r.plain(s[i:min(len(s), i+12*maxTag)] + after[:min(len(after), 12*maxTag)])); tag {
 					pass(i + n)
 					b.WriteByte(' ')
 					if track {
@@ -538,18 +539,26 @@ func (r *restorer) plain(text string) string {
 }
 
 // jsonEscapes decodes JSON string escapes in text that arrives in pieces.
-type jsonEscapes struct{ held string }
+type jsonEscapes struct {
+	held string
+	// strings puts a space after the quotes around strings, as a web address
+	// ends there.
+	strings bool
+}
 
 func (j *jsonEscapes) decode(text string) string {
 	text = j.held + text
 	j.held = ""
-	if strings.IndexByte(text, '\\') < 0 {
+	if strings.IndexByte(text, '\\') < 0 && (!j.strings || strings.IndexByte(text, '"') < 0) {
 		return text
 	}
 	var b strings.Builder
 	for i := 0; i < len(text); i++ {
 		if text[i] != '\\' {
 			b.WriteByte(text[i])
+			if text[i] == '"' && j.strings {
+				b.WriteByte(' ')
+			}
 			continue
 		}
 		n := 2
