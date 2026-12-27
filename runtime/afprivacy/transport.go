@@ -311,6 +311,7 @@ func (x *exchange) closeOpen(pick func(*channel) bool) []namedEvent {
 // reply isn't one of these: its texts come in order.
 func (x *exchange) repeats(n *node) {
 	x.repeated = map[*node]*channel{}
+	const text = "response.output_text"
 	add := func(part *node, id string) {
 		t := part.get("text")
 		if typ := part.text("type"); t == nil || t.kind != '"' || typ != "output_text" && typ != "response.output_text.done" {
@@ -318,7 +319,7 @@ func (x *exchange) repeats(n *node) {
 		}
 		c := x.texts[id]
 		if c == nil {
-			c = &channel{restorer: x.restorer(x.textMode(), RestoreArgs)}
+			c = &channel{restorer: x.restorer(x.textMode(), RestoreArgs), id: id, scope: strings.TrimPrefix(id, text+"/")}
 			c.image = &x.reply
 			c.add(t.str)
 			c.close()
@@ -326,13 +327,12 @@ func (x *exchange) repeats(n *node) {
 		} else if c.raw.String() != t.str {
 			// It isn't clear what this is, so it gets no values.
 			c = &channel{restorer: x.restorer(x.textMode(), RestoreArgs)}
-			c.image.html.state = htmlOver
+			c.image.html.state, c.image.valued, c.image.images = htmlOver, true, true
 			c.add(t.str)
 			c.close()
 		}
 		x.repeated[t] = c
 	}
-	const text = "response.output_text"
 	switch n.text("type") {
 	case text + ".done":
 		add(n, responsesID(n, text))
@@ -497,7 +497,7 @@ func (x *exchange) pieces(n *node) ([]piece, func(scope string) bool) {
 		}
 		item := strings.TrimSuffix(responsesScope(at), "0")
 		return nil, func(scope string) bool { return strings.HasPrefix(scope, item) }
-	case strings.HasSuffix(typ, ".done") && n.text("item_id") != "":
+	case strings.HasSuffix(typ, ".done") && (n.text("item_id") != "" || n.get("output_index") != nil):
 		return nil, scopeIs(responsesScope(n))
 	case strings.HasSuffix(typ, ".delta") && n.get("delta") != nil && n.get("delta").kind == '"' && !strings.Contains(typ, "audio.delta"):
 		prefix := strings.TrimSuffix(typ, ".delta")

@@ -3,6 +3,7 @@ package afprivacy
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -101,11 +102,16 @@ type restorer struct {
 }
 
 // position maps a position in the model's text to the restored one.
-func (r *restorer) position(pos int, end bool) int { return r.off.at(r.pre.at(pos, end), end) }
+func (r *restorer) position(pos int, end bool) int {
+	if r.held != "" {
+		r = r.ahead()
+	}
+	return r.off.at(r.pre.at(pos, end), end)
+}
 
 func (s *Session) restorer(m mode, a ToolAction) *restorer {
 	r := &restorer{s: s, mode: m, action: a, image: &addressScan{}, ctx: context.Background()}
-	r.blocks = blocks{s: s, args: m.args(), refuse: r.refuses}
+	r.blocks = blocks{s: s, args: m.args(), refuse: r.inAddress}
 	return r
 }
 
@@ -140,14 +146,15 @@ func (r *restorer) pushBlocks(text string, final bool) string {
 	return b.String()
 }
 
-// refuses reports whether a block with body can't work here: in an address, or
-// where it could end a code span with an image in it.
-func (r *restorer) refuses(body string) bool {
+// inAddress reports whether a block that comes now would be in an address.
+func (r *restorer) inAddress() bool { return r.ahead().image.inside() }
+
+// ahead is a copy of r that has shown the text it held back.
+func (r *restorer) ahead() *restorer {
 	c, image := *r, *r.image
-	c.probe, c.image = true, &image
-	c.off = nil
+	c.probe, c.image, c.off = true, &image, slices.Clip(r.off)
 	c.run(true)
-	return c.image.inside() || c.image.images && strings.Contains(body, "`")
+	return &c
 }
 
 // plainEscapes writes letters, digits and "_" that are JSON escapes as
@@ -471,6 +478,14 @@ func (r *restorer) show(b *strings.Builder, s, after string, track bool) {
 		last = end
 	}
 	if !r.mode.args() && r.image.valued {
+		if s != "" && byte(r.image.last) == '<' && letter(r.char(s)) && (track || !autolink(s)) {
+			// The "<" came from another block or a value, or a value follows it.
+			b.WriteByte(' ')
+			if track {
+				r.off.replace("", " ")
+			}
+			r.remember(" ")
+		}
 		for i := 0; i < len(s); {
 			c, n := r.char(s[i:]), 1
 			if r.mode == modeJSON {

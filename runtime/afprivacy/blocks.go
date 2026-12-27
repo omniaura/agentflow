@@ -49,9 +49,8 @@ type blocks struct {
 	held string
 	// args means a tool's arguments, where blocks are refused.
 	args bool
-	// refuse reports whether a block with body can't work after the text
-	// written so far.
-	refuse func(body string) bool
+	// refuse reports whether a block can't work after the text written so far.
+	refuse func() bool
 	// done counts the blocks worked out.
 	done int
 	// noEnd is how much of held is known to hold no block's end.
@@ -115,7 +114,7 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 		}
 		return 1, "[", false
 	}
-	refused := b.done >= maxBlocks || b.refuse("")
+	refused := b.done >= maxBlocks || b.refuse()
 	switch {
 	case m[1] != "sort" && refused:
 		return len(m[0]), "unknown", false
@@ -154,7 +153,7 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 		}
 		read = len(m[0]) + end
 	}
-	if refused || b.refuse(body[:end]) {
+	if refused {
 		// The lines as the model wrote them, in its order.
 		return read, strings.Trim(body[:end], "\n"), false
 	}
