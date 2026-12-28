@@ -1775,6 +1775,7 @@ func FuzzModelOutput(f *testing.F) {
 	f.Add("[[sort last]]\nPHONE_11111111111111111111", "[[end]]TEXT_1", uint8(1))
 	f.Add("[[same ", "]] [[count a: ", uint8(3))
 	f.Add("//", "_0000", uint8(2))
+	f.Add("s<1ee\xdbEMAIL_", "3477", uint8(2))
 	leak := regexp.MustCompile(`(?i)(EMAIL|PHONE|CARD|SSN|IBAN|IPADDR|ADDRESS|SECRET|ACCOUNT|PERSON|PRIVATE|TEXT)\\{0,2}_\d{4}`)
 	f.Fuzz(func(t *testing.T, a, b string, step uint8) {
 		s := newSession(t)
@@ -1791,7 +1792,7 @@ func FuzzModelOutput(f *testing.F) {
 		shown := out.String()
 		if s.Stats().Withheld > 0 {
 			// "private" stands for a value left out, whatever follows it.
-			shown = strings.ReplaceAll(shown, "private", "")
+			shown = strings.ReplaceAll(shown, "private", " ")
 		}
 		if leak.MatchString(shown) {
 			t.Fatalf("%q shows %q", text, out.String())
