@@ -153,13 +153,17 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 		}
 		read = len(m[0]) + end
 	}
-	if refused {
+	if refused || addressed.MatchString(body[:end]) {
+		// Which address comes first could tell something about the values.
 		// The lines as the model wrote them, in its order.
 		return read, strings.Trim(body[:end], "\n"), false
 	}
 	b.done++
 	return read, b.s.sorted(m[2], body[:end]), false
 }
+
+// addressed finds what a client may make a link of.
+var addressed = regexp.MustCompile(`(?i)[a-z]:[/\\\\]|www\.|[/\\\\]{2}|\]\s*[(\[:]|&[a-z#]`)
 
 // comparable reports the kinds that blocks may read.
 func (e entry) comparable() bool {

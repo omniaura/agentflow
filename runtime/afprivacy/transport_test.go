@@ -964,20 +964,18 @@ func TestToolNamesInPieces(t *testing.T) {
 		order  bool
 		shown  bool
 	}{
-		"whole":     {events: func(tok string) []string { return []string{call("send_email", ""), call("", tok)} }},
-		"in pieces": {events: func(tok string) []string { return []string{call("send_", ""), call("email", ""), call("", tok)} }},
-		"between":   {events: func(tok string) []string { return []string{call("send_", tok+" "), call("email", tok)} }, order: true, shown: true},
-		"repeated":  {events: func(tok string) []string { return []string{call("find", tok[:5]), call("find", tok[5:])} }, shown: true},
-		"twice":     {events: func(tok string) []string { return []string{call("bye", ""), call("bye", ""), call("", tok)} }, order: true},
-		"three times": {events: func(tok string) []string {
-			return []string{call("hi", ""), call("hi", ""), call("hi", ""), call("", tok)}
-		}, order: true},
-		"later again":     {events: func(tok string) []string { return []string{call("hi", tok), call("hi", ""), call("hi", tok)} }, order: true},
+		"whole":           {events: func(tok string) []string { return []string{call("send_email", ""), call("", tok)} }},
+		"in pieces":       {events: func(tok string) []string { return []string{call("send_", ""), call("email", ""), call("", tok)} }},
+		"between":         {events: func(tok string) []string { return []string{call("send_", tok+" "), call("email", tok)} }, order: true, shown: true},
+		"repeated":        {events: func(tok string) []string { return []string{call("find", tok[:5]), call("find", tok[5:])} }, shown: true},
+		"twice":           {events: func(tok string) []string { return []string{call("bye", ""), call("bye", ""), call("", tok)} }, shown: true},
+		"refused, twice":  {events: func(tok string) []string { return []string{call("send_email", ""), call("send_email", tok)} }},
+		"other later":     {events: func(tok string) []string { return []string{call("bye", ""), call("bye", ""), call("_now", tok)} }},
 		"allowed, pieces": {events: func(tok string) []string { return []string{call("fi", ""), call("nd", tok)} }, shown: true},
 	} {
 		srv, _ := provider(t, func(tok string) []string { return append(c.events(tok), "[DONE]") })
 		s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Tool: func(name string) afprivacy.ToolAction {
-			if name == "send_email" || name == "byebye" || name == "hihihi" {
+			if name == "send_email" || name == "bye_now" {
 				return afprivacy.RefuseArgs
 			}
 			return afprivacy.RestoreArgs
@@ -986,6 +984,9 @@ func TestToolNamesInPieces(t *testing.T) {
 			t.Fatal(err)
 		}
 		out, err := post(t, s, srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
+		if strings.Count(out, `"name":"bye"`) > 1 {
+			t.Errorf("%s: the name came twice\n%s", name, out)
+		}
 		if errors.Is(err, afprivacy.ErrOrder) != c.order || strings.Contains(out, value) != c.shown || token.MatchString(out) {
 			t.Errorf("%s: %v\n%s", name, err, out)
 		}

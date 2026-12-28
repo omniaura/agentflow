@@ -197,10 +197,12 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 			if c := calls[i]; name != "" && name != c.name {
 				// What the tool may get depends on its whole name. This is the
 				// next piece of it, or all of it so far.
+				joined := c.name + name
 				if strings.HasPrefix(name, c.name) {
-					c.name = ""
+					c.name = name
+				} else {
+					c.name = joined
 				}
-				c.name += name
 				if c.action = x.s.action(c.name); c.begun {
 					c.action = RefuseArgs
 				}

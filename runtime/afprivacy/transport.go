@@ -709,7 +709,7 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 	case typ == "response.output_item.added":
 		if item := n.get("item"); item != nil {
 			id, name := item.text("id"), item.text("name")
-			if was, ok := x.tools[id]; ok && id != "" && was != name {
+			if was := x.tools[id]; was != "" && name != "" && was != name {
 				return nil, nil, ErrOrder
 			}
 			x.tools[id] = name
@@ -940,17 +940,15 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 				// A name may come in pieces, or again. It says what the tool may
 				// get, so it can't change once the arguments have begun.
 				if name, was := fn.text("name"), x.tools[id]; name != "" {
-					// The same again is a repeat, or the next piece as clients
-					// read it. Both names must allow the same. None is this long.
-					if len(x.joined[id]) < 1024 {
-						x.joined[id] += name
-					}
-					again := name == was
-					if !again {
-						x.tools[id] += name
-					}
-					if x.begun[id] && !again || x.s.action(x.tools[id]) != x.s.action(x.joined[id]) {
+					switch {
+					case name == was:
+						// Some gateways repeat it. Clients may add it up, so they
+						// get it once, and read the same name as here.
+						fn.remove("name")
+					case x.begun[id]:
 						return nil, nil, ErrOrder
+					default:
+						x.tools[id] += name
 					}
 				}
 				x.begun[id] = x.begun[id] || fn.text("arguments") != ""
