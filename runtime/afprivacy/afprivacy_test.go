@@ -1126,8 +1126,9 @@ func FuzzRoundTrip(f *testing.F) {
 		if back := show(s, out); back != text {
 			t.Fatalf("%q came back as %q through %q", text, back, out)
 		}
-		// Said again by the model, it is sent as it is.
-		if again := s.replaceAny(out, true); again != out {
+		// Said again by the model, it means the same. More of it may be hidden:
+		// what follows a placeholder counts as a word of its own there.
+		if again := s.replaceAny(out, true); again != out && show(s, again) != text {
 			t.Fatalf("%q was sent as %q", out, again)
 		}
 		// However a tool's arguments are cut up, they are the same.
