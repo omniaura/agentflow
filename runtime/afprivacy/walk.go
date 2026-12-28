@@ -310,19 +310,38 @@ func (s *Session) learnNode(ctx context.Context, n *node, answer bool) error {
 // learnLabelled learns the string at a key, which may be the label of its
 // value: {"password": "..."}.
 func (s *Session) learnLabelled(ctx context.Context, label, text string, depth int, answer bool) error {
-	if n := embedded(text); label != "" && n != nil && n.kind == '"' && depth < maxDepth {
-		return s.learnLabelled(ctx, label, n.str, depth+1, answer)
-	} else if label != "" && len(text) <= 128 && n == nil {
-		return s.learn(ctx, spaced(label)+": "+text, answer)
+	if label != "" && len(text) <= 128 && embedded(text) == nil {
+		if err := s.learn(ctx, spaced(label)+": "+text, answer); err != nil {
+			return err
+		}
+		if n := quoted(text); n != nil && depth < maxDepth {
+			return s.learnLabelled(ctx, label, n.str, depth+1, answer)
+		}
+		return nil
 	}
 	return s.learnDeep(ctx, text, depth, answer)
+}
+
+// quoted parses text that is a JSON string with escapes. It may as well be
+// something else in quotes, such as "C:\temp", so it is searched both ways: as it
+// is written, and as what it stands for.
+func quoted(text string) *node {
+	t := strings.Trim(text, " \t\r\n")
+	if len(t) < 2 || t[0] != '"' || strings.IndexByte(t, '\\') < 0 {
+		return nil
+	}
+	n, err := parseJSON(text)
+	if err != nil {
+		return nil
+	}
+	return n
 }
 
 // embedded parses text that is JSON itself, such as most tool results and
 // all tool arguments: its values may be escaped.
 func embedded(text string) *node {
 	t := strings.TrimLeft(text, " \t\r\n")
-	if t == "" || t[0] != '{' && t[0] != '[' && t[0] != '"' {
+	if t == "" || t[0] != '{' && t[0] != '[' {
 		return nil
 	}
 	n, err := parseJSON(text)
@@ -382,7 +401,13 @@ func spaced(key string) string {
 func (s *Session) learnDeep(ctx context.Context, text string, depth int, answer bool) error {
 	n := embedded(text)
 	if n == nil || depth >= maxDepth {
-		return s.learn(ctx, text, answer)
+		if err := s.learn(ctx, text, answer); err != nil {
+			return err
+		}
+		if q := quoted(text); q != nil && depth < maxDepth {
+			return s.learnDeep(ctx, q.str, depth+1, answer)
+		}
+		return nil
 	}
 	return leaves(n, "", func(v *node) error {
 		if v.kind == 0 {
@@ -410,6 +435,11 @@ func (s *Session) replaceDeep(text string, answer bool, depth int) string {
 	n := embedded(text)
 	if n == nil || depth >= maxDepth {
 		out, _ := s.replaceIn(text, false, answer)
+		if q := quoted(out); q != nil && depth < maxDepth {
+			if r := s.replaceDeep(q.str, answer, depth+1); r != q.str {
+				out = out[:q.at] + `"` + escapeJSON(r) + `"` + out[q.at+len(q.raw):]
+			}
+		}
 		return out
 	}
 	return s.replaceLeaves(n, text, answer, depth)

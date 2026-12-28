@@ -303,12 +303,20 @@ func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
 	if err := s.learnDeep(ctx, text, 0, false); err != nil {
 		return "", err
 	}
-	out := s.replaceAny(text, false)
-	if embedded(text) != nil && embedded(out) == nil {
-		// All of it is one value.
-		out = `"` + out + `"`
+	inner := strings.Trim(text, " \t\r\n")
+	out := s.replaceAny(inner, false)
+	if out != inner && inner[0] != '-' && !digit(inner[0]) && json.Valid([]byte(inner)) && !json.Valid([]byte(out)) {
+		var str string
+		if json.Unmarshal([]byte(inner), &str) == nil {
+			// The value reached into the quotes or an escape.
+			if hidden := s.replaceAny(str, false); hidden != str {
+				out = hidden
+			}
+		}
+		out = `"` + escapeJSON(out) + `"`
 	}
-	return out, nil
+	at := strings.Index(text, inner)
+	return text[:at] + out + text[at+len(inner):], nil
 }
 
 // learn records the private values in text. In the model's own earlier words,
