@@ -983,6 +983,25 @@ func TestValueFoundAfterTheSignedCheck(t *testing.T) {
 	}
 }
 
+// Broken escapes, one after another, take no longer the more there are.
+func TestManyBrokenEscapesAreFast(t *testing.T) {
+	s := newSession(t)
+	for _, piece := range []string{`\u`, `\u0`, `\`, `\u003\`} {
+		r := s.restorer(modeJSON, RestoreArgs)
+		start := time.Now()
+		for range 100000 {
+			r.push(piece)
+			if len(r.half) > 6 {
+				t.Fatalf("%q: %d bytes held back", piece, len(r.half))
+			}
+		}
+		r.flush()
+		if d := time.Since(start); d > 10*time.Second {
+			t.Errorf("%q took %v", piece, d)
+		}
+	}
+}
+
 // Arguments that aren't quite JSON keep every byte: the host may repair them.
 func TestBrokenEscapesInArguments(t *testing.T) {
 	s := newSession(t)

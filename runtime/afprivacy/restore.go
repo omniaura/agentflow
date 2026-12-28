@@ -171,15 +171,20 @@ func (r *restorer) plainEscapes(text string) string {
 	last := 0
 	for i := 0; i < len(text); {
 		n := escapeLen(text[i:])
-		if n == 6 {
-			c, err := strconv.ParseUint(text[i+2:i+6], 16, 16)
-			if err != nil && r.mode == modeJSON {
-				// No escape, unless another text goes on with it.
-				b.WriteString(text[last:i])
-				r.pre.skip(text[last:i])
-				r.pre.replace(`\`, "")
-				last, n = i+1, 1
-			} else if err == nil && c < utf8.RuneSelf && (alnum(byte(c)) || c == '_') {
+		if n == 1 || text[i+1] != 'u' {
+			i += n
+			continue
+		}
+		digits := hexDigits(text[i+2:])
+		if digits < 4 && r.mode == modeJSON {
+			// No escape, and wholeEscapes holds back one that is cut off. The
+			// next text of the reply must not go on with it.
+			b.WriteString(text[last:i])
+			r.pre.skip(text[last:i])
+			r.pre.replace(`\\`, "")
+			last, n = i+1, 1
+		} else if digits == 4 {
+			if c, _ := strconv.ParseUint(text[i+2:i+6], 16, 16); c < utf8.RuneSelf && (alnum(byte(c)) || c == '_') {
 				b.WriteString(text[last:i])
 				r.pre.skip(text[last:i])
 				b.WriteByte(byte(c))
@@ -192,6 +197,15 @@ func (r *restorer) plainEscapes(text string) string {
 	b.WriteString(text[last:])
 	r.pre.skip(text[last:])
 	return b.String()
+}
+
+// hexDigits counts the hexadecimal digits that text starts with, up to 4.
+func hexDigits(text string) int {
+	n := 0
+	for n < min(4, len(text)) && strings.IndexByte("0123456789abcdefABCDEF", text[n]) >= 0 {
+		n++
+	}
+	return n
 }
 
 // escapeLen is the length of the JSON escape or the byte that text starts with.
@@ -213,9 +227,8 @@ func wholeEscapes(text string) int {
 		}
 		// An odd number of backslashes starts an escape.
 		n := len(text[:i+1]) - len(strings.TrimRight(text[:i+1], "\\"))
-		if n%2 == 1 && (i+1 == len(text) || text[i+1] == 'u' && i+6 > len(text)) {
-			// What is left can end in the same way.
-			return wholeEscapes(text[:i])
+		if n%2 == 1 && (i+1 == len(text) || text[i+1] == 'u' && i+2+hexDigits(text[i+2:]) == len(text) && i+6 > len(text)) {
+			return i
 		}
 	}
 	return len(text)
