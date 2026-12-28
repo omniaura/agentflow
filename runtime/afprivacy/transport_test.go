@@ -28,9 +28,13 @@ const value = "maria@mail.test"
 
 var token = regexp.MustCompile(`Email_\d{6}`)
 
+var declared = afprivacy.Destination{Name: "test", FieldsApart: true, NoPreviews: true}
+
+func restoreAll(string) afprivacy.ToolAction { return afprivacy.RestoreArgs }
+
 func session(t *testing.T) *afprivacy.Session {
 	t.Helper()
-	s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef")})
+	s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Destination: declared, Tool: restoreAll})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -846,7 +850,7 @@ func TestStoredPrompts(t *testing.T) {
 // A contact may be called like a provider: routing must not change.
 func TestSettingsStay(t *testing.T) {
 	srv, bodies := provider(t, func(string) []string { return []string{`{}`} })
-	s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), NoNote: true, Detectors: []afprivacy.Detector{afprivacy.KnownNames("Google Cloud", "Fireworks", "Hightower")}})
+	s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Destination: declared, Tool: restoreAll, NoNote: true, Detectors: []afprivacy.Detector{afprivacy.KnownNames("Google Cloud", "Fireworks", "Hightower")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -875,10 +879,10 @@ func TestEventsBetweenThePieces(t *testing.T) {
 				`{"type":"response.output_item.added","item":{"id":"z","type":"function_call","name":"t"}}`, d(tok[8:]), `{"type":"response.output_text.done","item_id":"m","text":` + q("Hi "+tok) + `}`}
 		},
 		"two calls": func(tok string) []string {
-			c := func(i int, s, fin string) string {
-				return fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"function":{"arguments":%s}}]},"finish_reason":%s}]}`, i, q(s), fin)
+			c := func(i int, name, s string) string {
+				return fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"function":{"name":%s,"arguments":%s}}]},"finish_reason":null}]}`, i, q(name), q(s))
 			}
-			return []string{c(0, `{"to":"`+tok[:8], "null"), c(1, `{}`, "null"), c(0, tok[8:]+`"}`, "null"), `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, "[DONE]"}
+			return []string{c(0, "send", `{"to":"`+tok[:8]), c(1, "list", `{}`), c(0, "", tok[8:]+`"}`), `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, "[DONE]"}
 		},
 	} {
 		srv, _ := provider(t, make)
@@ -897,7 +901,7 @@ func TestCustomToolsAndErrorsInStreams(t *testing.T) {
 			`{"type":"response.custom_tool_call_input.done","item_id":"c","input":` + q(tok+" "+tok+"_domain [[same "+tok+" "+tok+"]]") + `}`,
 			`{"type":"response.custom_tool_call_input.done","item_id":"other","input":` + q(tok) + `}`, `{"type":"error","error":{"message":` + q("near "+tok) + `}}`}
 	})
-	s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Tool: func(string) afprivacy.ToolAction { return afprivacy.RefuseArgs }})
+	s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Destination: declared, Tool: func(string) afprivacy.ToolAction { return afprivacy.RefuseArgs }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -974,7 +978,7 @@ func TestToolNamesInPieces(t *testing.T) {
 		"allowed, pieces": {events: func(tok string) []string { return []string{call("fi", ""), call("nd", tok)} }, shown: true},
 	} {
 		srv, _ := provider(t, func(tok string) []string { return append(c.events(tok), "[DONE]") })
-		s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Tool: func(name string) afprivacy.ToolAction {
+		s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Destination: declared, Tool: func(name string) afprivacy.ToolAction {
 			if name == "send_email" || name == "bye_now" {
 				return afprivacy.RefuseArgs
 			}

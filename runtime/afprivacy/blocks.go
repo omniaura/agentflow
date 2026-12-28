@@ -53,6 +53,8 @@ type blocks struct {
 	refuse func() bool
 	// refs reports whether a label in [...] can name an address by now.
 	refs func() bool
+	// apart reports whether a space or nothing comes before the block.
+	apart func() bool
 	// done counts the blocks worked out.
 	done int
 	// noEnd is how much of held is known to hold no block's end.
@@ -155,17 +157,29 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 		}
 		read = len(m[0]) + end
 	}
-	if refused || addressed.MatchString(body[:end]) || strings.IndexByte(body[:end], ']') >= 0 && b.refs() {
+	// What stands around the lines must not become a part of one of them.
+	if !final && read == len(text) {
+		return 0, "", true
+	}
+	gap := ""
+	if read < len(text) && !space(text[read]) {
+		gap = "\n"
+	}
+	if refused || !b.apart() || b.refs() || partOfLink.MatchString(checkbox.ReplaceAllString(body[:end], "$1")) {
 		// Which address comes first could tell something about the values.
 		// The lines as the model wrote them, in its order.
-		return read, strings.Trim(body[:end], "\n"), false
+		return read, strings.Trim(body[:end], "\n") + gap, false
 	}
 	b.done++
-	return read, b.s.sorted(m[2], body[:end]), false
+	return read, b.s.sorted(m[2], body[:end]) + gap, false
 }
 
-// addressed finds what a client may make a link of.
-var addressed = regexp.MustCompile(`(?i)[a-z]:[/\\\\]|www\.|[/\\\\]{2}|\]\s*[(\[:]|&[a-z#]`)
+// partOfLink finds what a client may make a link of, or a part of one, and
+// checkbox a list's boxes, which are none.
+var (
+	partOfLink = regexp.MustCompile(`(?i)[\[\]<>]|https?:|[a-z]:[/\\\\]|www\.|[/\\\\]{2}|&[a-z#]`)
+	checkbox   = regexp.MustCompile(`(?m)^(\s*(?:[-*+]|\d+[.)]) )\[[ xX]\] `)
+)
 
 // comparable reports the kinds that blocks may read.
 func (e entry) comparable() bool {

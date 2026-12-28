@@ -582,7 +582,7 @@ func (x *exchange) toolName(n *node) string {
 // gets nothing the host might refuse.
 func (s *Session) action(tool string) ToolAction {
 	if s.cfg.Tool == nil {
-		return RestoreArgs
+		return MaskArgs
 	}
 	if tool == "" {
 		return RefuseArgs

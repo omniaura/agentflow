@@ -116,11 +116,17 @@ func (r *restorer) position(pos int, end bool) int {
 
 func (s *Session) restorer(m mode, a ToolAction) *restorer {
 	r := &restorer{s: s, mode: m, action: a, image: &addressScan{}, escape: jsonEscapes{strings: true}, ctx: context.Background()}
-	r.blocks = blocks{s: s, args: m.args(), refuse: r.inAddress, refs: func() bool { return r.ahead().image.refs }}
+	r.blocks = blocks{s: s, args: m.args(), refuse: r.inAddress, refs: func() bool { return r.ahead().image.refs }, apart: r.apart}
 	return r
 }
 
+// asWritten reports that the answer keeps its placeholders.
+func (r *restorer) asWritten() bool { return !r.mode.args() && !r.s.cfg.Destination.restores() }
+
 func (r *restorer) push(text string) string {
+	if r.asWritten() {
+		return text
+	}
 	if r.mode == modeJSON || r.mode == modeArgs {
 		text = r.half + text
 		n := wholeEscapes(text)
@@ -153,6 +159,12 @@ func (r *restorer) pushBlocks(text string, final bool) string {
 
 // inAddress reports whether a block that comes now would be in an address.
 func (r *restorer) inAddress() bool { return r.ahead().image.inside() }
+
+// apart reports whether what comes now starts a word.
+func (r *restorer) apart() bool {
+	before := r.ahead().before
+	return before == "" || space(before[len(before)-1])
+}
 
 // ahead is a copy of r that has shown the text it held back.
 func (r *restorer) ahead() *restorer {

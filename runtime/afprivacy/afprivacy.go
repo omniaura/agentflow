@@ -5,7 +5,11 @@
 // streamed text and in tool calls.
 //
 //	key, err := afprivacy.DeriveKey(userKey, "chat", threadID)
-//	session, err := afprivacy.New(afprivacy.Config{Key: key})
+//	session, err := afprivacy.New(afprivacy.Config{
+//		Key:         key,
+//		Destination: afprivacy.Destination{Name: "web", FieldsApart: true, NoPreviews: true},
+//		Tool:        toolPolicy,
+//	})
 //	agent.Model = session.Wrap(model)
 //	agent.ValidateToolCall = session.CheckToolCall
 //
@@ -30,8 +34,12 @@
 // values: the built-in rules find formats, not names, so a name is hidden
 // only when the host supplies it with Known or a Detector of its own.
 // Indirect descriptions, images, PDFs and audio pass through. A value that a
-// tool sends to another service arrives there in full, unless Config.Tool
-// says otherwise.
+// tool sends to another service arrives there in full if Config.Tool restores
+// that tool's arguments.
+//
+// A value in an answer goes where the answer goes. The package keeps values out
+// of the addresses in it, but an app that joins texts or loads previews can
+// undo that, so answers get values only for a Destination that does neither.
 package afprivacy
 
 import (
@@ -93,13 +101,37 @@ func noun(k Kind) string {
 type ToolAction int
 
 const (
-	// RestoreArgs gives the tool the real values. It is the default.
-	RestoreArgs ToolAction = iota
-	// MaskArgs gives the tool a description, such as "[private email]".
-	MaskArgs
+	// MaskArgs gives the tool a description, such as "[private email]". It is
+	// the default.
+	MaskArgs ToolAction = iota
+	// RestoreArgs gives the tool the real values. What the tool does with them,
+	// such as posting them somewhere, is up to the host.
+	RestoreArgs
 	// RefuseArgs makes CheckToolCall reject a call that uses a placeholder.
 	RefuseArgs
 )
+
+// Destination is where a session's answers are shown, such as one app or one
+// chat channel. Answers get real values only for a destination that the host
+// names and vouches for: this package can't see what an app does with a text.
+// For any other, the zero Destination too, answers keep their placeholders.
+//
+// The fields are promises about the app. Set one only where a test of that app
+// holds it.
+type Destination struct {
+	// Name says which destination was tested.
+	Name string
+	// FieldsApart: each string of a structured answer is shown by itself, never
+	// joined to the next without a line between them, nor as the JSON it came
+	// in. Joined, one could end in an address and the next start with a value.
+	FieldsApart bool
+	// NoPreviews: the app loads nothing that an answer names before the person
+	// asks for it: no images, no link previews, and nothing for words that it
+	// makes links of, such as a.test/x.
+	NoPreviews bool
+}
+
+func (d Destination) restores() bool { return d.Name != "" && d.FieldsApart && d.NoPreviews }
 
 // Config configures a Session.
 type Config struct {
@@ -112,7 +144,10 @@ type Config struct {
 	// Allow reports values to send as they are, such as the host's own
 	// support address, or a kind the task needs to read.
 	Allow func(kind Kind, value string) bool
-	// Tool picks what a tool's arguments get; nil restores all of them.
+	// Destination is where the answers are shown. Without one that keeps both
+	// promises, they keep their placeholders.
+	Destination Destination
+	// Tool picks what a tool's arguments get; nil masks all of them.
 	Tool func(tool string) ToolAction
 	// Kinds are the Detectors' kinds besides the built-in ones.
 	Kinds []Kind
