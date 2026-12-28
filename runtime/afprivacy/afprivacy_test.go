@@ -1961,3 +1961,14 @@ func BenchmarkRequest(b *testing.B) {
 		}
 	}
 }
+
+// A broken escape before a citation moves it by the one byte that is left out.
+func TestPositionsAfterABrokenEscape(t *testing.T) {
+	r := newSession(t).restorer(modeJSON, RestoreArgs)
+	text := `{"a":"\u00x see here"}`
+	out := r.push(text) + r.flush()
+	from, want := strings.Index(text, "here"), strings.Index(out, "here")
+	if got := r.position(from, false); want < 0 || got != want {
+		t.Errorf("%q: %d is at %d, want %d", out, from, got, want)
+	}
+}

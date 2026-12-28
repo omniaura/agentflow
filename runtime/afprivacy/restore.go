@@ -181,7 +181,7 @@ func (r *restorer) plainEscapes(text string) string {
 			// next text of the reply must not go on with it.
 			b.WriteString(text[last:i])
 			r.pre.skip(text[last:i])
-			r.pre.replace(`\\`, "")
+			r.pre.replace(`\`, "")
 			last, n = i+1, 1
 		} else if digits == 4 {
 			if c, _ := strconv.ParseUint(text[i+2:i+6], 16, 16); c < utf8.RuneSelf && (alnum(byte(c)) || c == '_') {
