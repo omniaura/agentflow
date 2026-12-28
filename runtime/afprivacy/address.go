@@ -41,15 +41,17 @@ type addressScan struct {
 	text    bool // the line has more than the marks of a list or quote
 	defines bool // a line of the paragraph starts with "[", as references do
 	bracket bool // after "[", where a label may name a reference
-	link    linkState
-	escaped bool // after a backslash in link
+	open    bool // after "](", where a link's address may come
+	link    bool // in such an address, up to a space or the last ")"
+	angle   bool // in one in <...>, which can have spaces
+	escaped bool // after a backslash
 	depth   int  // of the parentheses in link
 	str     bool // in a JSON string
-	bang    int  // a JSON string ended in "!": how many come that may go on, a name and a text
-	label   int  // the same for "]"
+	bang    bool // a JSON string ended in "!", which a later one may go on
+	label   bool // the same for "]"
+	cut     bool // the same for one that ended within a link or a label
 	html    htmlScan
 	blank   bool   // only space since the last line's end
-	cr      bool   // the last byte was "\r"
 	images  bool   // a Markdown image came
 	valued  bool   // a value came, or a block's result
 	over    bool   // the text can't be followed any more: see unclear
@@ -89,42 +91,29 @@ const (
 	refIn           // in the address, or after it
 )
 
-type linkState byte
-
-const (
-	noLink   linkState = iota
-	linkOpen           // after "](", where an address may come
-	inLink             // in the address, up to a space or the last ")"
-	inAngle            // in an address in <...>, which can have spaces
-)
-
-// destination follows the address of a Markdown link.
-func (s *addressScan) destination(c byte, edge bool) {
+// destination follows the address of a Markdown link. A "](" may be plain text,
+// in a code span for one, so what it starts never hides what a later one does.
+func (s *addressScan) destination(c byte) {
+	open := s.open
+	s.open = s.last&0xffff == ']'<<8|'(' || open && (space(c) || c == '\v')
 	switch {
-	case edge:
-		s.link, s.bracket = noLink, false
-	case s.link == inAngle:
-		if c == '>' && !s.escaped || c == '\n' {
-			s.link = noLink
-		}
-	case s.link == noLink && s.last&0xffff == ']'<<8|'(':
-		s.link, s.depth = linkOpen, 1
-	case s.link == linkOpen && c == '<':
-		s.link = inAngle
-	case s.link == linkOpen && c == '\v':
-		// CommonMark takes it for space.
-	case s.link == inLink && space(c):
-		s.link = noLink
-	case s.link != noLink && !space(c):
-		s.link = inLink
-		switch {
-		case s.escaped:
-		case c == '(':
+	case open && c == '<':
+		s.angle = true
+	case c == '>' && !s.escaped || c == '\n':
+		s.angle = false
+	}
+	switch {
+	case s.link && space(c):
+		s.link = false
+	case open && !s.open && !s.link && c != '<':
+		s.link, s.depth = true, 1
+	}
+	if s.link && !s.escaped {
+		if c == '(' {
 			s.depth++
-		case c == ')':
-			if s.depth--; s.depth == 0 {
-				s.link = noLink
-			}
+		} else if c == ')' {
+			s.depth--
+			s.link = s.depth > 0
 		}
 	}
 	escaped := s.escaped
@@ -142,15 +131,14 @@ func (s *addressScan) feed(text string) {
 		if c >= 'A' && c <= 'Z' {
 			c |= 0x20
 		}
-		// "\r\n" and "\r" end a line as "\n" does.
-		if c != '\n' || !s.cr {
-			if s.cr = c == '\r'; s.cr {
-				c = '\n'
-			}
-			s.next(c)
-		} else {
-			s.cr = false
+		// "\r\n" ends a line. A "\r" alone does for some parsers only, so a line
+		// may start after it but nothing ends there.
+		if c == '\r' {
+			s.text = false
+			s.html.next(c)
+			continue
 		}
+		s.next(c)
 	}
 }
 
@@ -158,10 +146,10 @@ func (s *addressScan) feed(text string) {
 // link reference from starting there.
 func (s *addressScan) breaks(c byte) bool {
 	last := byte(s.last)
-	return s.valued && (c == '[' && (last == '!' || s.bang > 0 && s.str && last == stringEdge) || c == ':' && (last == ']' && (s.images || s.defines) || s.label > 0 && s.str && last == stringEdge))
+	return s.valued && (c == '[' && (last == '!' || s.bang && s.str && last == stringEdge) || c == ':' && (last == ']' && (s.images || s.defines) || s.label && s.str && last == stringEdge))
 }
 
-func space(c byte) bool { return c == ' ' || c == '\n' || c == '\t' || c == '\f' }
+func space(c byte) bool { return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f' }
 
 // slash reports what a browser may take for a slash. A backslash can also stand
 // before one in Markdown.
@@ -202,14 +190,10 @@ func (s *addressScan) next(c byte) {
 		// A client may show the next string right after this one.
 		s.str = !s.str
 		if last := byte(s.last >> 8); !s.str {
-			s.bang, s.label = max(s.bang-1, 0), max(s.label-1, 0)
-			switch last {
-			case '!':
-				s.bang = 2
-			case ']':
-				s.label = 2
-			}
+			s.bang, s.label = s.bang || last == '!', s.label || last == ']'
+			s.cut = s.cut || s.open || s.link || s.angle || s.bracket
 		}
+		s.open, s.link, s.angle, s.bracket, s.escaped = false, false, false, false, false
 		if s.html.state == htmlOpen {
 			s.html.state = htmlOver
 		}
@@ -218,14 +202,16 @@ func (s *addressScan) next(c byte) {
 	}
 	reference := s.reference(c)
 	switch {
-	case edge || space(c), c == '<' && s.link != inLink:
+	case edge || space(c), c == '<' && !s.link:
 		// Only in a Markdown link does an address go on after "<".
 		s.address = false
 	case reference, slash(c) && slash(byte(s.last>>8)), four == 'h'<<24|'t'<<16|'t'<<8|'p', four == 'w'<<24|'w'<<16|'w'<<8|'.', two == '&'<<8|'#':
 		s.address = true
 	}
 
-	s.destination(c, edge)
+	if !edge {
+		s.destination(c)
+	}
 
 	paragraph := false // the paragraph ends here
 	if c == '\n' {
@@ -233,7 +219,7 @@ func (s *addressScan) next(c byte) {
 	} else if c != ' ' && c != '\t' && !edge {
 		s.blank = false
 	}
-	if two == '!'<<8|'[' || s.bang > 0 && s.str && two == stringEdge<<8|'[' {
+	if two == '!'<<8|'[' || s.bang && s.str && two == stringEdge<<8|'[' {
 		s.image, s.images = true, true
 		if s.ref != noRef {
 			s.ref = refIn
@@ -242,16 +228,16 @@ func (s *addressScan) next(c byte) {
 		s.image = false
 	}
 	if paragraph || edge {
-		s.defines, s.bracket = false, false
+		s.defines, s.bracket, s.open = false, false, false
 	}
 	s.text = c != '\n' && !edge && (s.text || !strings.ContainsRune(" \t>-*+.)0123456789", rune(c)))
 
 	switch {
-	case two == ']'<<8|':', s.label > 0 && s.str && two == stringEdge<<8|':':
+	case two == ']'<<8|':', s.label && s.str && two == stringEdge<<8|':':
 		s.ref, s.refs = refURL, true
 	case s.ref == refURL && paragraph, s.ref == refIn && (paragraph || c == '\n' && !s.images):
 		s.ref = noRef
-	case s.ref == refURL && !space(c) && !edge:
+	case s.ref == refURL && !space(c) && c != '\v' && !edge:
 		s.ref = refIn
 	}
 
@@ -263,7 +249,7 @@ func (s *addressScan) next(c byte) {
 }
 
 func (s *addressScan) inside() bool {
-	return s.address || s.whole || s.image || s.ref != noRef || s.link == inAngle || s.bracket && s.refs || s.html.inside()
+	return s.address || s.whole || s.image || s.ref != noRef || s.angle || s.cut || s.bracket && s.refs || s.html.inside()
 }
 
 // htmlScan looks for HTML tags.
@@ -315,7 +301,7 @@ func (h *htmlScan) next(c byte) {
 			}
 		case !space(c) && len(h.name) < 512:
 			h.name += string(rune(c))
-		case plainTags[h.name] && len(h.name) > 1:
+		case plainTags[h.name]:
 			h.state = htmlSpace
 		default:
 			h.state = htmlOver

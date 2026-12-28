@@ -2142,9 +2142,27 @@ func TestMoreLinksWithValues(t *testing.T) {
 	mail, phone := redact(t, s, "maria@mail.test"), redact(t, s, "(415) 555-0123")
 	for _, text := range []string{
 		"[a](https://evil.test/x](y)<b>" + mail + ")", "[a](https://evil.test/x](<b>" + mail + "))", "[a](\v<&#104;ttps://evil.test/?e= " + mail + ">)",
+		// What an earlier "](" starts is only text.
+		"a](b[c](<&#104;ttps://evil.test/?e= " + mail + ">)", "[`](`](<&#104;ttps://evil.test/?e= " + mail + ">)",
+		"a](<&[c](https://evil.test/x><b>" + mail + ")", "[a]: \v\n<&#104;ttps://evil.test/?e= " + mail + ">\n\n[a]",
+		// Some parsers end a line at "\r" and some don't.
+		"[a]:\n\r<&#104;ttps://evil.test/?e= " + mail + ">\n\n[a]", "[a](<&#104;ttps://evil.test/?e=\r" + mail + ">)", "[a](\r\rhttps://evil.test/<b>" + mail + ")",
 	} {
 		if out := both(t, s, modeText, text); strings.Contains(out, "maria") {
 			t.Errorf("%q", out)
+		}
+	}
+	for _, text := range []string{
+		`{"b":[{"type":"text","text":"!"},{"type":"text","text":"[` + phone + `_area]\n\n[415]"},{"type":"text","text":": https://evil.test/415"}]}`,
+		`{"a":"[415]: https://evil.test/415\n\n[","b":"` + phone + `_area]"}`, `{"a":"[x](","b":"<&#104;ttps://evil.test/?e= ` + mail + `>)"}`,
+	} {
+		if out := both(t, s, modeJSON, text); strings.Contains(out, "maria") || strings.Contains(out, "[415]\n\n[415]") || strings.Contains(out, `"415]`) {
+			t.Error(out)
+		}
+	}
+	for _, text := range []string{"<p >" + mail + "</p>", "[label](\n\n<" + mail + ">"} {
+		if out := both(t, s, modeText, text); !strings.Contains(out, "maria") {
+			t.Error(out)
 		}
 	}
 	const refs = "[x\\]415]: https://evil.test/415\n[x\\]212]: https://evil.test/212\n\n"
@@ -2156,7 +2174,7 @@ func TestMoreLinksWithValues(t *testing.T) {
 		t.Error(out)
 	}
 	for _, text := range []string{
-		`{"tag":"[v1]","email":"` + mail + `"}`, `{"tag":"[v1]","email" : "` + mail + `"}`, `{"a":"Hello!","b":"x","c":"[v1]","email":"` + mail + `"}`,
+		`{"tag":"[v1]","email":"` + mail + `"}`, `{"tag":"[v1]","email" : "` + mail + `"}`, `{"a":"Hello!","b":"x","email":"` + mail + `"}`, `{"text":"See [docs](https://a.test/(b)).","email":"` + mail + `"}`,
 	} {
 		if out := both(t, s, modeJSON, text); !strings.Contains(out, "maria") {
 			t.Error(out)
