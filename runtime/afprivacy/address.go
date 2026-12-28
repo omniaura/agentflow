@@ -134,7 +134,7 @@ func (s *addressScan) feed(text string) {
 		// "\r\n" ends a line. A "\r" alone does for some parsers only, so a line
 		// may start after it but nothing ends there.
 		if c == '\r' {
-			s.text = false
+			s.last, s.text = s.last<<8|uint64(c), false
 			s.html.next(c)
 			continue
 		}

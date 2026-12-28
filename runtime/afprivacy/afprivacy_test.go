@@ -2184,3 +2184,11 @@ func TestMoreLinksWithValues(t *testing.T) {
 		t.Error(out)
 	}
 }
+
+func TestReturnAfterABracketStays(t *testing.T) {
+	s := newSession(t)
+	text := "a <\r\r" + redact(t, s, "maria@mail.test")
+	if out := both(t, s, modeText, text); out != "a <\r\rmaria@mail.test" {
+		t.Errorf("%q", out)
+	}
+}
