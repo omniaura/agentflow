@@ -1352,6 +1352,16 @@ func TestRedactAnswerHidesValues(t *testing.T) {
 		}
 	}
 
+	// And inside a placeholder of the session, whose digits it starts with.
+	email := redact("ana@mail.test")
+	number := strings.TrimPrefix(email, "Email_") + "0123"
+	redact("account number: " + number)
+	for _, text := range []string{"Email_" + number, `"Email_` + number + `"`, `{"a":["Email_` + number + `"]}`} {
+		if out := answer(text); strings.Contains(out, number) || strings.Contains(out, "0123") {
+			t.Errorf("a known number is left: %q became %q", text, out)
+		}
+	}
+
 	in := `{"Ana Ruiz":"` + person + `","n":[4155550123],"s":"{\"to\":\"ana@mail.test\",\"who\":\"` + person + `_first\"}","password":"hunter2!"}`
 	out := answer(in)
 	if !json.Valid([]byte(out)) || strings.Count(out, person) != 3 {
