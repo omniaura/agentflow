@@ -345,6 +345,10 @@ type replyText struct {
 // channel of the text before it, if that is still open. The texts of a reply
 // must come in order, one after another, as a client may show them as one.
 func (x *exchange) follow(name, id string, place []int) (*replyText, *channel, error) {
+	if slices.Contains(place, math.MaxInt32) {
+		// No place: see digits.
+		return nil, nil, ErrOrder
+	}
 	t := x.replies[name]
 	if t == nil {
 		t = &replyText{id: id, place: place}
@@ -524,7 +528,6 @@ func (x *exchange) event(name string, n *node) ([]namedEvent, error) {
 			return nil, err
 		}
 		before = append(before, ended...)
-		x.message = n.get("item").text("type") == "message" || n.get("part") != nil && !strings.Contains(n.get("part").text("type"), "reasoning") && !strings.Contains(n.get("part").text("type"), "summary")
 		x.restore(n, "", nil, skip, &addressScan{})
 	}
 	return before, nil
@@ -623,7 +626,9 @@ func (x *exchange) item(id string, index *node, by owner) (int, error) {
 // replyText returns what a text of a Responses reply is known by. That is its
 // place, as its ID can be left out.
 func (x *exchange) replyText(n *node, prefix string) (id, scope string, place []int, err error) {
-	item, err := x.item(n.text("item_id"), n.get("output_index"), owner{whole: n.get("whole") != nil, message: true})
+	// Repeats and annotations can have the ID of either kind.
+	either := n.text("type") == "response.content_part.done" || n.text("type") == "response.output_text.annotation.added"
+	item, err := x.item(n.text("item_id"), n.get("output_index"), owner{whole: n.get("whole") != nil, message: !either})
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -692,6 +697,10 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 			if content := item.get("content"); content != nil && content.kind == '[' {
 				for i, part := range content.vals {
 					more, err := x.partPieces(n, part, contentPlace(n, i))
+					if err == nil && len(more) > 0 {
+						// The text's own events must go on with this item.
+						_, err = x.item(item.text("id"), n.get("output_index"), owner{message: true})
+					}
 					if err != nil {
 						return nil, nil, err
 					}
@@ -711,7 +720,11 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 		return nil, func(scope string) bool { return strings.HasPrefix(scope, item) || strings.HasPrefix(scope, reply) }, err
 	case strings.HasSuffix(typ, ".done") && (n.text("item_id") != "" || n.get("output_index") != nil):
 		other := responsesScope(n)
-		if part, _ := partText(n); part == nil && !strings.HasPrefix(typ, "response.content_part") {
+		part, _ := partText(n)
+		if typ == "response.content_part.done" {
+			part, _ = partText(n.get("part"))
+		}
+		if part == nil {
 			return nil, scopeIs(other), nil
 		}
 		_, reply, _, err := x.replyText(n, "")
@@ -829,7 +842,7 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 	for _, ch := range choices.vals {
 		scope := index(ch)
 		delta := ch.get("delta")
-		if f := ch.get("finish_reason"); f != nil && f.kind == '"' {
+		if f := ch.get("finish_reason"); f != nil && f.kind == '"' && f.str != "" {
 			ended[scope] = true
 		}
 		// tail builds a chunk with only the delta that set makes.

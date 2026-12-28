@@ -229,13 +229,17 @@ func (h *htmlScan) inside() bool {
 	return true
 }
 
+// tagAttribute finds what makes an address do something where a client reads it
+// as an HTML tag: <https://a/style=...> has the attribute style.
+var tagAttribute = regexp.MustCompile(`(?i)/(?:on[a-z]*|style)=`)
+
 // autolink reports the inside of <...> that is an address and not a tag.
 func autolink(s string) bool {
-	if strings.ContainsAny(s, "<\"'`\\&") || strings.ContainsFunc(s, unicode.IsSpace) {
-		return false
+	if onlyLink(s) {
+		return true
 	}
 	s = strings.TrimPrefix(s, "mailto:")
-	return strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || strings.Contains(s, "@") && !strings.ContainsAny(s, "/=")
+	return strings.Contains(s, "@") && !strings.ContainsAny(s, "/=<\"'`\\&") && !strings.ContainsFunc(s, unicode.IsSpace)
 }
 
 // activeTags do something without attributes. Other tags need one to load
@@ -250,6 +254,14 @@ var activeTags = func() map[string]bool {
 
 // maxTag is how much text may come before it is clear whether a tag starts.
 const maxTag = 32
+
+// onlyLink reports the inside of <http...> that is only a link, for a client that
+// reads Markdown and for one that reads HTML.
+func onlyLink(s string) bool {
+	s = strings.ToLower(s)
+	return (strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")) &&
+		!strings.ContainsAny(s, "<\"'`\\") && !strings.ContainsFunc(s, unicode.IsSpace) && !tagAttribute.MatchString(s)
+}
 
 // startsTag reports whether text, which starts with "<", starts a tag that can
 // load something. That isn't clear yet if text ends too early.
@@ -268,8 +280,12 @@ func startsTag(text string) (tag, clear bool) {
 	if text[end] == '>' {
 		return activeTags[name], true
 	}
-	if text[end] == '/' && (name == "http:" || name == "https:") {
-		return false, true
+	if name == "http:" || name == "https:" {
+		if to := strings.IndexByte(text, '>'); to >= 0 {
+			return !onlyLink(text[1:to]), true
+		}
+		// A long one gets a space too, and is still a link then.
+		return true, len(text) >= 2*maxTag || !onlyLink(strings.TrimRight(text[1:], "/")+"//")
 	}
 	rest := strings.TrimLeft(text[end:], " \n\t\f\r\x00")
 	switch {

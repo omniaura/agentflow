@@ -1002,6 +1002,25 @@ func TestManyBrokenEscapesAreFast(t *testing.T) {
 	}
 }
 
+// A client that reads HTML takes some addresses in <...> for tags.
+func TestTagsThatLookLikeAddresses(t *testing.T) {
+	s := newSession(t)
+	tok := redact(t, s, "maria@mail.test")
+	for _, tag := range []string{`<http:/ style="background:url(//e.test)">`, `<https:/ autofocus onfocus="x()">`, `<https:x onfocus=x()>`, `<https://a/autofocus/onfocus=x()>`, `<HTTPS://a/STYLE=x>`, `<https://a.test/` + strings.Repeat("a", 80) + `/onfocus=x()>`} {
+		if out := both(t, s, modeText, tok+" "+tag); strings.Contains(out, " <h") || strings.Contains(out, " <H") {
+			t.Errorf("after a value: %s", out)
+		}
+		if out := both(t, s, modeText, tag+" "+tok); strings.Contains(out, "maria") {
+			t.Errorf("before a value: %s", out)
+		}
+	}
+	for _, link := range []string{"<https://a.test/b?c=d&style=e>", "<http://a.test>", "<x@b.test>"} {
+		if out := both(t, s, modeText, tok+" "+link+" "+tok); out != "maria@mail.test "+link+" maria@mail.test" {
+			t.Error(out)
+		}
+	}
+}
+
 // Arguments that aren't quite JSON keep every byte: the host may repair them.
 func TestBrokenEscapesInArguments(t *testing.T) {
 	s := newSession(t)

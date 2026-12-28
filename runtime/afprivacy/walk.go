@@ -542,8 +542,6 @@ type exchange struct {
 	// owners are the IDs that text events, and events about whole items, give
 	// for the item at each place.
 	owners map[owner]string
-	// message means that the event is about a message or its parts.
-	message bool
 	// restarts counts, for reasoning without an index, the texts at its place.
 	restarts map[string]int
 	// signatures has the signature of each block of a stream.
@@ -634,7 +632,7 @@ func (s *Session) remember(restored signedText, raw string) {
 func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]bool, scan *addressScan) {
 	switch n.kind {
 	case '{':
-		if typ := n.text("type"); x.message && (key == "content" || key == "part") && !knownPart(typ) {
+		if typ := n.text("type"); (key == "content" && isItem(parent) || key == "part" && !reasoning(typ)) && !knownPart(typ) {
 			// A client may show it with the reply's texts.
 			scan = &addressScan{}
 			scan.unclear()
@@ -714,6 +712,16 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 			n.setStr(out)
 		}
 	}
+}
+
+// isItem reports a message item of the Responses API. A reply of the Messages
+// API has the same type, and parts of many kinds.
+func isItem(n *node) bool {
+	return n.text("type") == "message" && n.get("model") == nil && n.get("stop_reason") == nil && n.get("usage") == nil
+}
+
+func reasoning(typ string) bool {
+	return strings.Contains(typ, "reasoning") || strings.Contains(typ, "summary")
 }
 
 // knownPart reports a type of the parts of a reply that exchange.repeats
