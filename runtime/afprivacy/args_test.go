@@ -3,6 +3,7 @@ package afprivacy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"strings"
 	"testing"
@@ -514,9 +515,88 @@ func TestQuotedText(t *testing.T) {
 			t.Errorf("%s became %s: %v", text, out, err)
 		}
 	}
+	// More than one value in one string, some only as it is written.
+	for text, gone := range map[string][]string{
+		`"password: MyPass\n99 m\u0061ria@mail.test"`: {"MyPass", "ria@", "aria"}, `"alice@mail.test \t@mail.test"`: {"alice", "mail.test"}, `{"msg": "\"\\t@mail.test maria\\u0040mail.test\""}`: {"mail.test"},
+		`"C:\temp\notes m\u0061ria@mail.test"`: {"temp", "ria@"}, `"\ud83d\ude00maria@mail.test\ud83d\ude00"`: {"maria"}, `"maria@mail.test\n"`: {"maria"},
+	} {
+		s := newSession(t, func(c *Config) { c.Detectors = s.cfg.Detectors })
+		out, err := s.RedactJSON(context.Background(), text)
+		if err != nil || !json.Valid([]byte(out)) {
+			t.Errorf("%s became %s: %v", text, out, err)
+		}
+		for _, part := range gone {
+			if strings.Contains(out, part) {
+				t.Errorf("%s became %s", text, out)
+			}
+		}
+	}
+	// A placeholder that was just written isn't replaced again.
+	fresh := newSession(t)
+	tok := redact(t, fresh, "alice@mail.test")
+	redact(t, fresh, "what is "+tok+"?")
+	if out, _ := fresh.RedactJSON(context.Background(), `"alice@mail.test\n"`); out != `"`+tok+`\n"` {
+		t.Error(out)
+	}
+	whole := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), Known(Private, `"secret alice@mail.test"`)} })
+	redact(t, whole, `"secret alice@mail.test"`)
+	redact(t, whole, "alice@mail.test")
+	for _, text := range []string{`"secret alice@mail.test"`, ` "secret alice@mail.test" `} {
+		if out, _ := whole.RedactJSON(context.Background(), text); strings.Contains(out, "secret") || !json.Valid([]byte(out)) {
+			t.Error(out)
+		}
+	}
 	for _, text := range []string{`"a\u0062\/c\n"`, `{"a":"\"\\u0061\""}`, `"\uD800"`} {
 		if out := s.replaceAny(text, false); out != text {
 			t.Errorf("%s became %s", text, out)
+		}
+	}
+}
+
+// Random strings of JSON, with values written in any way: none is left, and what
+// comes out is JSON.
+func TestRandomQuotedText(t *testing.T) {
+	values := []string{"Q1x@mail.test", `C:\temp\Q2x`, "tQ3x", `nQ4x"Q5x`, "Q6x\nQ7x"}
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Private, values...)} })
+	rnd := rand.New(rand.NewPCG(3, 4))
+	// write writes text as a part of a JSON string, some of it as escapes.
+	write := func(text string) string {
+		out := ""
+		for _, r := range text {
+			if rnd.IntN(4) == 0 {
+				out += fmt.Sprintf(`\u%04x`, r)
+			} else {
+				out += strings.Trim(jsonString(string(r)), `"`)
+				if r == '"' {
+					out += `"`
+				}
+			}
+		}
+		return out
+	}
+	bits := []string{" ", `\`, `\n`, `\t`, `\"`, "é", `\ud83d\ude00`, `\ud83d`, "x", "@", `\/`, "-"}
+	for range 40000 {
+		text := `"`
+		for range 1 + rnd.IntN(6) {
+			switch rnd.IntN(4) {
+			case 0:
+				text += " " + write(values[rnd.IntN(len(values))]) + " "
+			case 1:
+				text += " " + values[rnd.IntN(len(values))] + " "
+			default:
+				text += bits[rnd.IntN(len(bits))]
+			}
+		}
+		text += `"`
+		if !json.Valid([]byte(text)) {
+			continue
+		}
+		out, err := s.RedactJSON(context.Background(), text)
+		if err != nil || !json.Valid([]byte(out)) {
+			t.Fatalf("%s became %s: %v", text, out, err)
+		}
+		if left := lost("["+out+"]", []string{"Q1x", "Q2x", "Q3x", "Q4x", "Q5x", "Q6x", "Q7x"}, 0); left != "" {
+			t.Fatalf("%s became %s", text, out)
 		}
 	}
 }

@@ -48,6 +48,7 @@
 package afprivacy
 
 import (
+	"cmp"
 	"context"
 	"crypto/hkdf"
 	"crypto/hmac"
@@ -304,16 +305,21 @@ func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
 		return "", err
 	}
 	inner := strings.Trim(text, " \t\r\n")
-	out := s.replaceAny(inner, false)
-	if out != inner && inner[0] != '-' && !digit(inner[0]) && json.Valid([]byte(inner)) && !json.Valid([]byte(out)) {
-		var str string
-		if json.Unmarshal([]byte(inner), &str) == nil {
-			// The value reached into the quotes or an escape.
-			if hidden := s.replaceAny(str, false); hidden != str {
-				out = hidden
-			}
-		}
-		out = `"` + escapeJSON(out) + `"`
+	if embedded(inner) == nil && (inner == "" || inner[0] != '"' || !json.Valid([]byte(inner))) {
+		return s.replaceAny(text, false), nil
+	}
+	s.mu.Lock()
+	known := s.known(inner)
+	s.mu.Unlock()
+	var out string
+	switch n, _ := parseJSON(inner); {
+	case known != nil:
+		// All of it is one value.
+		out = `"` + known.token + `"`
+	case n.kind == '"':
+		out = s.replaceString(n, false, 0)
+	default:
+		out = s.replaceAny(inner, false)
 	}
 	at := strings.Index(text, inner)
 	return text[:at] + out + text[at+len(inner):], nil
@@ -509,9 +515,35 @@ func (s *Session) replace(text string) string {
 func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	found := s.matches(text, answer)
+	if len(found) == 0 {
+		return text, nil
+	}
 	var b strings.Builder
 	var off offsets
 	last := 0
+	for _, m := range found {
+		b.WriteString(text[last:m.start])
+		if mapped {
+			off.add(text[last:m.start], m.token, text[m.start:m.end])
+		}
+		b.WriteString(m.token)
+		last = m.end
+	}
+	s.stats.Replaced += len(found)
+	b.WriteString(text[last:])
+	return b.String(), off
+}
+
+// match is a place in a text whose value is replaced by a placeholder.
+type match struct {
+	start, end int
+	token      string
+}
+
+// matches finds the values in text, in order. The caller holds mu.
+func (s *Session) matches(text string, answer bool) []match {
+	var out []match
 	// What follows a placeholder is not part of its word.
 	after := 0
 	for i := 0; i < len(text); {
@@ -537,20 +569,98 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 				token = s.alias(text[i:i+n], token)
 			}
 		}
-		b.WriteString(text[last:i])
-		if mapped {
-			off.add(text[last:i], token, text[i:i+n])
-		}
-		b.WriteString(token)
-		s.stats.Replaced++
+		out = append(out, match{i, i + n, token})
 		i += n
-		last = i
 	}
-	if last == 0 {
-		return text, nil
+	return out
+}
+
+// replaceQuoted replaces the values in n, a JSON string. It may as well be
+// something else in quotes, such as "C:\temp", so values are found in it as it is
+// written and in what it stands for. Both are replaced in one go, by whole
+// escapes, so what comes out is a JSON string too.
+func (s *Session) replaceQuoted(n *node, answer bool) string {
+	inner := n.raw[1 : len(n.raw)-1]
+	// Where each escape and character is, here and in what it stands for.
+	type unit struct{ raw, rawEnd, str, strEnd int }
+	var units []unit
+	for raw, str := 0, 0; raw < len(inner); {
+		_, size := utf8.DecodeRuneInString(inner[raw:])
+		if inner[raw] == '\\' {
+			if size = 2; inner[raw+1] == 'u' {
+				size = 6
+			}
+			// Two escapes may be one character.
+			var one string
+			if size == 6 && strings.HasPrefix(inner[raw+6:], `\u`) && json.Unmarshal([]byte(`"`+inner[raw:raw+12]+`"`), &one) == nil && utf8.RuneCountInString(one) == 1 {
+				size = 12
+			}
+		}
+		var one string
+		if json.Unmarshal([]byte(`"`+inner[raw:raw+size]+`"`), &one) != nil {
+			one = inner[raw : raw+size]
+		}
+		units = append(units, unit{raw, raw + size, str, str + len(one)})
+		raw, str = raw+size, str+len(one)
 	}
-	b.WriteString(text[last:])
-	return b.String(), off
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var found []match
+	u := 0
+	for _, m := range s.matches(n.str, answer) {
+		for units[u].strEnd <= m.start {
+			u++
+		}
+		start := units[u].raw
+		for units[u].strEnd < m.end {
+			u++
+		}
+		found = append(found, match{start, units[u].rawEnd, m.token})
+	}
+	u = 0
+	for _, m := range s.matches(n.raw, answer) {
+		// Without the quotes around it.
+		start, end := max(m.start-1, 0), min(m.end-1, len(inner))
+		if start >= end {
+			continue
+		}
+		for units[u].rawEnd <= start {
+			u++
+		}
+		from := units[u].raw
+		for units[u].rawEnd < end {
+			u++
+		}
+		token := m.token
+		if from != m.start-1 || units[u].rawEnd != m.end-1 {
+			token = ""
+		}
+		found = append(found, match{from, units[u].rawEnd, token})
+	}
+	if len(found) == 0 {
+		return n.raw
+	}
+	// The longest first, and what it stands for before what is written.
+	slices.SortStableFunc(found, func(a, b match) int { return cmp.Or(a.start-b.start, b.end-a.end) })
+	var b strings.Builder
+	b.WriteByte('"')
+	last := 0
+	for i := 0; i < len(found); {
+		m := found[i]
+		for i++; i < len(found) && found[i].start < m.end; i++ {
+			if found[i].end > m.end {
+				m.end, m.token = found[i].end, ""
+			}
+		}
+		if m.token == "" {
+			m.token = s.join(inner[m.start:m.end])
+		}
+		b.WriteString(inner[last:m.start] + m.token)
+		s.stats.Replaced++
+		last = m.end
+	}
+	b.WriteString(inner[last:] + `"`)
+	return b.String()
 }
 
 // maxOverlap is the longest part that two values are expected to share.
@@ -570,24 +680,27 @@ func (s *Session) overlap(text string, i, n int, token string) (int, string) {
 	if end == i+n {
 		return n, token
 	}
-	all := text[i:end]
-	if known := s.index.all[all]; known != nil {
+	return end - i, s.join(text[i:end])
+}
+
+// join returns a placeholder for text that holds more than one value. The caller
+// holds mu.
+func (s *Session) join(all string) string {
+	if known := s.known(all); known != nil {
 		known.inWord = true
-		return end - i, known.token
+		return known.token
 	}
-	if known := s.joined[all]; known != nil {
-		return end - i, known.token
-	}
-	// A full session still has room here: learn stops the next request, and until
-	// then nothing may get lost.
+	// It is no phone number or name, whose other forms would count too. It isn't
+	// in the index: its parts are always found first. A full session still has
+	// room for it: learn stops the next request, and until then nothing may get
+	// lost.
+	e := entry{value: all, kind: Private}
+	token := s.token(e)
 	if len(s.byToken) < 2*maxValues {
-		// It isn't in the index: its parts are always found first.
-		e := entry{value: all, kind: Private}
-		token = s.token(e)
 		s.byToken[strings.ToLower(token)] = e
 		s.joined[all] = &indexed{all, token, Private, true}
 	}
-	return end - i, token
+	return token
 }
 
 // known returns what is known about a value that is hidden, or nil. The caller

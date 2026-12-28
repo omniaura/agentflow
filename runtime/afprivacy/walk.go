@@ -434,15 +434,23 @@ func (s *Session) replaceDeep(text string, answer bool, depth int) string {
 	s.mu.Unlock()
 	n := embedded(text)
 	if n == nil || depth >= maxDepth {
-		out, _ := s.replaceIn(text, false, answer)
-		if q := quoted(out); q != nil && depth < maxDepth {
-			if r := s.replaceDeep(q.str, answer, depth+1); r != q.str {
-				out = out[:q.at] + `"` + escapeJSON(r) + `"` + out[q.at+len(q.raw):]
-			}
+		if q := quoted(text); q != nil && depth < maxDepth {
+			return text[:q.at] + s.replaceString(q, answer, depth) + text[q.at+len(q.raw):]
 		}
+		out, _ := s.replaceIn(text, false, answer)
 		return out
 	}
 	return s.replaceLeaves(n, text, answer, depth)
+}
+
+// replaceString replaces the values in n, a JSON string, which may hold JSON.
+func (s *Session) replaceString(n *node, answer bool, depth int) string {
+	if (embedded(n.str) != nil || quoted(n.str) != nil) && depth < maxDepth {
+		if r := s.replaceDeep(n.str, answer, depth+1); r != n.str {
+			return `"` + escapeJSON(r) + `"`
+		}
+	}
+	return s.replaceQuoted(n, answer)
 }
 
 // replaceLeaves replaces the values in the strings, keys and numbers of n, which
