@@ -492,6 +492,11 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 		if p, _ := partAt(text, i+n, false); p != "" {
 			// "Ana Ruiz_first.pdf" is not about Ana's first name.
 			token = s.alias(text[i:i+n], token)
+		} else if form := token[strings.LastIndexByte(token, '_'):]; !digit(form[1]) {
+			// Nor is a 4 after a last name about the last 4 digits.
+			if p, _ := partAt(form+text[i+n:min(len(text), i+n+len("dashed"))], 0, false); p != form {
+				token = s.alias(text[i:i+n], token)
+			}
 		}
 		b.WriteString(text[last:i])
 		if mapped {

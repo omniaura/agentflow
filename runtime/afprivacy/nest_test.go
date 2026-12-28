@@ -269,7 +269,7 @@ func TestValuesThatOnlyLookListed(t *testing.T) {
 			t.Errorf("%s is private", v.Placeholder)
 		}
 	}
-	for _, text := range []string{`\BMaria`, `Lopez Lopez0\bLopez`} {
+	for _, text := range []string{`\BMaria`, `Lopez Lopez0\bLopez`, `Lopez\uLopez4`, "+1 200 000 0000dashed"} {
 		if show(s, redact(t, s, text)) != text {
 			t.Error(redact(t, s, text))
 		}
