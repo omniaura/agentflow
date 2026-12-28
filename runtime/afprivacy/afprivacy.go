@@ -459,9 +459,8 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 	last := 0
 	for i := 0; i < len(text); {
 		if answer {
-			if _, code, st := s.match(text, i); st == matchFull {
-				for i = code; i < len(text) && digit(text[i]); i++ {
-				}
+			if end := s.placeholderAt(text, i); end > 0 {
+				i = end
 				continue
 			}
 		}
@@ -488,6 +487,20 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 	}
 	b.WriteString(text[last:])
 	return b.String(), off
+}
+
+// placeholderAt returns the end of a placeholder of this session at text[i:],
+// or 0. The caller holds mu.
+func (s *Session) placeholderAt(text string, i int) int {
+	kind, code, st := s.match(text, i)
+	end := code + codeLen
+	if st != matchFull || end > len(text) || digitsOf(text[code:end]) != text[code:end] {
+		return 0
+	}
+	if _, ok := s.byToken[strings.ToLower(string(kind)+"_"+text[code:end])]; !ok {
+		return 0
+	}
+	return end
 }
 
 // alias returns another placeholder for value, for text that goes on as if it

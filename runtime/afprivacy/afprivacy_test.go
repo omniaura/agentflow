@@ -1305,3 +1305,16 @@ func TestAnswersNeverHoldValues(t *testing.T) {
 		t.Error(out)
 	}
 }
+
+// In the model's earlier words a placeholder stays, but a value that only
+// follows such a name doesn't.
+func TestValuesInOlderAnswersAreHidden(t *testing.T) {
+	s := newSession(t)
+	tok := redact(t, s, "maria@mail.test")
+	redact(t, s, "phone 4155550123, account number 73519264")
+	for in, want := range map[string]bool{"Phone_4155550123": false, "Account_73519264": false, "Email_maria@mail.test": false, tok + " and " + tok + "_domain": true, tok + "maria@mail.test": false, "Email_000000": true} {
+		if out := s.replaceAny(in, true); (out == in) != want || strings.Contains(out, "maria") || strings.Contains(out, "73519264") || strings.Contains(out, "4155550123") {
+			t.Errorf("%q was sent as %q", in, out)
+		}
+	}
+}
