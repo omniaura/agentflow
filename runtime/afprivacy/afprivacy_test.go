@@ -1289,8 +1289,8 @@ func TestRedactAnswerKeepsPlaceholders(t *testing.T) {
 		"in a string":  `"` + person + `"`,
 		"made up":      "Ask Person_000001 and Email_12345.",
 		"a label":      "The password: " + person + "_first, or " + email + ".",
-		"a JSON label": `{"password":"` + person + `","api_key":"` + email + `_domain","token":"Secret_000001"}`,
-		"a cue":        "Your API key is " + person + "_initials.",
+		"a JSON label": `{"password":"` + person + `","api_key":"` + email + `_domain","token":"` + person + `_last_spelled"}`,
+		"a cue":        "Your API key is " + person + "_initials, or " + person + "_first_spelled.",
 		"no value":     "Done.",
 	} {
 		values := s.Stats().Values
@@ -1362,6 +1362,24 @@ func TestRedactAnswerHidesValues(t *testing.T) {
 		}
 	}
 
+	// Somebody typed a kind and a real number. It's hidden, whoever repeats it.
+	for _, text := range []string{"Phone_4155550123", "Account_123456-7890", "Card_4111111111111111"} {
+		redact(text)
+		for _, form := range []string{text, "It is " + text + ".", `{"a":"` + text + `"}`} {
+			if out := answer(form); strings.Contains(out, text[strings.Index(text, "_")+1:]) {
+				t.Errorf("typed before: %q became %q", form, out)
+			}
+		}
+	}
+	redact("account number: 73519264")
+	redact("account number: 735192")
+	redact("see Account_735192")
+	for _, text := range []string{"Account_735192", "context_735192", "password: secret_2025", "password: private_123456", `{"password":"account_1234567"}`} {
+		if out := answer(text); out == text {
+			t.Errorf("%q is left", text)
+		}
+	}
+
 	in := `{"Ana Ruiz":"` + person + `","n":[4155550123],"s":"{\"to\":\"ana@mail.test\",\"who\":\"` + person + `_first\"}","password":"hunter2!"}`
 	out := answer(in)
 	if !json.Valid([]byte(out)) || strings.Count(out, person) != 3 {
@@ -1416,10 +1434,91 @@ func TestALabelledPlaceholderIsStillRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := strings.TrimPrefix(asked, "password: ")
-	if _, err := s.RedactAnswer(ctx, `{"password":"`+secret+`"}`); err != nil {
+	for _, form := range []string{"", "_spelled", "_last_spelled"} {
+		if _, err := s.RedactAnswer(ctx, `{"password":"`+secret+form+`"}`); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CheckToolCall(ctx, afagent.ToolCall{Name: "search", Arguments: `{"q":"` + secret + form + `"}`}); err == nil {
+			t.Errorf("the call with %q was made", form)
+		}
+	}
+}
+
+// A form is part of its placeholder, also where all of a field is one, or a contact's
+// name is the same word.
+func TestRedactAnswerKeepsForms(t *testing.T) {
+	ctx := context.Background()
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Ana Ruiz", "First Novak")} })
+	person, err := s.Redact(ctx, "Ana Ruiz")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CheckToolCall(ctx, afagent.ToolCall{Name: "search", Arguments: `{"q":"` + secret + `"}`}); err == nil {
-		t.Error("the call was made")
+	for _, typed := range []string{"meet first novak and First", "password: " + person + "_first"} {
+		if _, err := s.Redact(ctx, typed); err != nil {
+			t.Fatal(err)
+		}
 	}
+	for _, text := range []string{"Hi " + person + "_first", `{"a":"` + person + `_first"}`, person + "_first"} {
+		if out, err := s.RedactAnswer(ctx, text); err != nil || out != text {
+			t.Errorf("%q became %q, %v", text, out, err)
+		}
+	}
+}
+
+// Reading a long answer takes time in step with its length.
+func TestLongAnswersAreReadFast(t *testing.T) {
+	s := newSession(t)
+	ctx := context.Background()
+	asked, err := s.Redact(ctx, "bo@mail.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	took := func(n int) time.Duration {
+		text := strings.Repeat(asked+" ana@mail.test ", n)
+		start := time.Now()
+		if _, err := s.RedactAnswer(ctx, text); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(start)
+	}
+	took(2000)
+	if short, long := took(2500), took(40000); long > 80*short+time.Second {
+		t.Errorf("16 times the text took %v, before %v", long, short)
+	}
+}
+
+// A known value that Redact hides in a text isn't left by RedactAnswer either.
+func FuzzAnswersHideWhatQuestionsHide(f *testing.F) {
+	values := []string{"4155550123", "735192", "123456-7890", "ana@mail.test", "Ruiz", "hunter2!"}
+	for _, v := range values {
+		for _, form := range []string{"%s", "Phone_%s", "Person_%s_first", "password: Secret_%s", `{"a":"Account_%s"}`, `{"Card_%s":["x"]}`, "text_%s_last_spelled", `Email\_%s`} {
+			f.Add(fmt.Sprintf(form, v), "see "+fmt.Sprintf(form, v))
+		}
+	}
+	f.Fuzz(func(t *testing.T, text, typed string) {
+		ctx := context.Background()
+		both := func(answer bool) string {
+			s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Ana Ruiz")} })
+			for _, before := range []string{"Call +1 415-555-0123", "account number: 735192", "account number: 123456-7890", "ana@mail.test", "Ana Ruiz", "password: hunter2!", typed} {
+				if _, err := s.Redact(ctx, before); err != nil {
+					t.Skip()
+				}
+			}
+			read := s.Redact
+			if answer {
+				read = s.RedactAnswer
+			}
+			out, err := read(ctx, text)
+			if err != nil {
+				t.Skip()
+			}
+			return out
+		}
+		question, answer := both(false), both(true)
+		for _, v := range values {
+			if strings.Contains(answer, v) && !strings.Contains(question, v) {
+				t.Errorf("%q after %q: %q is hidden in the question %q and left in the answer %q", text, typed, v, question, answer)
+			}
+		}
+	})
 }

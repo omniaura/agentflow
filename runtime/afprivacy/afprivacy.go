@@ -304,8 +304,10 @@ func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
 }
 
 // RedactAnswer is RedactJSON for text the model wrote, such as an answer that is sent
-// on to be embedded or checked. The placeholders in it stay, where the other methods
-// take them for text that only looks like one and replace them.
+// on to be embedded or checked. The session's placeholders in it stay, where the other
+// methods take them for text that only looks like one and replace them. Codes that the
+// model made up stay too, unless there is a value in them or a detector takes them for
+// one, as after "password:".
 func (s *Session) RedactAnswer(ctx context.Context, text string) (string, error) {
 	return s.redactJSON(ctx, text, true)
 }
@@ -379,10 +381,11 @@ func (s *Session) learn(ctx context.Context, text string, answer bool) error {
 	}
 	if answer && len(spans) > 0 {
 		// "password: Person_482193_first" has no password: what a detector finds in
-		// nothing but a placeholder, or in its name, isn't a value.
-		codes := s.codeSpans(text)
+		// nothing but a placeholder of the session, or in its name, isn't a value.
+		own := s.ownSpans(text)
 		spans = slices.DeleteFunc(spans, func(sp Span) bool {
-			return slices.ContainsFunc(codes, func(c Span) bool { return c.Start <= sp.Start && sp.End <= c.End })
+			i, _ := slices.BinarySearchFunc(own, sp.End, func(o Span, end int) int { return o.End - end })
+			return i < len(own) && own[i].Start <= sp.Start
 		})
 	}
 	for i := 0; i < len(text) && !answer; i++ {
@@ -423,20 +426,16 @@ func (s *Session) learn(ctx context.Context, text string, answer bool) error {
 	return nil
 }
 
-// codeSpans returns where text has what looks like a placeholder, with its form. One more
-// digit than a code has may be a slip of the model. Many more are a number.
-func (s *Session) codeSpans(text string) []Span {
+// ownSpans returns where text has a placeholder of this session, with its form, in order.
+func (s *Session) ownSpans(text string) []Span {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []Span
 	for i := 0; i < len(text); i++ {
-		_, code, st := s.match(text, i)
-		if st != matchFull {
+		if i > 0 && alnum(text[i-1]) {
 			continue
 		}
-		end := code
-		for end < len(text) && digit(text[end]) {
-			end++
-		}
-		if n := end - code; n >= minCode && n <= codeLen+1 {
+		if end := s.tokenAt(text, i); end > 0 {
 			end += formAt(text, end)
 			out = append(out, Span{Start: i, End: end})
 			i = end - 1
@@ -692,30 +691,51 @@ func (s *Session) known(value string) *indexed {
 	return s.joined[value]
 }
 
-// placeholderAt returns the end of a placeholder of this session at text[i:],
-// or 0. The caller holds mu.
-func (s *Session) placeholderAt(text string, i int) int {
+// tokenAt returns the end of a placeholder that this session made at text[i:], or 0. The
+// caller holds mu.
+func (s *Session) tokenAt(text string, i int) int {
 	kind, code, st := s.match(text, i)
+	end := code + codeLen
+	if st != matchFull || end > len(text) || digitsOf(text[code:end]) != text[code:end] {
+		return 0
+	}
+	if _, ok := s.byToken[strings.ToLower(string(kind)+"_"+text[code:end])]; !ok {
+		return 0
+	}
+	return end
+}
+
+// placeholderAt is tokenAt, and also finds a code that the model made up or altered and
+// somebody has repeated: it is its own text. The caller holds mu.
+func (s *Session) placeholderAt(text string, i int) int {
+	if end := s.tokenAt(text, i); end > 0 {
+		return end
+	}
+	_, code, st := s.match(text, i)
 	if st != matchFull {
 		return 0
 	}
-	// One that the model made up or altered is its own text, also when somebody
-	// repeats it.
-	run := code
-	for run < len(text) && digit(text[run]) {
-		run++
+	end := code
+	for end < len(text) && digit(text[end]) {
+		end++
 	}
-	if known := s.index.all[text[i:run]]; known != nil && known.kind == literal {
-		return run
-	}
-	end := code + codeLen
-	if end > len(text) || digitsOf(text[code:end]) != text[code:end] {
+	// One more digit than a code has may be a slip of the model. Many more are a number.
+	if known := s.index.all[text[i:end]]; known == nil || known.kind != literal || end-code > codeLen+1 {
 		return 0
 	}
-	if _, ok := s.byToken[strings.ToLower(string(kind)+"_"+text[code:end])]; ok {
-		return end
+	for j := i + 1; j < end; j++ {
+		if n, _ := s.index.at(text, j); n > 0 {
+			return 0 // "Account_123456" of somebody whose account that is.
+		}
 	}
-	return 0
+	return end
+}
+
+// isPlaceholder reports whether text is nothing but a placeholder, with or without a
+// form. The caller holds mu.
+func (s *Session) isPlaceholder(text string) bool {
+	end := s.placeholderAt(text, 0)
+	return end > 0 && end+formAt(text, end) == len(text)
 }
 
 // alias returns another placeholder for value, for text that goes on as if it
