@@ -12,8 +12,8 @@ import (
 	"github.com/omniaura/agentflow/runtime/afagent"
 )
 
-// Wrap returns m with private values kept out of its requests. The caller
-// gives and gets real values. Put wrappers that log or store requests inside,
+// Wrap returns m with private values kept out of its requests. The caller gives
+// real values, and gets answers with placeholders: see Values. Put wrappers that log or store requests inside,
 // as in session.Wrap(afmodel.Meter(m, record)), and they see placeholders.
 func (s *Session) Wrap(m afagent.Model) afagent.Model {
 	return afagent.ModelFunc(func(ctx context.Context, req afagent.Request) (afagent.Response, error) {
@@ -108,7 +108,6 @@ func (x *exchange) request(ctx context.Context, req afagent.Request) (afagent.Re
 		}
 	}
 	if req.Output != nil {
-		x.jsonText = true
 		out := *req.Output
 		req.Output = &out
 		str(&out.Description)
@@ -150,38 +149,21 @@ func textual(mime string) bool {
 	return strings.HasPrefix(mime, "text/") || mime == "application/json" || mime == "application/xml" || strings.HasSuffix(mime, "+json") || strings.HasSuffix(mime, "+xml")
 }
 
-// callbacks restores streamed output, and returns what to call when the
-// model is done.
+// callbacks restores streamed tool arguments, and returns what to call when
+// the model is done. Text and reasoning stay as they are.
 func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
-	text, reasoning := x.restorer(x.textMode(), RestoreArgs), x.restorer(modeText, RestoreArgs)
 	type args struct {
 		*restorer
 		id, name string
 		begun    bool
 	}
-	// Texts can take turns, so each one ends only when it is over.
+	// Calls can take turns, so each one ends only when it is over.
 	var calls []*args
-	onText, onReasoning, onDone := req.OnText, req.OnReasoning, req.OnReasoningDone
 	onDelta, onCall := req.OnToolCallDelta, req.OnToolCallDone
-	send := func(to func(string), s string) {
-		if to != nil && s != "" {
-			to(s)
-		}
-	}
 	endCall := func(c *args) {
 		if rest := c.flush(); rest != "" && onDelta != nil {
 			onDelta(c.id, c.name, rest)
 		}
-	}
-	if onText != nil {
-		// An empty text is a sign of life for a watchdog.
-		req.OnText = func(s string) { onText(text.push(s)) }
-	}
-	if onReasoning != nil {
-		req.OnReasoning = func(s string) { onReasoning(reasoning.push(s)) }
-	}
-	if onDone != nil {
-		req.OnReasoningDone = func() { send(onReasoning, reasoning.flush()); onDone() }
 	}
 	if onDelta != nil {
 		req.OnToolCallDelta = func(id, name, delta string) {
@@ -191,7 +173,7 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 				i = slices.IndexFunc(calls, func(c *args) bool { return c.id == id })
 			}
 			if i < 0 {
-				calls = append(calls, &args{restorer: x.restorer(modeArgs, x.s.action(name)), id: id, name: name})
+				calls = append(calls, &args{restorer: x.s.restorer(x.ctx, modeArgs, x.s.action(name)), id: id, name: name})
 				i = len(calls) - 1
 			}
 			if c := calls[i]; name != "" && name != c.name {
@@ -224,9 +206,6 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 		}
 	}
 	return func(cut bool) {
-		text.cut, reasoning.cut = cut, cut
-		send(onReasoning, reasoning.flush())
-		send(onText, text.flush())
 		for _, c := range calls {
 			c.cut = cut
 			endCall(c)
@@ -236,17 +215,10 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 
 func (x *exchange) response(resp afagent.Response) afagent.Response {
 	m := &resp.Message
-	// A caller may show the content and then the parts.
-	reply := &addressScan{}
-	m.Content, _ = x.whole(m.Content, x.textMode(), RestoreArgs, reply)
-	m.Parts = slices.Clone(m.Parts)
-	for i := range m.Parts {
-		m.Parts[i].Text, _ = x.whole(m.Parts[i].Text, x.textMode(), RestoreArgs, reply)
-	}
 	m.ToolCalls = slices.Clone(m.ToolCalls)
 	for i := range m.ToolCalls {
 		c := &m.ToolCalls[i]
-		c.Arguments, _ = x.whole(c.Arguments, modeArgs, x.s.action(c.Name), nil)
+		c.Arguments = x.s.restorer(x.ctx, modeArgs, x.s.action(c.Name)).whole(c.Arguments)
 	}
 	if m.Native != nil {
 		native := *m.Native
@@ -258,7 +230,7 @@ func (x *exchange) response(resp afagent.Response) afagent.Response {
 			m.Native = nil
 			return resp
 		}
-		x.restore(n, "", nil, nil, &addressScan{})
+		x.restore(n, nil)
 		native.Data = json.RawMessage(n.String())
 		m.Native.Data = native.Data
 	}

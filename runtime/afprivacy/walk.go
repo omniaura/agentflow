@@ -60,8 +60,8 @@ type slot struct {
 	doc *offsets
 	// answer means the model wrote it.
 	answer bool
-	// signature is that of the block of reasoning it is in, if any.
-	signature string
+	// signed means that it is in a block whose signature covers its text.
+	signed bool
 	// encode, when set, encodes the text of a file that n holds.
 	encode func(text string) string
 	text   string
@@ -132,8 +132,8 @@ func (w *walker) walk(n *node, key string, parent *node) {
 		if n.text("role") == "assistant" {
 			w.from(start, func(sl *slot) { sl.answer = true })
 		}
-		if signature := n.text("signature"); signature != "" {
-			w.from(start, func(sl *slot) { sl.signature = signature })
+		if n.text("signature") != "" {
+			w.from(start, func(sl *slot) { sl.signed = true })
 		}
 	case '[':
 		for _, v := range n.vals {
@@ -260,37 +260,27 @@ func (w *walker) redact(ctx context.Context, roots ...*node) error {
 	s := w.s
 	for _, sl := range w.slots {
 		if sl.encode != nil {
-			if err := s.learnAny(ctx, sl.text); err != nil {
+			if err := s.learnDeep(ctx, sl.text, 0, false); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := s.learnNode(ctx, sl.n); err != nil {
+		if err := s.learnNode(ctx, sl.n, sl.answer); err != nil {
 			return err
 		}
 	}
 	for _, n := range roots {
 		s.dropStale(n)
 	}
-	w.replace(roots)
-	return nil
-}
-
-// replace puts placeholders in all texts.
-func (w *walker) replace(roots []*node) {
-	s := w.s
-	changed := map[signedText]bool{}
 	for _, sl := range w.slots {
 		switch {
+		case sl.signed:
+			// It holds no value, or dropStale has removed it. Another request
+			// of this session may have found one since: then this one goes out
+			// as the model wrote it, which the provider has seen.
 		case sl.n.kind == 0:
 			if out := s.replace(sl.n.raw); out != sl.n.raw {
 				*sl.n = *stringNode(out)
-			}
-		case sl.signature != "":
-			out, ok := s.replayed(signedText{sl.signature, sl.n.str})
-			sl.n.setStr(out)
-			if !ok {
-				changed[signedText{sl.signature, out}] = true
 			}
 		case sl.encode != nil:
 			if out := s.replaceAny(sl.text, false); out != sl.text {
@@ -304,43 +294,25 @@ func (w *walker) replace(roots []*node) {
 			sl.n.setStr(s.replaceAny(sl.n.str, sl.answer))
 		}
 	}
-	if len(changed) > 0 {
-		// Another request of this session has found a value since dropStale.
-		for _, n := range roots {
-			dropRoot(n, func(t signedText) bool { return changed[t] })
-		}
-	}
-}
-
-// replayed returns what the model wrote for a restored text it signed, and
-// whether that can be sent as it was signed.
-func (s *Session) replayed(t signedText) (string, bool) {
-	s.mu.Lock()
-	raw, ok := s.replay[t]
-	s.mu.Unlock()
-	if ok {
-		t.text = raw
-	}
-	out := s.replaceAny(t.text, true)
-	return out, out == t.text
+	return nil
 }
 
 // learnNode learns a string, or a number such as {"phone": 4155550123}, for
 // which node.str is the key.
-func (s *Session) learnNode(ctx context.Context, n *node) error {
+func (s *Session) learnNode(ctx context.Context, n *node, answer bool) error {
 	if n.kind == 0 {
-		return s.learn(ctx, spaced(n.str)+": "+n.raw)
+		return s.learn(ctx, spaced(n.str)+": "+n.raw, answer)
 	}
-	return s.learnLabelled(ctx, n.label, n.str, 0)
+	return s.learnLabelled(ctx, n.label, n.str, 0, answer)
 }
 
 // learnLabelled learns the string at a key, which may be the label of its
 // value: {"password": "..."}.
-func (s *Session) learnLabelled(ctx context.Context, label, text string, depth int) error {
+func (s *Session) learnLabelled(ctx context.Context, label, text string, depth int, answer bool) error {
 	if label != "" && len(text) <= 128 && embedded(text) == nil {
-		return s.learn(ctx, spaced(label)+": "+text)
+		return s.learn(ctx, spaced(label)+": "+text, answer)
 	}
-	return s.learnDeep(ctx, text, depth)
+	return s.learnDeep(ctx, text, depth, answer)
 }
 
 // embedded parses text that is JSON itself, such as most tool results and
@@ -404,18 +376,16 @@ func spaced(key string) string {
 	return b.String()
 }
 
-func (s *Session) learnAny(ctx context.Context, text string) error { return s.learnDeep(ctx, text, 0) }
-
-func (s *Session) learnDeep(ctx context.Context, text string, depth int) error {
+func (s *Session) learnDeep(ctx context.Context, text string, depth int, answer bool) error {
 	n := embedded(text)
 	if n == nil || depth >= maxDepth {
-		return s.learn(ctx, text)
+		return s.learn(ctx, text, answer)
 	}
 	return leaves(n, "", func(v *node) error {
 		if v.kind == 0 {
-			return s.learn(ctx, spaced(v.str)+": "+v.raw)
+			return s.learn(ctx, spaced(v.str)+": "+v.raw, answer)
 		}
-		return s.learnLabelled(ctx, v.label, v.str, depth+1)
+		return s.learnLabelled(ctx, v.label, v.str, depth+1, answer)
 	})
 }
 
@@ -524,50 +494,20 @@ func rejectsPlaceholder(pattern string) bool {
 
 // exchange is one request and its answer.
 type exchange struct {
-	s *Session
-	// jsonText means the answer's text is JSON, by a structured output.
-	jsonText bool
-	docs     []*offsets
+	s    *Session
+	docs []*offsets
 	// tools are the tool names by the ID their events refer to.
 	tools map[string]string
 	// begun has the calls of a chat stream whose arguments have begun.
 	begun map[string]bool
+	// open are the arguments that a stream is sending, and calls all of them.
 	open  []*channel
-	// texts are all channels, to map positions in finished text.
-	texts map[string]*channel
-	// replies are the streamed replies: one, or one for each choice.
-	replies map[string]*replyText
-	// items are the places of a Responses reply's items by their IDs, and
-	// lastItem is the highest one.
-	items    map[string]int
-	lastItem int
-	// owners are the IDs that text events, and events about whole items, give
-	// for the item at each place.
-	owners map[owner]string
-	// restarts counts, for reasoning without an index, the texts at its place.
-	restarts map[string]int
-	// signatures has the signature of each block of a stream.
-	signatures map[string]string
-	// repeated has the texts of an event that the stream has sent already.
-	repeated map[*node]*channel
-	ctx      context.Context
+	calls map[string]*channel
+	ctx   context.Context
 }
 
 func (s *Session) exchange(ctx context.Context) *exchange {
-	return &exchange{s: s, tools: map[string]string{}, begun: map[string]bool{}, texts: map[string]*channel{}, signatures: map[string]string{}, replies: map[string]*replyText{}, items: map[string]int{}, lastItem: -1, owners: map[owner]string{}, restarts: map[string]int{}, ctx: ctx}
-}
-
-func (x *exchange) restorer(m mode, a ToolAction) *restorer {
-	r := x.s.restorer(m, a)
-	r.ctx = x.ctx
-	return r
-}
-
-func (x *exchange) textMode() mode {
-	if x.jsonText {
-		return modeJSON
-	}
-	return modeText
+	return &exchange{s: s, tools: map[string]string{}, begun: map[string]bool{}, calls: map[string]*channel{}, ctx: ctx}
 }
 
 // toolName is the tool that n, an item or an event about one, calls.
@@ -590,162 +530,66 @@ func (s *Session) action(tool string) ToolAction {
 	return s.cfg.Tool(tool)
 }
 
-// whole restores a complete string.
-func (s *Session) whole(text string, m mode, a ToolAction) (string, position) {
-	return s.restorer(m, a).whole(text)
-}
-
-// whole is Session.whole for a text of this answer. Texts of one reply share
-// a scan: a client may join them.
-func (x *exchange) whole(text string, m mode, a ToolAction, scan *addressScan) (string, position) {
-	r := x.restorer(m, a)
-	if scan != nil {
-		r.image = scan
+// hostCall reports a call that the host runs, by the type of the block or the
+// event about it. One that the provider runs, such as a web search, has
+// already run with the placeholders, and is a part of the answer.
+func hostCall(typ string) bool {
+	switch typ {
+	case "", "function", "tool_use", "function_call", "custom", "custom_tool_call":
+		return true
 	}
-	return r.whole(text)
+	return strings.HasPrefix(typ, "response.function_call_arguments.") || strings.HasPrefix(typ, "response.custom_tool_call_input.")
 }
 
-// position maps a position in a text, which ends a range or not, to where it is
-// in the text a user sees.
-type position func(pos int, end bool) int
-
-func (r *restorer) whole(text string) (string, position) {
-	out := r.push(text)
-	out += r.flush()
-	if out != text {
-		return out, r.position
-	}
-	return out, nil
-}
-
-// remember keeps what the model wrote for a text it signs.
-func (s *Session) remember(restored signedText, raw string) {
-	if restored.text == raw || restored.signature == "" {
+// restore puts values in the arguments of an answer's tool calls. skip holds
+// strings that a stream's channels restore.
+func (x *exchange) restore(n *node, skip map[*node]bool) {
+	if n.kind == '[' {
+		for _, v := range n.vals {
+			x.restore(v, skip)
+		}
 		return
 	}
-	s.mu.Lock()
-	s.replay[restored] = raw
-	s.mu.Unlock()
-}
-
-// restore puts values back in an answer's complete strings. skip holds
-// strings that a stream's channels restore, and scan is where the reply's text
-// stands.
-func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]bool, scan *addressScan) {
-	switch n.kind {
-	case '{':
-		if typ := n.text("type"); (key == "content" && isItem(parent) || key == "part" && !reasoning(typ)) && !knownPart(typ) {
-			// A client may show it with the reply's texts.
-			scan = &addressScan{}
-			scan.unclear()
-		} else if key == "choices" || strings.Contains(typ, "reasoning") || reasoning(typ) {
-			// Another reply, or no part of it.
-			scan = &addressScan{}
-		}
-		x.mapCitation(n)
-		signed := n.text("signature") != ""
-		refused := false
-		for i, k := range n.keys {
-			v := n.vals[i]
-			if refused && k.str == "content" && (v.kind != 0 && (v.kind != '"' || v.str != "")) {
-				// A client shows the content first.
-				scan.unclear()
-			}
-			refused = refused || k.str == "refusal" && v.kind != 0 && (v.kind != '"' || v.str != "")
-		}
-		var off position
-		var annotated *node
-		for i, k := range n.keys {
-			v := n.vals[i]
-			switch c := x.repeated[v]; {
-			case skip[v]:
-			case c != nil:
-				off = c.position
-				v.setStr(c.out.String())
-			case v.kind == '{' && k.str == "input" && n.get("name") != nil:
+	if n.kind != '{' {
+		return
+	}
+	x.mapCitation(n)
+	host := hostCall(n.text("type"))
+	for i, k := range n.keys {
+		v := n.vals[i]
+		switch {
+		case skip[v], k.str == "error":
+		case k.str == "input" && v.kind == '{' && n.get("name") != nil:
+			if host {
 				x.restoreArgs(v, x.s.action(n.text("name")))
-			case k.str == "error":
-				// More likely to be logged than shown: placeholders stay.
-			case v.kind == '"' && k.str == "input" && (x.toolName(n) != "" || strings.Contains(n.text("type"), "tool_call")):
-				out, _ := x.whole(v.str, modeValue, x.s.action(x.toolName(n)), nil)
-				v.setStr(out)
-			case v.kind == '"' && k.str == "arguments":
-				out, _ := x.whole(v.str, modeArgs, x.s.action(x.toolName(n)), nil)
-				v.setStr(out)
-			case signed && v.kind == '"' && (k.str == "text" || k.str == "thinking" || k.str == "summary"):
-				m, in := modeText, (*addressScan)(nil)
-				if typ := n.text("type"); k.str == "text" && typ != "thinking" {
-					in = scan
-					if typ == "text" || typ == "output_text" {
-						m = x.textMode()
-					}
-				}
-				out, _ := x.whole(v.str, m, RestoreArgs, in)
-				x.s.remember(signedText{n.text("signature"), out}, v.str)
-				v.setStr(out)
-			case v.kind == '"' && (k.str == "text" || k.str == "content" || k.str == "refusal"):
-				var out string
-				if typ := n.text("type"); k.str == "refusal" || strings.Contains(typ, "reasoning") || strings.Contains(typ, "summary") {
-					out, _ = x.whole(v.str, modeText, RestoreArgs, scan)
-				} else {
-					out, off = x.whole(v.str, x.textMode(), RestoreArgs, scan)
-				}
-				v.setStr(out)
-			case k.str == "annotations" && v.kind == '[':
-				annotated = v
-				x.restore(v, k.str, n, skip, scan)
-			default:
-				x.restore(v, k.str, n, skip, scan)
 			}
-		}
-		if annotated != nil {
-			mapAnnotations(annotated, off)
-		}
-	case '[':
-		for _, v := range n.vals {
-			x.restore(v, key, parent, skip, scan)
-		}
-	case '"':
-		if !fixedAt(key, parent) && !media[key] && key != "data" {
-			if !scan.over {
-				scan = nil
+		case v.kind == '"' && (k.str == "arguments" || k.str == "input") && host && (k.str == "arguments" || x.toolName(n) != ""):
+			m := modeArgs
+			if k.str == "input" {
+				// Any text, not JSON.
+				m = modeValue
 			}
-			out, _ := x.whole(n.str, modeText, RestoreArgs, scan)
-			n.setStr(out)
+			v.setStr(x.s.restorer(x.ctx, m, x.s.action(x.toolName(n))).whole(v.str))
+		default:
+			x.restore(v, skip)
 		}
 	}
 }
-
-// isItem reports a message item of the Responses API. A reply of the Messages
-// API has the same type, and parts of many kinds.
-func isItem(n *node) bool {
-	return n.text("type") == "message" && n.get("model") == nil && n.get("stop_reason") == nil && n.get("usage") == nil
-}
-
-func reasoning(typ string) bool {
-	return typ == "reasoning_text" || typ == "summary_text"
-}
-
-// knownPart reports a type of the parts of a reply that exchange.repeats
-// handles.
-func knownPart(typ string) bool { return typ == "output_text" || typ == "text" || typ == "refusal" }
 
 // restoreArgs restores tool arguments that are a JSON object.
 func (x *exchange) restoreArgs(n *node, a ToolAction) {
-	for i, k := range n.keys {
-		out, _ := x.whole(k.str, modeValue, a, nil)
-		k.setStr(out)
-		x.restoreArgs(n.vals[i], a)
-	}
-	if n.kind == '[' {
-		for _, v := range n.vals {
-			x.restoreArgs(v, a)
+	set := func(n *node) {
+		if n.kind == '"' {
+			n.setStr(x.s.restorer(x.ctx, modeValue, a).whole(n.str))
 		}
 	}
-	if n.kind == '"' {
-		out, _ := x.whole(n.str, modeValue, a, nil)
-		n.setStr(out)
+	for _, k := range n.keys {
+		set(k)
 	}
+	for _, v := range n.vals {
+		x.restoreArgs(v, a)
+	}
+	set(n)
 }
 
 func number0(n *node, key string) (int, bool) {
@@ -757,40 +601,19 @@ func number0(n *node, key string) (int, bool) {
 	return i, err == nil
 }
 
-func mapRange(n *node, start, end string, off position) {
-	if s, ok := number0(n, start); ok {
-		n.put(start, &node{raw: strconv.Itoa(off(s, false))})
-	}
-	if e, ok := number0(n, end); ok {
-		n.put(end, &node{raw: strconv.Itoa(off(e, true))})
-	}
-}
-
 // mapCitation moves a citation's range from the document the model read to
 // the host's document.
 func (x *exchange) mapCitation(n *node) {
 	if n.text("type") != "char_location" {
 		return
 	}
-	if d, ok := number0(n, "document_index"); ok && d >= 0 && d < len(x.docs) && x.docs[d] != nil {
-		mapRange(n, "start_char_index", "end_char_index", x.docs[d].at)
-	}
-}
-
-// mapAnnotations moves annotations' ranges from the model's text to the
-// restored text.
-func mapAnnotations(list *node, off position) {
-	if off == nil {
+	d, ok := number0(n, "document_index")
+	if !ok || d < 0 || d >= len(x.docs) || x.docs[d] == nil {
 		return
 	}
-	for _, a := range list.vals {
-		mapAnnotation(a, off)
-	}
-}
-
-func mapAnnotation(a *node, off position) {
-	mapRange(a, "start_index", "end_index", off)
-	if c := a.get("url_citation"); c != nil {
-		mapRange(c, "start_index", "end_index", off)
+	for key, end := range map[string]bool{"start_char_index": false, "end_char_index": true} {
+		if at, ok := number0(n, key); ok {
+			n.put(key, &node{raw: strconv.Itoa(x.docs[d].at(at, end))})
+		}
 	}
 }
