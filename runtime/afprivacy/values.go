@@ -27,7 +27,8 @@ func (v Value) Format(f fmt.State, _ rune) { io.WriteString(f, v.Placeholder) }
 // listed placeholder starts, it takes the longest one that fits, such as
 // Person_300121_first and not Person_300121, writes its value and goes on after
 // it. It never looks at what it wrote: a value may itself look like a
-// placeholder. Letter case counts, and a placeholder needs no space around it.
+// placeholder. Letter case counts, a placeholder needs no space around it, and
+// each _ of it may have up to two backslashes before it.
 //
 // A value is any text. It may hold <, & or a line break, so it goes in as text and
 // not as HTML, never in an address, an attribute, a command or a query, and never
@@ -73,7 +74,7 @@ func (s *Session) Values(answer string) []Value {
 			bare := end
 			if value, end = e.form(answer, end); end > bare {
 				// More letters make it another word, such as _firstname.
-				if n := wordEnd(answer, end); n > end && !s.inWord(value) {
+				if n := wordEnd(answer, end); n > end && !s.inWord(value) && !s.starts(answer, end) {
 					value, end = "", n
 				}
 			}
@@ -101,6 +102,13 @@ func (s *Session) Values(answer string) []Value {
 		last, i = end, end-1
 	}
 	return out
+}
+
+// starts reports whether a placeholder starts at text[i:].
+func (s *Session) starts(text string, i int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.placeholderAt(text, i) > 0
 }
 
 // inWord reports whether value is hidden within a word too, so that its

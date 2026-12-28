@@ -238,7 +238,7 @@ func (r *restorer) run(final bool) string {
 					value, end, wait = r.form(e, text, end, final)
 				}
 				if !wait && (e.kind != literal || e.alias != "") && value != "" {
-					known, wait = r.stands(text, i, end, value, final)
+					known, wait = r.stands(text[last:i], text[end:], value, final)
 				}
 				if wait {
 					return hold(i)
@@ -262,12 +262,7 @@ func (r *restorer) run(final bool) string {
 			if r.mode == modeArgs {
 				least = 1
 			}
-			// After a backslash, a value such as u0041 would change how the text
-			// before it reads.
-			escape := strings.HasSuffix(r.before, `\`) && value[0] == 'u' && hexDigits(value[1:]) == min(4, len(value)-1)
-			if value, known = r.text.place(value, least); escape {
-				known = false
-			}
+			value, known = r.text.place(value, least)
 		}
 		out := r.resolve(kind, value, known)
 		b.WriteString(out)
@@ -339,10 +334,10 @@ var argForms = map[string]bool{"_first": true, "_last": true, "_digits": true, "
 // lookahead is the most text after a value that says whether it stands alone.
 const lookahead = maxEscape + 16
 
-// stands reports whether a value at text[start:end] will stand on its own.
+// stands reports whether a value between before and rest will stand on its own.
 // One glued to other letters, as in xANAx, couldn't be found and hidden again
 // when the call is sent later.
-func (r *restorer) stands(text string, start, end int, value string, final bool) (ok, wait bool) {
+func (r *restorer) stands(before, rest, value string, final bool) (ok, wait bool) {
 	r.s.mu.Lock()
 	known := r.s.index.all[value]
 	inWord := known != nil && known.inWord
@@ -350,9 +345,8 @@ func (r *restorer) stands(text string, start, end int, value string, final bool)
 	if inWord {
 		return true, false
 	}
-	before := r.before + text[max(0, start-16):start]
+	before = r.before + before
 	before = before[max(0, len(before)-16):]
-	rest := text[end:]
 	if !final && len(rest) < lookahead && (rest == "" || rest[0] == 's' || rest[0] == '\\' || rest[0] >= utf8.RuneSelf) {
 		// What follows is not clear yet.
 		return false, true

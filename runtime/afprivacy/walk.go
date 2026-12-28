@@ -515,12 +515,12 @@ func (s *Session) exchange(ctx context.Context) *exchange {
 // when n says another name than its call had before.
 func (x *exchange) toolName(n *node) string {
 	name, was := n.text("name"), ""
-	if id := n.text("id"); id != "" {
-		was = x.tools[id]
-	} else if n.text("type") != "" && strings.HasPrefix(n.text("type"), "response.") {
+	if strings.HasPrefix(n.text("type"), "response.") {
 		if was = x.tools[callScope(n)]; was == "" {
 			return ""
 		}
+	} else if id := n.text("id"); id != "" {
+		was = x.tools[id]
 	}
 	if name != "" && was != "" && name != was {
 		return ""

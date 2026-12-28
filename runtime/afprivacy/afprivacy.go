@@ -328,21 +328,25 @@ func (s *Session) learn(ctx context.Context, text string, answer bool) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(spans) > 0 {
-		// What a detector finds may start or end inside a known value, as
-		// when digits stand before a phone number: hide both as one.
-		for i := 0; i < len(text); i++ {
-			if n, _ := s.index.at(text, i); n > 0 {
-				spans = append(spans, Span{Start: i, End: i + n, Kind: s.index.all[text[i:i+n]].kind})
-				i += n - 1
-			}
+	// known has the spans that are replaced as they are.
+	known := map[Span]bool{}
+	// What a detector finds may start or end inside a known value, as when digits
+	// stand before a phone number, and so may another known value: hide both as one.
+	for i := range len(text) {
+		if n, _ := s.index.at(text, i); n > 0 {
+			known[Span{Start: i, End: i + n}] = true
+			spans = append(spans, Span{Start: i, End: i + n, Kind: s.index.all[text[i:i+n]].kind})
 		}
 	}
 	for _, sp := range merge(spans) {
+		value := text[sp.Start:sp.End]
+		if known[Span{Start: sp.Start, End: sp.End}] {
+			continue
+		}
 		if len(s.byToken) >= maxValues {
 			return errors.New("afprivacy: too many private values for one session")
 		}
-		s.add(entry{value: text[sp.Start:sp.End], kind: sp.Kind}, sp.Of, !bounded(text, sp.Start, sp.End))
+		s.add(entry{value: value, kind: sp.Kind}, sp.Of, !bounded(text, sp.Start, sp.End))
 	}
 	if len(s.scanned) >= maxScanned {
 		clear(s.scanned)
@@ -596,7 +600,7 @@ func (x *valueIndex) at(text string, i int) (int, string) {
 		return 0, ""
 	}
 	fits := func(v string) *indexed {
-		if c := x.all[v]; c != nil && (c.inWord || bounded(text, i, i+len(v))) {
+		if c := x.all[v]; c != nil && (c.inWord || bounded(text, i, i+len(v)) || boundedAsIs(text, i, i+len(v))) {
 			return c
 		}
 		return nil
@@ -659,6 +663,23 @@ func bounded(text string, start, end int) bool {
 		return true
 	}
 	next, _ := runeAfter(text[end+n:])
+	return after == 's' && !wordy(next)
+}
+
+// boundedAsIs is bounded for text in which a backslash is only that: which one it
+// is can't be told from the text. A value is hidden if either says so, and
+// goes into a tool's arguments only if bounded does, so it is always found there.
+func boundedAsIs(text string, start, end int) bool {
+	first, _ := utf8.DecodeRuneInString(text[start:end])
+	last, _ := utf8.DecodeLastRuneInString(text[start:end])
+	if before, _ := runeBefore(text[:start]); glued(before, first) {
+		return false
+	}
+	after, n := utf8.DecodeRuneInString(text[end:])
+	if n == 0 || !glued(last, after) {
+		return true
+	}
+	next, _ := utf8.DecodeRuneInString(text[end+n:])
 	return after == 's' && !wordy(next)
 }
 

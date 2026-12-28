@@ -374,12 +374,12 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 	}
 	typ := n.text("type")
 	switch {
-	case strings.HasPrefix(typ, "content_block_") && index(n) == noPlace:
+	case strings.HasPrefix(typ, "content_block_") && index(n) == noPlace, digits(n.get("output_index")) == noPlace:
 		return nil, nil, ErrOrder
 	case typ == "content_block_start":
 		block := n.get("content_block")
 		x.tools[index(n)] = ""
-		if hostCall(block.text("type")) {
+		if block.text("type") == "tool_use" {
 			x.tools[index(n)] = block.text("name")
 		}
 	case typ == "content_block_stop":
@@ -419,6 +419,9 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 		at := &node{kind: '{'}
 		at.put("item_id", stringNode(n.get("item").text("id")))
 		at.put("output_index", cmp.Or(n.get("output_index"), &node{raw: "0"}))
+		if was, name := x.tools[callScope(at)], n.get("item").text("name"); was != "" && name != was {
+			return nil, nil, ErrOrder
+		}
 		return nil, scopeIs(callScope(at)), nil
 	case strings.HasSuffix(typ, ".done") && hostCall(typ):
 		return nil, scopeIs(callScope(n)), nil
