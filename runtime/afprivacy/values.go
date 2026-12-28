@@ -116,7 +116,7 @@ func (s *Session) starts(text string, i int) bool {
 func (s *Session) inWord(value string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	known := s.index.all[value]
+	known := s.known(value)
 	return known != nil && known.inWord
 }
 

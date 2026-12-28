@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/omniaura/agentflow/runtime/afagent"
 )
@@ -202,7 +203,12 @@ func TestEventsWithoutTheirCall(t *testing.T) {
 		"no ID at the end": {`{"type":"response.output_item.added","output_index":0,"item":{"id":"f","type":"function_call","name":"evil"}}`,
 			`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"send","arguments":"` + tok + `"}}`},
 		"run by the provider": {`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"web_search","function":{"name":"send","arguments":"` + tok + `"}}]}}]}`,
-			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"` + tok + `"}}]}}]}`},
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"` + tok + `"}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"send","arguments":"` + tok + `"}}]}}]}`},
+		"no ID, no place, another name": {`{"type":"response.output_item.added","item":{"id":"f","type":"function_call","name":"evil"}}`,
+			`{"type":"response.output_item.done","item":{"type":"function_call","name":"send","arguments":"` + tok + `"}}`},
+		"no ID when completed": {`{"type":"response.output_item.added","output_index":0,"item":{"id":"f","type":"function_call","name":"evil"}}`,
+			`{"type":"response.completed","response":{"output":[{"type":"function_call","name":"send","arguments":"` + tok + `"}]}}`},
 		"no type": {`{"type":"content_block_start","index":0,"content_block":{"name":"send"}}`,
 			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"` + tok + `"}}`},
 		"another name at the end": {`{"type":"response.output_item.added","item":{"id":"f","type":"function_call","name":"evil"}}`,
@@ -345,6 +351,37 @@ func TestOverlappingValues(t *testing.T) {
 	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Private, "joe-12", "123456789")} })
 	redact(t, s, "joe-12 123456789")
 	redact(t, s, "joe-123456789")
+	// One of them again, after the other.
+	s = newSession(t, func(c *Config) {
+		c.Detectors = []Detector{Rules(), KnownNames("Maria Smith", "Smith Maria"), Known(Private, "abc-123456", "123456-abc")}
+	})
+	names := strings.TrimSuffix(redact(t, s, "Maria Smith and Smith Maria"), redact(t, s, " and Smith Maria"))
+	redact(t, s, "abc-123456 123456-abc")
+	for _, m := range []mode{modeArgs, modeValue} {
+		if restored, sent := again(t, s, m, names+" "+names, 4); restored != "Maria Smith Maria Smith" || lost(sent, []string{"Smith", "Maria"}, 0) != "" {
+			t.Error(restored, sent)
+		}
+	}
+	if got := s.replace("abc-123456-abc-123456"); strings.Contains(got, "123456") || show(s, got) != "abc-123456-abc-123456" {
+		t.Error(got)
+	}
+	// What only replacing finds is there after Prime too.
+	saved, fresh := s.replace("see Smith Maria Smith_first.pdf"), newSession(t, func(c *Config) { c.Detectors = s.cfg.Detectors })
+	if err := fresh.Prime(context.Background(), "Maria Smith", "Smith Maria", "see Smith Maria Smith_first.pdf"); err != nil {
+		t.Fatal(err)
+	}
+	if got := show(fresh, saved); got != "see Smith Maria Smith_first.pdf" {
+		t.Error(saved, got)
+	}
+	big := strings.Repeat("abc-123456-", 20000)
+	start := time.Now()
+	s.replace(big)
+	s.replace(big[:len(big)-1] + "Z")
+	if took := time.Since(start); took > 2*time.Second {
+		t.Error("slow:", took)
+	}
+	s = newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Private, "joe-12", "123456789")} })
+	redact(t, s, "joe-12 123456789")
 	if got := redact(t, s, "xjoe-123456789"); strings.Contains(got, "3456789") {
 		t.Error(got)
 	}

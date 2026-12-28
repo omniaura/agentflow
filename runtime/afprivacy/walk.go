@@ -523,6 +523,13 @@ func (x *exchange) toolName(n *node) string {
 		}
 	} else if id := n.text("id"); id != "" {
 		was = x.tools[id]
+	} else if n.text("type") != "" {
+		// Without an ID, it could be any call of the stream.
+		for _, tool := range x.tools {
+			if tool != name {
+				return ""
+			}
+		}
 	}
 	if name != "" && was != "" && name != was {
 		return ""
@@ -554,7 +561,8 @@ func hostCall(typ string) bool {
 }
 
 // inside are the keys that lead from an answer, or an event of one, to its calls.
-var inside = map[string]bool{"choices": true, "message": true, "delta": true, "content": true, "content_block": true,
+// The pieces of a stream, in "delta", are not among them: see pieces.
+var inside = map[string]bool{"choices": true, "message": true, "content": true, "content_block": true,
 	"response": true, "output": true, "item": true, "tool_calls": true, "function_call": true, "function": true, "custom": true}
 
 // restore puts values in the arguments of an answer's tool calls, and nowhere

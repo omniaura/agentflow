@@ -175,8 +175,8 @@ func DeriveKey(secret []byte, scope ...string) ([]byte, error) {
 type Stats struct {
 	// Values is the distinct private values found, by kind.
 	Values map[Kind]int
-	// Replaced counts the placeholders written, also in reasoning that was then
-	// left out, and Restored those that a tool got a value for.
+	// Replaced counts the placeholders written, also by Prime and in reasoning
+	// that was then left out, and Restored those that a tool got a value for.
 	Replaced, Restored int
 	// Unknown counts placeholders in tool calls that the model altered or made up.
 	Unknown int
@@ -205,6 +205,8 @@ type Session struct {
 	byToken map[string]entry
 	aliases map[string]string
 	index   valueIndex
+	// joined has the values hidden as one because they share a part.
+	joined map[string]*indexed
 	// scanned holds hashes of the texts already read, not the texts.
 	scanned map[[16]byte]struct{}
 	stats   Stats
@@ -230,7 +232,7 @@ func New(cfg Config) (*Session, error) {
 	}
 	s := &Session{
 		cfg: cfg, key: slices.Clone(cfg.Key), kinds: kinds,
-		byToken: map[string]entry{}, aliases: map[string]string{},
+		byToken: map[string]entry{}, aliases: map[string]string{}, joined: map[string]*indexed{},
 		scanned: map[[16]byte]struct{}{},
 	}
 	s.cfg.Key = nil
@@ -264,6 +266,10 @@ func (s *Session) Prime(ctx context.Context, texts ...string) error {
 		if err := s.learn(ctx, t, false); err != nil {
 			return err
 		}
+	}
+	for _, t := range texts {
+		// Some placeholders are made only when a text is written.
+		s.replaceAny(t, false)
 	}
 	return nil
 }
@@ -514,30 +520,49 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 // maxOverlap is the longest part that two values are expected to share.
 const maxOverlap = 256
 
-// overlap extends the value at text[i:i+n] by other values that start in it and go
-// on after it, and returns the length and placeholder of all of them as one.
+// overlap extends the value at text[i:i+n] by the values that start in it and go
+// on after it, and so on, and returns the length and placeholder of all of them
+// as one. A value that overlaps only itself, such as "====", stays one value.
 // The caller holds mu.
 func (s *Session) overlap(text string, i, n int, token string) (int, string) {
-	first, end := text[i:i+n], i+n
-	for j := max(i+1, end-maxOverlap); j < end; j++ {
-		if m, _ := s.index.at(text, j); j+m > end && text[j:j+m] != first {
-			end = j + m
+	first := s.index.all[text[i:i+n]]
+	last, end, other := first, i+n, false
+	for j := i + 1; j < end; j++ {
+		j = max(j, end-maxOverlap)
+		if m, _ := s.index.at(text, j); j+m > end {
+			end, last = j+m, s.index.all[text[j:j+m]]
+			other = other || last != first
 		}
 	}
-	if end == i+n {
+	if !other {
 		return n, token
 	}
 	all := text[i:end]
+	if known := s.index.all[all]; known != nil {
+		return end - i, known.token
+	}
+	if known := s.joined[all]; known != nil {
+		return end - i, known.token
+	}
 	// A full session still has room here: learn stops the next request, and until
 	// then nothing may get lost.
-	if s.index.all[all] == nil && len(s.byToken) < 2*maxValues {
-		// It is no phone number or name, whose other forms would count too.
-		s.add(entry{value: all, kind: Private}, "", true)
-	}
-	if known := s.index.all[all]; known != nil {
-		token = known.token
+	if len(s.byToken) < 2*maxValues {
+		// It isn't in the index: its parts are always found first.
+		e := entry{value: all, kind: Private}
+		token = s.token(e)
+		s.byToken[strings.ToLower(token)] = e
+		s.joined[all] = &indexed{all, token, Private, first.inWord && last.inWord}
 	}
 	return end - i, token
+}
+
+// known returns what is known about a value that is hidden, or nil. The caller
+// holds mu.
+func (s *Session) known(value string) *indexed {
+	if k := s.index.all[value]; k != nil {
+		return k
+	}
+	return s.joined[value]
 }
 
 // placeholderAt returns the end of a placeholder of this session at text[i:],
@@ -565,7 +590,7 @@ func (s *Session) alias(value, token string) string {
 	if a := s.aliases[token]; a != "" {
 		return a
 	}
-	e := entry{value: value, kind: literal, alias: s.index.all[value].kind}
+	e := entry{value: value, kind: literal, alias: s.known(value).kind}
 	a := s.token(e)
 	s.byToken[strings.ToLower(a)], s.aliases[token] = e, a
 	return a

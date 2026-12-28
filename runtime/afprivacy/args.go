@@ -339,7 +339,7 @@ const lookahead = maxEscape + 16
 // when the call is sent later.
 func (r *restorer) stands(before, rest, value string, final bool) (ok, wait bool) {
 	r.s.mu.Lock()
-	known := r.s.index.all[value]
+	known := r.s.known(value)
 	inWord := known != nil && known.inWord
 	r.s.mu.Unlock()
 	if inWord {
