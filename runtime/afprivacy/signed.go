@@ -65,19 +65,8 @@ func signed(n *node) bool {
 
 // stale reports whether a text under a signed block holds a value.
 func (s *Session) stale(n *node) bool {
-	before := s.Stats().Replaced
-	defer func() {
-		// Nothing was sent.
-		s.mu.Lock()
-		s.stats.Replaced = before
-		s.mu.Unlock()
-	}()
-	return s.holdsValue(n)
-}
-
-func (s *Session) holdsValue(n *node) bool {
 	if n.kind == '"' && s.replaceAny(n.str, true) != n.str {
 		return true
 	}
-	return slices.ContainsFunc(n.vals, s.holdsValue)
+	return slices.ContainsFunc(n.vals, s.stale)
 }

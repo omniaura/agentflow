@@ -175,8 +175,8 @@ func DeriveKey(secret []byte, scope ...string) ([]byte, error) {
 type Stats struct {
 	// Values is the distinct private values found, by kind.
 	Values map[Kind]int
-	// Replaced counts the placeholders written, and Restored those that a tool
-	// got a value for.
+	// Replaced counts the placeholders written, also in reasoning that was then
+	// left out, and Restored those that a tool got a value for.
 	Replaced, Restored int
 	// Unknown counts placeholders in tool calls that the model altered or made up.
 	Unknown int
