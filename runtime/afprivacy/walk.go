@@ -530,6 +530,8 @@ type exchange struct {
 	docs     []*offsets
 	// tools are the tool names by the ID their events refer to.
 	tools map[string]string
+	// begun has the calls of a chat stream whose arguments have begun.
+	begun map[string]bool
 	open  []*channel
 	// texts are all channels, to map positions in finished text.
 	texts map[string]*channel
@@ -552,7 +554,7 @@ type exchange struct {
 }
 
 func (s *Session) exchange(ctx context.Context) *exchange {
-	return &exchange{s: s, tools: map[string]string{}, texts: map[string]*channel{}, signatures: map[string]string{}, replies: map[string]*replyText{}, items: map[string]int{}, lastItem: -1, owners: map[owner]string{}, restarts: map[string]int{}, ctx: ctx}
+	return &exchange{s: s, tools: map[string]string{}, begun: map[string]bool{}, texts: map[string]*channel{}, signatures: map[string]string{}, replies: map[string]*replyText{}, items: map[string]int{}, lastItem: -1, owners: map[owner]string{}, restarts: map[string]int{}, ctx: ctx}
 }
 
 func (x *exchange) restorer(m mode, a ToolAction) *restorer {

@@ -374,16 +374,22 @@ const replyName = "reply"
 // partText returns the text of a part of a Responses reply, and the prefix of
 // the events about it.
 func partText(part *node) (text *node, prefix string) {
-	switch part.text("type") {
-	case "output_text", "text", "response.output_text.done":
-		text, prefix = part.get("text"), "response.output_text"
-	case "refusal", "response.refusal.done":
-		text, prefix = part.get("refusal"), "response.refusal"
-	}
-	if text == nil || text.kind != '"' || text.str == "" {
+	field, prefix := textField(part)
+	if text = part.get(field); text == nil || text.kind != '"' || text.str == "" {
 		return nil, ""
 	}
 	return text, prefix
+}
+
+// textField is where a part of a reply, or the event that ends it, has its text.
+func textField(part *node) (field, prefix string) {
+	switch part.text("type") {
+	case "output_text", "text", "response.output_text.done":
+		return "text", "response.output_text"
+	case "refusal", "response.refusal.done":
+		return "refusal", "response.refusal"
+	}
+	return "", ""
 }
 
 // repeats finds the texts in an event that the stream may have sent already,
@@ -672,8 +678,7 @@ func scopeIs(id string) func(string) bool {
 // one, so only an event that says so ends a text.
 func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, err error) {
 	if choices := n.get("choices"); choices != nil {
-		out, ends = x.chatPieces(n, choices)
-		return out, ends, nil
+		return x.chatPieces(n, choices)
 	}
 	typ := n.text("type")
 	switch {
@@ -720,11 +725,11 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 		return nil, func(scope string) bool { return strings.HasPrefix(scope, item) || strings.HasPrefix(scope, reply) }, err
 	case strings.HasSuffix(typ, ".done") && (n.text("item_id") != "" || n.get("output_index") != nil):
 		other := responsesScope(n)
-		part, _ := partText(n)
+		part := n
 		if typ == "response.content_part.done" {
-			part, _ = partText(n.get("part"))
+			part = n.get("part")
 		}
-		if part == nil {
+		if _, prefix := textField(part); prefix == "" {
 			return nil, scopeIs(other), nil
 		}
 		_, reply, _, err := x.replyText(n, "")
@@ -837,7 +842,7 @@ func contentPlace(n *node, i int) *node {
 	return at
 }
 
-func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) bool) {
+func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) bool, err error) {
 	ended := map[string]bool{}
 	for _, ch := range choices.vals {
 		scope := index(ch)
@@ -911,9 +916,15 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 			for _, c := range calls.vals {
 				id := scope + ".tool." + index(c)
 				fn := c.get("function")
-				if name := fn.text("name"); name != "" {
-					x.tools[id] = name
+				// A name may come in pieces, or again. It says what the tool may
+				// get, so it can't change once the arguments have begun.
+				if name := fn.text("name"); name != "" && name != x.tools[id] {
+					if x.begun[id] {
+						return nil, nil, ErrOrder
+					}
+					x.tools[id] += name
 				}
+				x.begun[id] = x.begun[id] || fn.text("arguments") != ""
 				idx := &node{raw: index(c)}
 				add(piece{n: fn.get("arguments"), id: "tool." + index(c), mode: modeArgs, tool: x.tools[id], tail: tail(func(d *node, rest string) {
 					f, item := &node{kind: '{'}, &node{kind: '{'}
@@ -925,5 +936,5 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 			}
 		}
 	}
-	return out, func(scope string) bool { return ended[scope] }
+	return out, func(scope string) bool { return ended[scope] }, nil
 }

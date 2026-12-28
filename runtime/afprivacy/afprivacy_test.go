@@ -1029,6 +1029,20 @@ func TestBrokenEscapesInArguments(t *testing.T) {
 	if out := r.push(`{"path":"C:\users\new","to":"`+tok+`"}`) + r.flush(); out != `{"path":"C:\users\new","to":"maria@mail.test"}` {
 		t.Error(out)
 	}
+	// One of them doesn't become whole, or hide a placeholder.
+	for _, text := range []string{`{"path":"\u003\u0061"}`, `{"path":"\u\u0061\u0062"}`, `{"to":"\uEmail_000000"}`} {
+		whole := s.restorer(modeArgs, RestoreArgs)
+		want := whole.push(text) + whole.flush()
+		if strings.Contains(want, "u003a") || strings.Contains(want, `\ua`) || strings.Contains(want, "Email_0") {
+			t.Error(want)
+		}
+		for i := range text {
+			r := s.restorer(modeArgs, RestoreArgs)
+			if out := r.push(text[:i]) + r.push(text[i:]) + r.flush(); out != want {
+				t.Errorf("cut at %d: %s, want %s", i, out, want)
+			}
+		}
+	}
 }
 
 func jsonString(s string) string {

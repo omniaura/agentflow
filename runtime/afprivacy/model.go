@@ -157,6 +157,7 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 	type args struct {
 		*restorer
 		id, name string
+		begun    bool
 	}
 	// Texts can take turns, so each one ends only when it is over.
 	var calls []*args
@@ -190,12 +191,20 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 				i = slices.IndexFunc(calls, func(c *args) bool { return c.id == id })
 			}
 			if i < 0 {
-				calls = append(calls, &args{x.restorer(modeArgs, x.s.action(name)), id, name})
+				calls = append(calls, &args{restorer: x.restorer(modeArgs, x.s.action(name)), id: id, name: name})
 				i = len(calls) - 1
 			}
-			if name != "" {
-				calls[i].action = x.s.action(name)
+			if c := calls[i]; name != "" && name != c.name {
+				// What the tool may get depends on its name, which may be the
+				// next piece of it or the whole.
+				if c.action = x.s.action(c.name + name); c.action == RestoreArgs {
+					c.action = x.s.action(name)
+				}
+				if c.name = name; c.begun {
+					c.action = RefuseArgs
+				}
 			}
+			calls[i].begun = calls[i].begun || delta != ""
 			onDelta(id, name, calls[i].push(delta))
 		}
 	}

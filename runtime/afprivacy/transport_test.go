@@ -953,3 +953,49 @@ func TestSameRequestSameBytes(t *testing.T) {
 		t.Errorf("the cached start changed:\n%s\n%s", (*bodies)[0], (*bodies)[1])
 	}
 }
+
+// The whole name of a tool decides what it gets, also when it comes in pieces.
+func TestToolNamesInPieces(t *testing.T) {
+	call := func(name, args string) string {
+		return fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":%s,"arguments":%s}}]}}]}`, q(name), q(args))
+	}
+	for name, c := range map[string]struct {
+		events func(tok string) []string
+		order  bool
+		shown  bool
+	}{
+		"whole":           {events: func(tok string) []string { return []string{call("send_email", ""), call("", tok)} }},
+		"in pieces":       {events: func(tok string) []string { return []string{call("send_", ""), call("email", ""), call("", tok)} }},
+		"between":         {events: func(tok string) []string { return []string{call("send_", tok+" "), call("email", tok)} }, order: true, shown: true},
+		"repeated":        {events: func(tok string) []string { return []string{call("find", tok[:5]), call("find", tok[5:])} }, shown: true},
+		"allowed, pieces": {events: func(tok string) []string { return []string{call("fi", ""), call("nd", tok)} }, shown: true},
+	} {
+		srv, _ := provider(t, func(tok string) []string { return append(c.events(tok), "[DONE]") })
+		s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Tool: func(name string) afprivacy.ToolAction {
+			if name == "send_email" {
+				return afprivacy.RefuseArgs
+			}
+			return afprivacy.RestoreArgs
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := post(t, s, srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
+		if errors.Is(err, afprivacy.ErrOrder) != c.order || strings.Contains(out, value) != c.shown || token.MatchString(out) {
+			t.Errorf("%s: %v\n%s", name, err, out)
+		}
+	}
+}
+
+// A part that ends without its text ends the text that came before.
+func TestPartEndsWithoutText(t *testing.T) {
+	at := `"item_id":"m","output_index":0,"content_index":0`
+	srv, _ := provider(t, func(tok string) []string {
+		return []string{`{"type":"response.output_text.delta",` + at + `,"delta":` + q("Hi "+tok) + `}`,
+			`{"type":"response.content_part.done",` + at + `,"part":{"type":"output_text","text":""}}`, `{"type":"response.completed"}`}
+	})
+	out, err := post(t, session(t), srv.URL, `{"input":"`+value+`"}`)
+	if from := strings.Index(out, value); err != nil || from < 0 || from > strings.Index(out, "content_part.done") {
+		t.Errorf("%v\n%s", err, out)
+	}
+}

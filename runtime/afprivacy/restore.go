@@ -99,6 +99,8 @@ type restorer struct {
 	escape jsonEscapes
 	// nested is the end of the decoded JSON strings so far.
 	nested string
+	// broken means that the arguments so far end in a broken escape.
+	broken bool
 	// off maps positions in the text with its blocks worked out to those in
 	// the restored one, and pre those in the model's text to the former.
 	off, pre offsets
@@ -163,6 +165,12 @@ func (r *restorer) ahead() *restorer {
 // plainEscapes writes letters, digits and "_" that are JSON escapes as
 // themselves, so that a placeholder is found however it is written.
 func (r *restorer) plainEscapes(text string) string {
+	// Right after a broken escape, another one could complete it.
+	broken := -1
+	if r.broken {
+		broken = 0
+	}
+	r.broken = r.broken && text == ""
 	if !strings.Contains(text, `\u`) {
 		r.pre.skip(text)
 		return text
@@ -183,7 +191,10 @@ func (r *restorer) plainEscapes(text string) string {
 			r.pre.skip(text[last:i])
 			r.pre.replace(`\`, "")
 			last, n = i+1, 1
-		} else if digits == 4 {
+		} else if digits < 4 {
+			broken = i + 2 + digits
+			r.broken = broken == len(text)
+		} else if i != broken {
 			if c, _ := strconv.ParseUint(text[i+2:i+6], 16, 16); c < utf8.RuneSelf && (alnum(byte(c)) || c == '_') {
 				b.WriteString(text[last:i])
 				r.pre.skip(text[last:i])
@@ -213,7 +224,7 @@ func escapeLen(text string) int {
 	switch {
 	case text[0] != '\\' || len(text) < 2 || strings.IndexByte(`"\/bfnrtu`, text[1]) < 0:
 		return 1
-	case text[1] == 'u' && len(text) >= 6:
+	case text[1] == 'u' && hexDigits(text[2:]) == 4:
 		return 6
 	}
 	return 2
