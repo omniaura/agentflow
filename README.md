@@ -1259,6 +1259,51 @@ agent := &SupportAgent{Model: model, Tools: impl}
 
 A call that already streamed text is never retried or sent to another model, so a client never sees an answer start twice. The SDKs also retry on their own; pass `option.WithMaxRetries(0)` when `Retry` should own the policy.
 
+### Private values
+
+`runtime/afprivacy` lowers what a model provider sees. It replaces emails, phone numbers, cards, keys and other private values with placeholders before a request leaves. Answers keep the placeholders, and a separate list says what they stand for. Tools get the real values where you say so:
+
+```go
+key, err := afprivacy.DeriveKey(userKey, "chat", threadID)
+if err != nil {
+	return err
+}
+session, err := afprivacy.New(afprivacy.Config{
+	Key:       key,
+	Detectors: []afprivacy.Detector{afprivacy.Rules(), afprivacy.KnownNames(user.Name)},
+	Tool: func(tool string) afprivacy.ToolAction {
+		if tool == "send_email" {
+			return afprivacy.RestoreArgs
+		}
+		return afprivacy.MaskArgs
+	},
+})
+if err != nil {
+	return err
+}
+agent := &SupportAgent{Model: session.Wrap(model), Tools: impl, ValidateToolCall: session.CheckToolCall}
+// ... run it, and then, for the app that shows the answer:
+list := session.Values(answer)
+```
+
+The model reads `Email_482193` where the user wrote an email. A known person is `Person_` and a code, and their first name alone is the same code with `_first`. `send_email` runs with the real address.
+
+- **Showing values.** A model can be tricked by text it read into writing a link that sends a value away. So no value is ever put into an answer's text, not even in its reasoning or citations. The app makes links, images and formatting of the answer first, while it has only placeholders. Then it puts the values of the list into each text node: never in an address or an attribute, and never before something that reads the text again for links or markup. A value is any text and may hold `<`, `&` or a line break, so it goes in as text and not as HTML. A placeholder that isn't in the list was altered or made up by the model, and stays.
+- **How to replace.** Go through each text node once, from start to end. Where a listed placeholder starts, take the longest one that fits, write its value, and go on after it. Never replace in a loop over the list: a value may itself look like a placeholder, and a second pass would turn it into another value. Letter case counts, and there may be no space around a placeholder. An entry of the kind `Text` is not private: it is text of the conversation that looks like a placeholder, or an altered placeholder that stands for itself. The list has names without backslashes, but the text may have up to two before each `_`, as in `Email\_482193` in a code block, so allow for them everywhere.
+- **Other texts.** Reasoning and citations need a `Values` call of their own. While an answer streams, call it with all the text so far and render that again, since a placeholder can come in pieces. In structured output, parse the JSON first and then do the same with each string that a person reads. Don't do it with a string that is used as an address, HTML, a query or a command.
+- **The list is personal data.** Send it only to the signed-in person whose values it holds, and keep it out of logs, traces and error reports. `Value` hides itself from `fmt`, but not from `encoding/json`. Whatever reads an answer again, such as copy, search, export, notifications or reading aloud, gets placeholders unless you decide otherwise there.
+- **What a place can say.** The model decides where a placeholder stands, such as in one of two links or first in a list. It doesn't know the values, so that says nothing about them beyond what the model read. It can still show that the model connected two things.
+- **Nothing to store for the model.** A placeholder is a keyed hash of its value, so a value has the same one in every request with the same key, and prompt caching still works. The map is rebuilt in memory from each request. Save answers as they are. To show an old one, keep its list with it, protected as the chat is, or call `Prime` with the messages it was about, on a session with the same `Config`, and then `Values`.
+- **The key** is derived from a secret you already keep for the user. Never log or send it: whoever has it can test guesses against placeholders. Rotating it changes the placeholders. That costs one prompt-cache miss, and answers saved before it need the list they were saved with.
+- **Forms of a value.** The model can't read a hidden value, but it can write a form of it: `Phone_110394_area`, `Email_482193_domain`, `Person_300121_last_spelled`. The list has what they stand for. A tool may repeat its arguments to the model, so there only whole values, first and last names, and other ways to write a phone number work. The model can't sort, compare or count hidden values, and is told to say so.
+- **Detectors.** `Rules` finds formats: emails, phones, cards, US social security numbers, IBANs, public IP addresses, street addresses, API keys, and what follows a label such as `password:` or `account number`. It also finds passwords and keys near a word for one, and long random strings. It leaves out dates of birth. `Known` and `KnownNames` find values you supply. A name that is also a common word, such as "May", is hidden only within the full name, unless you give it to `Known`. Both leave out values shorter than 3 bytes, such as "Li": use a `Detector` of your own for those. `Detector` is the interface for your own, such as a local model. If one fails, the request isn't sent.
+- **Tools.** `Config.Tool` picks what each tool gets: real values (`RestoreArgs`), a description such as `[private email]`, or a refusal. A tool you don't name gets descriptions. A tool with `RestoreArgs` gets a value only where a field is exactly one placeholder, such as `{"to": "Email_482193"}`. In any other text, such as an email's body or an address with a query, the placeholder stays, and `CheckToolCall` refuses the call and tells the model why. It also refuses a placeholder that the model altered or made up. So use it for every call. A tool that opens any address the model gives it should have `MaskArgs` or `RefuseArgs`, or an approval. A tool that the provider runs itself, such as its web search, never gets values.
+- **SDK clients.** Code that calls the OpenAI or Anthropic SDK directly passes `session.Middleware` to `option.WithMiddleware`. It reads Chat Completions, Responses, Messages and Embeddings requests, and refuses to send a body without `messages`, `input` or a stored `prompt`. It does not check which API a request is for, and passes on requests without a body. A stream that changes a call's tool after its arguments have begun ends with `ErrOrder`. Call `CheckToolCall` yourself before you run a tool: the middleware can't refuse a call. Use it or `Wrap`, not both.
+- **Schemas.** A placeholder can't match `"format": "email"`, so such limits are left out of the schemas sent to the provider. Check the arguments yourself.
+- **Signed reasoning** goes back as the model wrote it. A block that holds a value found only later is left out, which a provider may refuse in the middle of a tool turn.
+
+It is not anonymity. It doesn't find names you didn't supply, or indirect descriptions, a number of one or two digits in JSON is never hidden, not even by your own detector (send it as a string), and images, PDFs and audio pass through (`Stats().Opaque` counts them). The model can't read a hidden value, so a task that depends on one won't work; `Config.Allow` exempts values a task must read. A value is replaced as it is written, so two spellings of one name get two placeholders. A real value given to a tool goes wherever that tool sends it. `Wrap` covers what it gets in an `afagent.Request`: values that an adapter's `Params` hook adds later go out as they are, so use `Middleware` for those.
+
 ### Threads in your database
 
 `runtime/afthread` keeps agents' conversations in a database, so any server can pick a thread up after a restart. That covers the threads, their transcripts, and an inbox of messages waiting for a thread's agent, sent by users or by other agents.
@@ -1617,7 +1662,7 @@ Code generated for `.tool`, `.route` and `.agent` imports small runtime packages
     go tool af eject          # or: af eject aftool
     go tool af gen prompts ./...
 
-The adapters `afanthropic` and `afopenai`, and `afmodel`, are ejected only when named: `af eject afanthropic afmodel`. Ejected, they are your LLM gateway, and you can add routing, logging or your own retry rules to them. Ejected packages import each other's copies. If you eject a package after something that imports it, `af eject` updates the earlier copy and keeps your edits.
+The adapters `afanthropic` and `afopenai`, and `afmodel` and `afprivacy`, are ejected only when named: `af eject afanthropic afmodel`. Ejected, they are your LLM gateway, and you can add routing, logging or your own retry rules to them. Ejected packages import each other's copies. If you eject a package after something that imports it, `af eject` updates the earlier copy and keeps your edits.
 
 `af eject` copies the packages to `internal/agentflow/<package>` (choose another place with `--dir`) and records them in `agentflow.json` at the module root. From then on, `af gen` makes generated code import your copies. Their only dependencies are the model SDKs (for the adapters) and `go-kit/errs` (for `afhttp`), so a module that ejects everything doesn't need agentflow as a library at all.
 
