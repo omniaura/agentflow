@@ -165,14 +165,16 @@ func (r *restorer) run(final bool) string {
 			value, ok := r.field(r.held[1:end])
 			if ok {
 				// A key is no field. What follows says which it is.
-				next := strings.TrimLeft(r.held[end+1:], " \t\r\n")
-				if next == "" && !final && len(r.held) < 2*maxField {
+				after := r.held[end+1 : min(len(r.held), end+1+maxField)]
+				next := strings.TrimLeft(after, " \t\r\n")
+				if next == "" && !final && len(after) < maxField {
 					return b.String()
 				}
 				ok = next != "" && strings.IndexByte(",}]", next[0]) >= 0
 			}
 			r.place = outside
 			if text := r.take(end + 1); ok {
+				r.restored()
 				b.WriteString(`"` + escapeJSON(value) + `"`)
 			} else {
 				b.WriteString(text)
@@ -196,6 +198,7 @@ func (r *restorer) value(final bool) string {
 			return ""
 		}
 		if value, ok := r.field(r.held); ok {
+			r.restored()
 			r.held = ""
 			return value
 		}
@@ -232,10 +235,13 @@ func (r *restorer) field(text string) (string, bool) {
 	if end != len(text) || value == "" || !utf8.ValidString(value) {
 		return "", false
 	}
+	return value, true
+}
+
+func (r *restorer) restored() {
 	r.s.mu.Lock()
 	r.s.stats.Restored++
 	r.s.mu.Unlock()
-	return value, true
 }
 
 // code reads the placeholder at text[i:], up to its forms, and returns its end or
@@ -317,8 +323,11 @@ func (r *restorer) describe(final bool) string {
 		if at == 0 || e.value == "" {
 			continue
 		}
-		for n := 1; n > 0 && e.kind != literal; at += n {
-			_, n = partAt(r.held, at)
+		for range 2 {
+			// Such as _last_spelled.
+			if _, n := partAt(r.held, at); e.kind != literal {
+				at += n
+			}
 		}
 		b.WriteString(r.held[last:i] + "[private " + noun(kind) + "]")
 		last, i, end = at, at-1, max(end, at)

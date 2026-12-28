@@ -53,6 +53,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -115,7 +116,8 @@ const (
 	// RestoreArgs gives the tool a real value where a field is exactly one
 	// placeholder, such as {"to": "Email_482193"}. A call that has one anywhere
 	// else keeps it, and CheckToolCall rejects the call. What the tool does with a
-	// value, such as posting it somewhere, is up to the host.
+	// value, such as posting it somewhere, is up to the host. For a tool whose
+	// input is a text and not JSON, the whole input is the field.
 	RestoreArgs
 	// RefuseArgs makes CheckToolCall reject a call that uses a placeholder.
 	RefuseArgs
@@ -265,7 +267,7 @@ func (s *Session) Stats() Stats {
 // encrypted reasoning, can still mention it.
 func (s *Session) Prime(ctx context.Context, texts ...string) error {
 	for _, t := range texts {
-		if err := s.learn(ctx, t, false); err != nil {
+		if err := s.learnDeep(ctx, t, 0, false); err != nil {
 			return err
 		}
 	}
@@ -618,13 +620,15 @@ type indexed struct {
 // searched as it is.
 func (x *valueIndex) add(v, token string, kind Kind, inWord bool) {
 	x.put(v, token, kind, inWord)
-	for range maxEscaped {
-		e := escapeJSON(v)
-		if e == v || x.all[e] != nil {
-			return
+	// encoding/json writes <, > and & as escapes too, unless it is told not to.
+	html, _ := json.Marshal(v)
+	for _, first := range []string{escapeJSON(v), string(html[1 : len(html)-1])} {
+		for was, e := v, first; e != was && x.all[e] == nil; was, e = e, escapeJSON(e) {
+			if len(e) > 8*len(v)+64 {
+				break
+			}
+			x.put(e, token, kind, true)
 		}
-		x.put(e, token, kind, true)
-		v = e
 	}
 }
 
@@ -800,8 +804,15 @@ func (s *Session) CheckToolCall(_ context.Context, call afagent.ToolCall) error 
 }
 
 // codesIn reports whether text, or the JSON in it, has placeholders of this
-// session, and whether it has others.
+// session, and whether it has others, which the model made up or altered.
 func (s *Session) codesIn(text string, depth int) (known, unknown bool) {
+	s.mu.Lock()
+	value := s.known(text)
+	s.mu.Unlock()
+	if value != nil && value.kind != literal {
+		// A value, whatever it looks like.
+		return false, false
+	}
 	if n := embedded(text); n != nil && depth < maxDepth {
 		_ = leaves(n, "", func(v *node) error {
 			if v.kind == '"' {
@@ -812,11 +823,8 @@ func (s *Session) codesIn(text string, depth int) (known, unknown bool) {
 		})
 		return known, unknown
 	}
-	s.mu.Lock()
-	value := s.known(text)
-	s.mu.Unlock()
 	for i := 0; i < len(text); i++ {
-		e, _, end := s.code(text, i)
+		e, kind, end := s.code(text, i)
 		if end == 0 {
 			continue
 		}
@@ -826,13 +834,12 @@ func (s *Session) codesIn(text string, depth int) (known, unknown bool) {
 		s.mu.Lock()
 		same := s.index.all[text[i:end]]
 		s.mu.Unlock()
+		// Many names look like one in other letters, such as voicemail_2026.
+		written := strings.HasPrefix(text[i:], string(kind[:1])+strings.ToLower(string(kind[1:])))
 		switch {
-		case value != nil && value.kind != literal:
-			// A value that only looks like one.
-			return false, false
 		case e.value != "":
 			known = true
-		case same == nil || same.kind != literal:
+		case written && (same == nil || same.kind != literal):
 			unknown = true
 		}
 		i = end - 1

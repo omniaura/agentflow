@@ -154,16 +154,27 @@ func TestOnlyWholeFieldsGetValues(t *testing.T) {
 			t.Errorf("%s: %v", args, err)
 		}
 	}
-	// Constants are no placeholders.
-	if err := s.CheckToolCall(context.Background(), afagent.ToolCall{Name: "send", Arguments: `{"a":"EMAIL_2 IPADDR_ TEXT"}`}); err != nil {
-		t.Error(err)
+	// Constants and names of files are no placeholders, and a value may look like one.
+	redact(t, s, `{"a":"Card_2026"}`)
+	for _, args := range []string{`{"a":"EMAIL_2 IPADDR_ TEXT EMAIL_2024"}`, `{"file":"voicemail_2026.mp3","id":"card_202612"}`, `{"a":"{\"a\":\"b\"}"}`} {
+		if err := s.CheckToolCall(context.Background(), afagent.ToolCall{Name: "send", Arguments: args}); err != nil {
+			t.Errorf("%s: %v", args, err)
+		}
+	}
+	before := s.Stats().Restored
+	both(t, s, modeArgs, `{"`+e+`":1,"to":"`+e+`"`+strings.Repeat(" ", 200)+`}`)
+	both(t, s, modeArgs, `{"to":"`+e+`"          }`)
+	if got := s.Stats().Restored - before; got != 2 {
+		t.Error("restored", got)
 	}
 }
 
 // A tool that gets no values gets a description of each, wherever it stands.
 func TestDescriptions(t *testing.T) {
-	s := newSession(t, func(c *Config) { c.Tool = nil })
+	s := newSession(t, func(c *Config) { c.Tool, c.Detectors = nil, []Detector{Rules(), KnownNames("Maria Lopez")} })
 	e, p := redact(t, s, "maria@mail.test"), redact(t, s, "(415) 555-0123")
+	name := redact(t, s, "Maria Lopez")
+	both(t, s, modeArgs, strings.Repeat("a", 90)+name+strings.Repeat("_first", 13), MaskArgs)
 	for text, want := range map[string]string{
 		`{"q":"news about ` + e + ` and ` + p + `_area","` + e + `":1}`: `{"q":"news about [private email] and [private phone number]","[private email]":1}`,
 		strings.Repeat("a_", 300) + e + strings.Repeat("b", 300):        strings.Repeat("a_", 300) + "[private email]" + strings.Repeat("b", 300),
@@ -384,6 +395,21 @@ func TestOverlappingValues(t *testing.T) {
 	}
 	if got := show(fresh, saved); got != "see Smith Maria Smith_first.pdf" {
 		t.Error(saved, got)
+	}
+	// And what only its JSON labels give away.
+	result := `{"accountNumber":"73519264","password":"My&Secret1!"}`
+	first, later := newSession(t), newSession(t)
+	if err := first.learnDeep(context.Background(), result, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := later.Prime(context.Background(), result); err != nil {
+		t.Fatal(err)
+	}
+	if out := first.replaceAny(result, false); strings.Contains(out, "73519264") || show(later, out) != result {
+		t.Error(out)
+	}
+	if out := first.replace(`It got {"p":"My\u0026Secret1!"}`); strings.Contains(out, "Secret1") {
+		t.Error(out)
 	}
 	big := strings.Repeat("abc-123456-", 20000)
 	start := time.Now()
