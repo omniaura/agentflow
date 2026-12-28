@@ -781,13 +781,13 @@ func runeAfter(text string) (rune, int) {
 // altered or made up. Use it as an agent's ValidateToolCall: the model is told and
 // can try again.
 func (s *Session) CheckToolCall(_ context.Context, call afagent.ToolCall) error {
-	found, known := s.codeIn(call.Arguments, 0)
-	if !found {
+	known, unknown := s.codesIn(call.Arguments, 0)
+	if !known && !unknown {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !known {
+	if unknown {
 		s.stats.Unknown++
 		return errors.New("the call has a code that doesn't exist. Copy codes exactly as they appear in the conversation")
 	}
@@ -799,31 +799,43 @@ func (s *Session) CheckToolCall(_ context.Context, call afagent.ToolCall) error 
 		"such as Email_ and its digits, with nothing before or after it. Leave codes out of all other fields")
 }
 
-// codeIn reports whether text, or the JSON in it, has a placeholder, and whether
-// it is one of this session.
-func (s *Session) codeIn(text string, depth int) (found, known bool) {
+// codesIn reports whether text, or the JSON in it, has placeholders of this
+// session, and whether it has others.
+func (s *Session) codesIn(text string, depth int) (known, unknown bool) {
 	if n := embedded(text); n != nil && depth < maxDepth {
 		_ = leaves(n, "", func(v *node) error {
-			if v.kind == '"' && !found {
-				found, known = s.codeIn(v.str, depth+1)
+			if v.kind == '"' {
+				k, u := s.codesIn(v.str, depth+1)
+				known, unknown = known || k, unknown || u
 			}
 			return nil
 		})
-		return found, known
+		return known, unknown
 	}
+	s.mu.Lock()
+	value := s.known(text)
+	s.mu.Unlock()
 	for i := 0; i < len(text); i++ {
 		e, _, end := s.code(text, i)
 		if end == 0 {
 			continue
 		}
-		s.mu.Lock()
-		value := s.known(text)
-		s.mu.Unlock()
-		if e.value == "" && value != nil || value != nil && value.kind != literal {
-			// A value that looks like one.
-			return false, false
+		for end < len(text) && digit(text[end]) {
+			end++
 		}
-		return true, e.value != ""
+		s.mu.Lock()
+		same := s.index.all[text[i:end]]
+		s.mu.Unlock()
+		switch {
+		case value != nil && value.kind != literal:
+			// A value that only looks like one.
+			return false, false
+		case e.value != "":
+			known = true
+		case same == nil || same.kind != literal:
+			unknown = true
+		}
+		i = end - 1
 	}
-	return false, false
+	return known, unknown
 }

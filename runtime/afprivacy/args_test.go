@@ -146,6 +146,14 @@ func TestOnlyWholeFieldsGetValues(t *testing.T) {
 			t.Errorf("%s became %s", text, out)
 		}
 	}
+	// One that was made up is said, wherever it stands, and what the user wrote
+	// themselves is none.
+	redact(t, s, "order PHONE_12345678")
+	for args, want := range map[string]string{`{"a":"` + e + `.","b":"Email_000000"}`: "doesn't exist", `{"a":"Email_000000 ` + e + `"}`: "doesn't exist", `{"a":"` + e + `."}`: "exactly one code", `{"a":"order PHONE_12345678!"}`: ""} {
+		if err := s.CheckToolCall(context.Background(), afagent.ToolCall{Name: "send", Arguments: args}); (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", args, err)
+		}
+	}
 	// Constants are no placeholders.
 	if err := s.CheckToolCall(context.Background(), afagent.ToolCall{Name: "send", Arguments: `{"a":"EMAIL_2 IPADDR_ TEXT"}`}); err != nil {
 		t.Error(err)
