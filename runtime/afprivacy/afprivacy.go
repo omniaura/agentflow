@@ -524,19 +524,16 @@ const maxOverlap = 256
 
 // overlap extends the value at text[i:i+n] by the values that start in it and go
 // on after it, and so on, and returns the length and placeholder of all of them
-// as one. A value that overlaps only itself, such as "====", stays one value.
-// The caller holds mu.
+// as one. The caller holds mu.
 func (s *Session) overlap(text string, i, n int, token string) (int, string) {
-	first := s.index.all[text[i:i+n]]
-	last, end, other := first, i+n, false
+	end := i + n
 	for j := i + 1; j < end; j++ {
 		j = max(j, end-maxOverlap)
 		if m, _ := s.index.at(text, j); j+m > end {
-			end, last = j+m, s.index.all[text[j:j+m]]
-			other = other || last != first
+			end = j + m
 		}
 	}
-	if !other {
+	if end == i+n {
 		return n, token
 	}
 	all := text[i:end]
@@ -553,7 +550,7 @@ func (s *Session) overlap(text string, i, n int, token string) (int, string) {
 		e := entry{value: all, kind: Private}
 		token = s.token(e)
 		s.byToken[strings.ToLower(token)] = e
-		s.joined[all] = &indexed{all, token, Private, first.inWord && last.inWord}
+		s.joined[all] = &indexed{all, token, Private, true}
 	}
 	return end - i, token
 }

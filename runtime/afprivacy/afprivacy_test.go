@@ -985,7 +985,7 @@ func TestHostileTextIsFast(t *testing.T) {
 			start := time.Now()
 			s.Values(redact(t, s, text))
 			// About 10 to 100 ms: far less than anything quadratic.
-			if d := time.Since(start); d > 15*time.Second {
+			if d := time.Since(start); d > 5*time.Second {
 				t.Errorf("256 KB take %v", d)
 			}
 		})
@@ -1036,7 +1036,7 @@ func TestTooManyValuesStopTheRequest(t *testing.T) {
 }
 
 func FuzzRoundTrip(f *testing.F) {
-	for _, s := range []string{"maria@mail.test +1 415 555 0123", "EMAIL_123456 a@b.test", `{"a":"x@y.test","phone":4155550123}`, "12 Elm St, 4111 1111 1111 1111", "é@é.test\\_12345", "::", "+", "IPADDR_1234IPADDR_1234"} {
+	for _, s := range []string{"maria@mail.test +1 415 555 0123", "EMAIL_123456 a@b.test", `{"a":"x@y.test","phone":4155550123}`, "12 Elm St, 4111 1111 1111 1111", "é@é.test\\_12345", "::", "+", "IPADDR_1234IPADDR_1234", "(00000  0000!0(00000  00000"} {
 		f.Add(s, uint8(3))
 	}
 	f.Add("Maria Lopez_first.pdf Maria_last Lopez Ana Ana Ruiz\\_FIRST Maria Lopez_f", uint8(1))
