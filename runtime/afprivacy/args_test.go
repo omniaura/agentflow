@@ -161,6 +161,10 @@ func TestOnlyWholeFieldsGetValues(t *testing.T) {
 			t.Errorf("%s: %v", args, err)
 		}
 	}
+	custom := newSession(t, func(c *Config) { c.Kinds = []Kind{"WORKEMAIL"}; c.Tool = func(string) ToolAction { return RefuseArgs } })
+	if custom.CheckToolCall(context.Background(), afagent.ToolCall{Arguments: `{"a":"work` + redact(t, custom, "maria@mail.test") + `"}`}) == nil {
+		t.Error("a placeholder in a word was allowed")
+	}
 	before := s.Stats().Restored
 	both(t, s, modeArgs, `{"`+e+`":1,"to":"`+e+`"`+strings.Repeat(" ", 200)+`}`)
 	both(t, s, modeArgs, `{"to":"`+e+`"          }`)
@@ -410,6 +414,11 @@ func TestOverlappingValues(t *testing.T) {
 	}
 	if out := first.replace(`It got {"p":"My\u0026Secret1!"}`); strings.Contains(out, "Secret1") {
 		t.Error(out)
+	}
+	redact(t, first, "account number: 123412341234")
+	redact(t, first, "account number: 12341234é")
+	if out := redact(t, first, "x123412341234y"); strings.Contains(out, "1234123") || show(first, out) != "x123412341234y" {
+		t.Error(out, show(first, out))
 	}
 	big := strings.Repeat("abc-123456-", 20000)
 	start := time.Now()

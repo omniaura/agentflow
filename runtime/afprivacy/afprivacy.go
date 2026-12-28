@@ -540,6 +540,7 @@ func (s *Session) overlap(text string, i, n int, token string) (int, string) {
 	}
 	all := text[i:end]
 	if known := s.index.all[all]; known != nil {
+		known.inWord = true
 		return end - i, known.token
 	}
 	if known := s.joined[all]; known != nil {
@@ -623,11 +624,10 @@ func (x *valueIndex) add(v, token string, kind Kind, inWord bool) {
 	// encoding/json writes <, > and & as escapes too, unless it is told not to.
 	html, _ := json.Marshal(v)
 	for _, first := range []string{escapeJSON(v), string(html[1 : len(html)-1])} {
-		for was, e := v, first; e != was && x.all[e] == nil; was, e = e, escapeJSON(e) {
-			if len(e) > 8*len(v)+64 {
-				break
-			}
+		was, e := v, first
+		for n := 0; n < maxEscaped && e != was && x.all[e] == nil; n++ {
 			x.put(e, token, kind, true)
+			was, e = e, escapeJSON(e)
 		}
 	}
 }
@@ -841,6 +841,9 @@ func (s *Session) codesIn(text string, depth int) (known, unknown bool) {
 			known = true
 		case written && (same == nil || same.kind != literal):
 			unknown = true
+		default:
+			// Another may start in it.
+			continue
 		}
 		i = end - 1
 	}
