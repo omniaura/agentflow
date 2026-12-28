@@ -531,6 +531,14 @@ func TestQuotedText(t *testing.T) {
 			}
 		}
 	}
+	// Bytes that are no UTF-8 stay, and so does what is around the value.
+	for _, before := range []string{"\xff ", "\xff\xfe\xc3 ", "\xf0\x9f ", "\xed\xa0\x80 ", strings.Repeat("\xff", 40) + " ", "\xff\\n ", `\ud83d` + "\xff "} {
+		s := newSession(t)
+		tok := redact(t, s, "maria@mail.test")
+		if out, err := s.RedactJSON(context.Background(), `"`+before+"maria@mail.test \xff end\""); err != nil || out != `"`+before+tok+" \xff end\"" {
+			t.Errorf("%q: %q %v", before, out, err)
+		}
+	}
 	// A placeholder that was just written isn't replaced again.
 	fresh := newSession(t)
 	tok := redact(t, fresh, "alice@mail.test")

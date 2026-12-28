@@ -596,9 +596,10 @@ func (s *Session) replaceQuoted(n *node, answer bool) string {
 				size = 12
 			}
 		}
-		var one string
-		if json.Unmarshal([]byte(`"`+inner[raw:raw+size]+`"`), &one) != nil {
-			one = inner[raw : raw+size]
+		// Without an escape in it, n.str is inner, also where that is no UTF-8.
+		one := inner[raw : raw+size]
+		if n.str != inner {
+			_ = json.Unmarshal([]byte(`"`+one+`"`), &one)
 		}
 		units = append(units, unit{raw, raw + size, str, str + len(one)})
 		raw, str = raw+size, str+len(one)
