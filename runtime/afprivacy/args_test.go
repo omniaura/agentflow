@@ -45,7 +45,7 @@ func again(t testing.TB, s *Session, m mode, text string, step int) (restored, s
 }
 
 // A value in a tool's arguments is hidden again in the next request, however
-// the model wrote the arguments around it.
+// the model wrote the arguments around it, and no piece of a call is lost.
 func TestArgumentsAreHiddenAgain(t *testing.T) {
 	values := []string{`nQ1\nQ2"Q3`, "Q1\nQ2\tQ3", `u0041Q1Q2`, `{"Q1":"Q2\nQ3"}`, `41111111,Q1`, `4111111111111`, `Q1\\"Q2\u0041Q3`, `true,"Q1"`, `[Q1] "Q2`, `Q1</Q2>`, "Q1Q2", "uQ1@Q2.test", "unQ1", `\Q1`, "u0041", "Q1s", "s", "42"}
 	pieces := []string{"Q1", "Q2", "Q3", "4111111"}
@@ -55,84 +55,115 @@ func TestArgumentsAreHiddenAgain(t *testing.T) {
 		toks = append(toks, redact(t, s, v))
 	}
 	bits := []string{"{", "}", "[", "]", `"`, ":", ",", " ", `\`, `\\`, `\"`, `\\\"`, `\\\\`, `\u00`, `\u005c`, `\u007b`, "note", "n", "true", "1", "-1.", "null", `"a":`, `{"a":"`, `"}`, `\n`,
-		`{\"a\":\"`, `\"}`, `{\\\"a\\\":\\\"`,
-		strings.Repeat(`\`, 63), strings.Repeat(`\\`, 63), "unknown", "u", "s", "_length", "_digits", `\u0020`, "x", `\u005cu0041`, `\\u005cu0030`, "u0041", "foo", `\u2019s`, "5"}
+		`{\"a\":\"`, `\"}`, `{\\\"a\\\":\\\"`, strings.Repeat(`\`, 63), "unknown", "s", "_first", `\u0020`, `\u005cu0041`, "5"}
 	rnd := rand.New(rand.NewPCG(1, 2))
-	hidden := 0
-	for range 60000 {
+	restoredCount := 0
+	for range 15000 {
 		var b strings.Builder
 		for range 1 + rnd.IntN(8) {
-			if rnd.IntN(3) == 0 {
+			switch rnd.IntN(6) {
+			case 0:
 				b.WriteString(toks[rnd.IntN(len(toks))])
-			} else {
+			case 1, 2:
+				b.WriteString(`"` + toks[rnd.IntN(len(toks))] + `"`)
+			default:
 				b.WriteString(bits[rnd.IntN(len(bits))])
 			}
 		}
 		text := b.String()
-		switch rnd.IntN(3) {
+		switch rnd.IntN(4) {
 		case 0:
 			// Valid JSON around it.
 			text = nested(text, 1+rnd.IntN(4))
 		case 1:
 			text = nested(`{"a":`+text+`}`, rnd.IntN(3))
+		case 2:
+			text = `{"a":"` + toks[rnd.IntN(len(toks))] + `","b":` + jsonString(text) + `}`
 		}
 		for _, m := range []mode{modeArgs, modeValue} {
 			restored, sent := again(t, s, m, text, 1+rnd.IntN(9))
+			if whole := s.restorer(context.Background(), m, RestoreArgs).whole(text); whole != restored {
+				t.Fatalf("%s\nin pieces %s\nwhole %s", text, restored, whole)
+			}
 			if restored != text {
-				hidden++
+				restoredCount++
 			}
-			if out := lost(sent, pieces, 0); out != "" {
-				t.Fatalf("mode %d: %s\nrestored %s\nsent %s", m, text, restored, out)
+			// The host may quote the call in a message.
+			for _, out := range []string{sent, redact(t, s, "It called "+restored+".")} {
+				if out := lost(out, pieces, 0); out != "" {
+					t.Fatalf("mode %d: %s\nrestored %s\nsent %s", m, text, restored, out)
+				}
+			}
+			if json.Valid([]byte(text)) && !json.Valid([]byte(restored)) && m == modeArgs {
+				t.Fatalf("%s is no JSON", restored)
 			}
 		}
 	}
-	if hidden < 10000 {
-		t.Error("few arguments got a value:", hidden)
+	if restoredCount < 3000 {
+		t.Error("few arguments got a value:", restoredCount)
 	}
 }
 
-func TestValuesInNestedArguments(t *testing.T) {
+func TestOnlyWholeFieldsGetValues(t *testing.T) {
 	s := newSession(t, func(c *Config) {
-		c.Detectors = []Detector{Known(Private, `a\nb"c`, "[abc]", `{"a":"b"}`, "nick")}
-		c.Tool = nil
+		c.Detectors = []Detector{Rules(), Known(Private, `a\nb"c`, `{"a":"b"}`), KnownNames("Maria Lopez", "May Chen")}
 	})
-	odd, list, object, nick := redact(t, s, `a\nb"c`), redact(t, s, "[abc]"), redact(t, s, `{"a":"b"}`), redact(t, s, "nick")
+	e, odd, object, maria, may := redact(t, s, "maria@mail.test"), redact(t, s, `a\nb"c`), redact(t, s, `{"a":"b"}`), redact(t, s, "Maria Lopez"), redact(t, s, "May Chen")
+	phone := redact(t, s, "(415) 555-0123")
 	for text, want := range map[string]string{
-		`{"a":"` + odd + `"}`:                       `{"a":"a\\nb\"c"}`,
-		`{"a":"{\"b\":\"` + odd + `\"}"}`:           `{"a":"{\"b\":\"a\\\\nb\\\"c\"}"}`,
-		`{"a":"[note] ` + odd + `"}`:                `{"a":"[note] a\\nb\"c"}`,
-		`{"a":"` + list + `"}`:                      `{"a":"[abc]"}`,
-		`{"a":"C:\\` + nick + `"}`:                  `{"a":"C:\\nick"}`,
-		`{"a":"{\"b\":\"C:\\\\` + nick + `\"}"}`:    `{"a":"{\"b\":\"C:\\\\nick\"}"}`,
-		`{"a":"` + object + `"}`:                    `{"a":"` + withheldPrefix + `value]"}`,
-		`{"a":"{\"b\":\"\\` + nick + `\"}"}`:        `{"a":"{\"b\":\"\\` + withheldPrefix + `value]\"}"}`,
-		`{"a":` + jsonString(nested(odd, 3)) + `}`:  `{"a":` + jsonString(nested(withheldPrefix+"value]", 3)) + `}`,
-		`{"a":` + jsonString(nested(nick, 3)) + `}`: `{"a":` + jsonString(nested("nick", 3)) + `}`,
+		`{"to":"` + e + `"}`:                            `{"to":"maria@mail.test"}`,
+		`{"to": ["` + e + `" , "` + maria + `_first"]}`: `{"to": ["maria@mail.test" , "Maria"]}`,
+		`{"to":"` + strings.ToLower(e) + `"}`:           `{"to":"maria@mail.test"}`,
+		`{"a":"` + odd + `","b":"` + object + `"}`:      `{"a":"a\\nb\"c","b":"{\"a\":\"b\"}"}`,
+		`{"n":"` + may + `_first"}`:                     `{"n":"May Chen"}`,
+		`{"n":"` + phone + `_digits"}`:                  `{"n":"4155550123"}`,
+		`{"path":"C:\users\new","to":"` + e + `"}`:      `{"path":"C:\users\new","to":"maria@mail.test"}`,
 	} {
-		if got := s.restorer(context.Background(), modeArgs, RestoreArgs).whole(text); got != want {
-			t.Errorf("%s\n got %s\nwant %s", text, got, want)
+		out := both(t, s, modeArgs, text)
+		if out != want {
+			t.Errorf("%s\n got %s\nwant %s", text, out, want)
 		}
+		if err := s.CheckToolCall(context.Background(), afagent.ToolCall{Name: "send", Arguments: out}); err != nil {
+			t.Errorf("%s: %v", out, err)
+		}
+	}
+	for _, text := range []string{
+		`{"to":" ` + e + `"}`, `{"to":"` + e + `."}`, `{"to":"` + e + e + `"}`, `{"to":"<` + e + `>"}`, `{"to":` + e + `}`, `{"` + e + `":1}`, `{"` + e + `" :1}`, `"` + e + `"`, `{"to":"` + e,
+		`{"to":"` + e + `"`, `{"a":"{\"to\":\"` + e + `\"}"}`, `{"to":"` + e + `0"}`, `{"to":"Email_000000"}`, `{"to":"` + phone + `_area"}`, `{"to":"` + e + `_length"}`, `{"to":"` + maria + `_first_last"}`,
+		`{"to":"\u0045` + e[1:] + `"}`, `{"to":"` + e + `\"}`, `{"to":"` + strings.Repeat("a", 200) + e + `"}`, `{"q":"https://x.test/?q=` + e + `"}`,
+	} {
+		out := both(t, s, modeArgs, text)
+		if out != text {
+			t.Errorf("%s became %s", text, out)
+		}
+		if err := s.CheckToolCall(context.Background(), afagent.ToolCall{Name: "send", Arguments: out}); err == nil || strings.Contains(err.Error(), "maria") {
+			t.Errorf("%s: %v", out, err)
+		}
+	}
+	// A text that is one field, such as a custom tool's.
+	for text, want := range map[string]string{e: "maria@mail.test", strings.Replace(e, "_", `\_`, 1): "maria@mail.test", e + " ": e + " ", "a " + e: "a " + e, "": ""} {
+		if out := both(t, s, modeValue, text); out != want {
+			t.Errorf("%s became %s", text, out)
+		}
+	}
+	// Constants are no placeholders.
+	if err := s.CheckToolCall(context.Background(), afagent.ToolCall{Name: "send", Arguments: `{"a":"EMAIL_2 IPADDR_ TEXT"}`}); err != nil {
+		t.Error(err)
 	}
 }
 
-// layer never takes JSON for something else.
-func FuzzLayer(f *testing.F) {
-	f.Add(`{"a":["b",1,-2.5e3,true,null,{}],"c":"{\"d\":[]}"}`)
-	f.Add(`[ "\u0041\n", false ] `)
-	f.Fuzz(func(t *testing.T, text string) {
-		var l layer
-		l.feed(text)
-		if embedded(text) != nil && l.form != 'j' {
-			t.Errorf("%q", text)
+// A tool that gets no values gets a description of each, wherever it stands.
+func TestDescriptions(t *testing.T) {
+	s := newSession(t, func(c *Config) { c.Tool = nil })
+	e, p := redact(t, s, "maria@mail.test"), redact(t, s, "(415) 555-0123")
+	for text, want := range map[string]string{
+		`{"q":"news about ` + e + ` and ` + p + `_area","` + e + `":1}`: `{"q":"news about [private email] and [private phone number]","[private email]":1}`,
+		strings.Repeat("a_", 300) + e + strings.Repeat("b", 300):        strings.Repeat("a_", 300) + "[private email]" + strings.Repeat("b", 300),
+	} {
+		if out := both(t, s, modeArgs, text, MaskArgs); out != want {
+			t.Errorf("%s became %s", text, out)
 		}
-		if n, err := parseJSON(jsonString(text)); err == nil && embedded(n.str) != nil {
-			l = layer{}
-			l.feed(`{"a":` + jsonString(text)[:len(jsonString(text))-1])
-			if l.child == nil || l.child.form != 'j' {
-				t.Errorf("in a string: %q", text)
-			}
-		}
-	})
+	}
 }
 
 func TestOnlyKnownPlacesGetValues(t *testing.T) {
@@ -321,31 +352,6 @@ func TestSignedReasoningOnly(t *testing.T) {
 	}
 }
 
-// What follows a value may read as a letter later, such as the \u of \unknown.
-func TestValuesBeforeBackslashes(t *testing.T) {
-	s := newSession(t, func(c *Config) {
-		c.Detectors = []Detector{Rules(), KnownNames("Maria Lopez"), Known(Private, "uma@mail.test", "u0041Secret", `\secret99`)}
-	})
-	ssn := strings.TrimPrefix(redact(t, s, "My SSN is 123-45-6789"), "My SSN is ")
-	maria := redact(t, s, "Maria Lopez")
-	for _, text := range []string{
-		ssn + `_digits\\` + ssn + `_length`, maria + `_first\\` + redact(t, s, "uma@mail.test"), maria + `\\` + maria + `_length`,
-		maria + `_first\u005c` + redact(t, s, "u0041Secret"), maria + "_first" + strings.Repeat(`\\`, 63) + redact(t, s, `\secret99`),
-		maria + `_firsts\\` + redact(t, s, "u0041Secret"), maria + `_first\u005cu0041`, maria + `_firsts\u005cu0041`, ssn + `_digits\u005cu0030`,
-	} {
-		for in, m := range map[string]mode{`{"a":"` + text + `"}`: modeArgs, nested(`{"b":"`+text+`"}`, 1): modeArgs, `{"a":"{\"b\":\"` + text + `\"}"}`: modeArgs,
-			strings.ReplaceAll(text, `\\`, `\`): modeValue, `{"a":"` + text + ` "}`: modeValue, nested(text, 2): modeValue} {
-			restored, sent := again(t, s, m, in, 3)
-			if !strings.Contains(restored, "123456789") && !strings.Contains(restored, "Maria") && !strings.Contains(restored, withheldPrefix) {
-				t.Errorf("not restored: %s", restored)
-			}
-			if out := lost(sent, []string{"123456789", "Maria", "Lopez", "Secret", "secret99"}, 0); out != "" {
-				t.Errorf("%s: %s", in, out)
-			}
-		}
-	}
-}
-
 // Two values in one text can share a part.
 func TestOverlappingValues(t *testing.T) {
 	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Private, "joe-12", "123456789")} })
@@ -355,12 +361,10 @@ func TestOverlappingValues(t *testing.T) {
 	s = newSession(t, func(c *Config) {
 		c.Detectors = []Detector{Rules(), KnownNames("Maria Smith", "Smith Maria"), Known(Private, "abc-123456", "123456-abc")}
 	})
-	names := strings.TrimSuffix(redact(t, s, "Maria Smith and Smith Maria"), redact(t, s, " and Smith Maria"))
+	redact(t, s, "Maria Smith and Smith Maria")
 	redact(t, s, "abc-123456 123456-abc")
-	for _, m := range []mode{modeArgs, modeValue} {
-		if restored, sent := again(t, s, m, names+" "+names, 4); restored != "Maria Smith Maria Smith" || lost(sent, []string{"Smith", "Maria"}, 0) != "" {
-			t.Error(restored, sent)
-		}
+	if got := s.replace("Maria Smith Maria Smith"); strings.Contains(got, "Smith") || strings.Contains(got, "Maria") {
+		t.Error(got)
 	}
 	if got := s.replace("abc-123456-abc-123456"); strings.Contains(got, "123456") || show(s, got) != "abc-123456-abc-123456" {
 		t.Error(got)

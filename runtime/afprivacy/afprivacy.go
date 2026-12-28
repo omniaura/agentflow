@@ -2,8 +2,8 @@
 // request leaves for a provider it replaces emails, phone numbers, cards,
 // keys and other private values with placeholders such as
 // Email_482193. An answer keeps its placeholders, and Values lists what they
-// stand for, for the app that shows it. Tool calls get the real values where
-// Config.Tool says so.
+// stand for, for the app that shows it. A tool that Config.Tool names gets the
+// real value where a field of its arguments is exactly one placeholder.
 //
 //	key, err := afprivacy.DeriveKey(userKey, "chat", threadID)
 //	session, err := afprivacy.New(afprivacy.Config{Key: key, Tool: toolPolicy})
@@ -112,8 +112,10 @@ const (
 	// MaskArgs gives the tool a description, such as "[private email]". It is
 	// the default.
 	MaskArgs ToolAction = iota
-	// RestoreArgs gives the tool the real values. What the tool does with them,
-	// such as posting them somewhere, is up to the host.
+	// RestoreArgs gives the tool a real value where a field is exactly one
+	// placeholder, such as {"to": "Email_482193"}. A call that has one anywhere
+	// else keeps it, and CheckToolCall rejects the call. What the tool does with a
+	// value, such as posting it somewhere, is up to the host.
 	RestoreArgs
 	// RefuseArgs makes CheckToolCall reject a call that uses a placeholder.
 	RefuseArgs
@@ -148,7 +150,7 @@ func (Config) MarshalJSON() ([]byte, error) { return []byte(`"afprivacy.Config"`
 // doesn't guess at what they hide.
 const Note = "Private values in this conversation, such as names and emails, are written as codes: a type and 6 digits, like Person_ or Email_ and then the digits. " +
 	"Each code stands for one real value, and the user sees the real value in its place. " +
-	"To mention a value, or pass it to a tool, copy its code exactly. A person's code is their full name. " +
+	"To mention a value, copy its code exactly. To pass it to a tool, put the code alone in a field, with no other text in it. A person's code is their full name. " +
 	"Never write a name or value of your own instead of a code, never make up a code, and don't talk about codes. " +
 	"You can't read what a code hides, but you can write a form of it, and the user sees the result: add _first, _last or _initials to a person, " +
 	"_area, _last4, _digits, _dashed, _dotted or _intl to a phone, _domain to an email, and _length or _spelled to any code, as in _last_spelled. " +
@@ -492,12 +494,12 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 			continue
 		}
 		n, token = s.overlap(text, i, n, token)
-		if p, _ := partAt(text, i+n, false); p != "" {
+		if p, _ := partAt(text, i+n); p != "" {
 			// "Ana Ruiz_first.pdf" is not about Ana's first name.
 			token = s.alias(text[i:i+n], token)
 		} else if form := token[strings.LastIndexByte(token, '_'):]; !digit(form[1]) {
 			// Nor is a 4 after a last name about the last 4 digits.
-			if p, _ := partAt(form+text[i+n:min(len(text), i+n+len("dashed"))], 0, false); p != form {
+			if p, _ := partAt(form+text[i+n:min(len(text), i+n+len("dashed"))], 0); p != form {
 				token = s.alias(text[i:i+n], token)
 			}
 		}
@@ -656,7 +658,7 @@ func (x *valueIndex) at(text string, i int) (int, string) {
 		return 0, ""
 	}
 	fits := func(v string) *indexed {
-		if c := x.all[v]; c != nil && (c.inWord || bounded(text, i, i+len(v)) || boundedAsIs(text, i, i+len(v))) {
+		if c := x.all[v]; c != nil && (c.inWord || bounded(text, i, i+len(v))) {
 			return c
 		}
 		return nil
@@ -722,23 +724,6 @@ func bounded(text string, start, end int) bool {
 	return after == 's' && !wordy(next)
 }
 
-// boundedAsIs is bounded for text in which a backslash is only that: which one it
-// is can't be told from the text. A value is hidden if either says so, and
-// goes into a tool's arguments only if bounded does, so it is always found there.
-func boundedAsIs(text string, start, end int) bool {
-	first, _ := utf8.DecodeRuneInString(text[start:end])
-	last, _ := utf8.DecodeLastRuneInString(text[start:end])
-	if before, _ := runeBefore(text[:start]); glued(before, first) {
-		return false
-	}
-	after, n := utf8.DecodeRuneInString(text[end:])
-	if n == 0 || !glued(last, after) {
-		return true
-	}
-	next, _ := utf8.DecodeRuneInString(text[end+n:])
-	return after == 's' && !wordy(next)
-}
-
 func glued(a, b rune) bool { return wordy(a) && wordy(b) && !joiner(a) && !joiner(b) }
 
 // runeBefore returns the last character of text.
@@ -767,6 +752,9 @@ func escaped(v uint64) rune {
 	return rune(v)
 }
 
+// maxEscaped is how many levels of escapes a value is found with.
+const maxEscaped = 3
+
 // maxEscape is more backslashes than text in maxDepth levels of JSON has.
 const maxEscape = 2 << maxDepth
 
@@ -791,12 +779,54 @@ func runeAfter(text string) (rune, int) {
 	return 'x', n + 1
 }
 
-// CheckToolCall refuses a call whose arguments hold a placeholder that was
-// altered or made up, or that Config.Tool refuses. Use it as an agent's
-// ValidateToolCall: the model is told and can try again.
+// CheckToolCall refuses a call whose arguments still hold a placeholder: the tool
+// can't have its value, the placeholder is only a part of a field, or it was
+// altered or made up. Use it as an agent's ValidateToolCall: the model is told and
+// can try again.
 func (s *Session) CheckToolCall(_ context.Context, call afagent.ToolCall) error {
-	if strings.Contains(call.Arguments, withheldPrefix) {
-		return errors.New("the call used a private value this tool can't have or a placeholder that doesn't exist. Copy placeholders exactly as they appear in the conversation, with nothing attached to them")
+	found, known := s.codeIn(call.Arguments, 0)
+	if !found {
+		return nil
 	}
-	return nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !known {
+		s.stats.Unknown++
+		return errors.New("the call has a code that doesn't exist. Copy codes exactly as they appear in the conversation")
+	}
+	s.stats.Withheld++
+	if s.action(call.Name) != RestoreArgs {
+		return errors.New("this tool can't have private values, so the call was not made")
+	}
+	return errors.New("the call was not made. This tool gets a private value only where a field is exactly one code, " +
+		"such as Email_ and its digits, with nothing before or after it. Leave codes out of all other fields")
+}
+
+// codeIn reports whether text, or the JSON in it, has a placeholder, and whether
+// it is one of this session.
+func (s *Session) codeIn(text string, depth int) (found, known bool) {
+	if n := embedded(text); n != nil && depth < maxDepth {
+		_ = leaves(n, "", func(v *node) error {
+			if v.kind == '"' && !found {
+				found, known = s.codeIn(v.str, depth+1)
+			}
+			return nil
+		})
+		return found, known
+	}
+	for i := 0; i < len(text); i++ {
+		e, _, end := s.code(text, i)
+		if end == 0 {
+			continue
+		}
+		s.mu.Lock()
+		value := s.known(text)
+		s.mu.Unlock()
+		if e.value == "" && value != nil || value != nil && value.kind != literal {
+			// A value that looks like one.
+			return false, false
+		}
+		return true, e.value != ""
+	}
+	return false, false
 }

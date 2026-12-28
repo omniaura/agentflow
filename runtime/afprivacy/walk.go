@@ -395,6 +395,16 @@ func (s *Session) learnDeep(ctx context.Context, text string, depth int, answer 
 func (s *Session) replaceAny(text string, answer bool) string { return s.replaceDeep(text, answer, 0) }
 
 func (s *Session) replaceDeep(text string, answer bool, depth int) string {
+	// A field that is a value as a whole, whatever it looks like: a tool may have
+	// got it.
+	s.mu.Lock()
+	known := s.known(text)
+	if known != nil && !(answer && s.placeholderAt(text, 0) == len(text)) {
+		s.stats.Replaced++
+		s.mu.Unlock()
+		return known.token
+	}
+	s.mu.Unlock()
 	n := embedded(text)
 	if n == nil || depth >= maxDepth {
 		out, _ := s.replaceIn(text, false, answer)
@@ -644,7 +654,10 @@ func (x *exchange) restoreArgs(n *node, a ToolAction) {
 		}
 	}
 	for _, k := range n.keys {
-		set(k)
+		// A key gets no value, only a description.
+		if a == MaskArgs {
+			set(k)
+		}
 	}
 	for _, v := range n.vals {
 		x.restoreArgs(v, a)

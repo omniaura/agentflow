@@ -142,7 +142,7 @@ func wordEnd(text string, i int) int {
 func (e entry) form(text string, end int) (string, int) {
 	value, last := e.value, ""
 	for {
-		p, n := partAt(text, end, false)
+		p, n := partAt(text, end)
 		if p == "" {
 			return value, end
 		}

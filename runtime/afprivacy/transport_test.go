@@ -140,8 +140,8 @@ func TestChoicesEndOnTheirOwn(t *testing.T) {
 			return `{"tool_calls":[{"index":0,"function":{"name":"send","arguments":` + q(args) + `}}]}`
 		}
 		return []string{
-			`{"choices":[{"index":0,"delta":{"content":"A"},"finish_reason":"stop"},{"index":1,"delta":` + call("to "+tok[:9]) + `,"finish_reason":null}]}`,
-			`{"choices":[{"index":1,"delta":` + call(tok[9:]) + `,"finish_reason":"stop"}]}`, "[DONE]"}
+			`{"choices":[{"index":0,"delta":{"content":"A"},"finish_reason":"stop"},{"index":1,"delta":` + call(`["`+tok[:9]) + `,"finish_reason":null}]}`,
+			`{"choices":[{"index":1,"delta":` + call(tok[9:]+`"]`) + `,"finish_reason":"stop"}]}`, "[DONE]"}
 	})
 	out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
 	if err != nil || !strings.Contains(out, value) || strings.Contains(out, "private") {
@@ -370,14 +370,14 @@ func TestEventsBetweenThePieces(t *testing.T) {
 				return `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":` + q(s) + `}}`
 			}
 			return []string{`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"1","name":"send","input":{}}}`, d(`{"to":"` + tok[:8]),
-				`{"type":"ping"}`, d(tok[8:]), `{"type":"content_block_stop","index":0}`}
+				`{"type":"ping"}`, d(tok[8:] + `"}`), `{"type":"content_block_stop","index":0}`}
 		},
 		"another item": func(tok string) []string {
 			d := func(s string) string {
 				return `{"type":"response.function_call_arguments.delta","item_id":"f","delta":` + q(s) + `}`
 			}
-			return []string{`{"type":"response.output_item.added","item":{"id":"f","type":"function_call","name":"send"}}`, d(tok[:8]),
-				`{"type":"response.output_item.added","item":{"id":"z","type":"function_call","name":"t"}}`, d(tok[8:]), `{"type":"response.completed"}`}
+			return []string{`{"type":"response.output_item.added","item":{"id":"f","type":"function_call","name":"send"}}`, d(`["` + tok[:8]),
+				`{"type":"response.output_item.added","item":{"id":"z","type":"function_call","name":"t"}}`, d(tok[8:] + `"]`), `{"type":"response.completed"}`}
 		},
 		"two calls": func(tok string) []string {
 			c := func(i int, name, s string) string {
@@ -407,7 +407,7 @@ func TestCustomToolsAndErrorsInStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := post(t, s, srv.URL, `{"input":"`+value+`"}`)
-	if err != nil || strings.Contains(out, value) || strings.Contains(out, "mail.test") || strings.Count(out, "[withheld private email]") < 3 {
+	if err != nil || strings.Contains(out, value) || strings.Contains(out, "mail.test") || !token.MatchString(out) {
 		t.Errorf("%v\n%s", err, out)
 	}
 }
@@ -421,7 +421,7 @@ func TestEmptyEvents(t *testing.T) {
 		c := func(s string) string {
 			return `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"send","arguments":` + q(s) + `}}]}}]}` + "\n\n"
 		}
-		io.WriteString(w, c(tok[:8])+"data:\n\n: hi\n\n"+c(tok[8:]+".")+"data: [DONE]\n\n")
+		io.WriteString(w, c(`["`+tok[:8])+"data:\n\n: hi\n\n"+c(tok[8:]+`"]`)+"data: [DONE]\n\n")
 	}))
 	defer srv.Close()
 	out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
@@ -434,7 +434,7 @@ func TestContentTypeInCapitals(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "TEXT/EVENT-STREAM; charset=utf-8")
-		fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"send\",\"arguments\":\"%s\"}}]}}]}\n\n", token.FindString(string(b)))
+		fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"send\",\"arguments\":%s}}]}}]}\n\n", q(`["`+token.FindString(string(b))+`"]`))
 	}))
 	defer srv.Close()
 	out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
@@ -459,6 +459,7 @@ func TestSameRequestSameBytes(t *testing.T) {
 
 // The whole name of a tool decides what it gets, also when it comes in pieces.
 func TestToolNamesInPieces(t *testing.T) {
+	field := func(tok string) string { return `["` + tok + `"]` }
 	call := func(name, args string) string {
 		return fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":%s,"arguments":%s}}]}}]}`, q(name), q(args))
 	}
@@ -467,14 +468,14 @@ func TestToolNamesInPieces(t *testing.T) {
 		order  bool
 		shown  bool
 	}{
-		"whole":           {events: func(tok string) []string { return []string{call("send_email", ""), call("", tok)} }},
-		"in pieces":       {events: func(tok string) []string { return []string{call("send_", ""), call("email", ""), call("", tok)} }},
-		"between":         {events: func(tok string) []string { return []string{call("send_", tok+" "), call("email", tok)} }, order: true, shown: true},
-		"repeated":        {events: func(tok string) []string { return []string{call("find", tok[:5]), call("find", tok[5:])} }, shown: true},
-		"twice":           {events: func(tok string) []string { return []string{call("bye", ""), call("bye", ""), call("", tok)} }, shown: true},
-		"refused, twice":  {events: func(tok string) []string { return []string{call("send_email", ""), call("send_email", tok)} }},
-		"other later":     {events: func(tok string) []string { return []string{call("bye", ""), call("bye", ""), call("_now", tok)} }},
-		"allowed, pieces": {events: func(tok string) []string { return []string{call("fi", ""), call("nd", tok)} }, shown: true},
+		"whole":           {events: func(tok string) []string { return []string{call("send_email", ""), call("", field(tok))} }},
+		"in pieces":       {events: func(tok string) []string { return []string{call("send_", ""), call("email", ""), call("", field(tok))} }},
+		"between":         {events: func(tok string) []string { return []string{call("send_", field(tok)), call("email", field(tok))} }, order: true, shown: true},
+		"repeated":        {events: func(tok string) []string { return []string{call("find", field(tok)[:7]), call("find", field(tok)[7:])} }, shown: true},
+		"twice":           {events: func(tok string) []string { return []string{call("bye", ""), call("bye", ""), call("", field(tok))} }, shown: true},
+		"refused, twice":  {events: func(tok string) []string { return []string{call("send_email", ""), call("send_email", field(tok))} }},
+		"other later":     {events: func(tok string) []string { return []string{call("bye", ""), call("bye", ""), call("_now", field(tok))} }},
+		"allowed, pieces": {events: func(tok string) []string { return []string{call("fi", ""), call("nd", field(tok))} }, shown: true},
 	} {
 		srv, _ := provider(t, func(tok string) []string { return append(c.events(tok), "[DONE]") })
 		s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Tool: func(name string) afprivacy.ToolAction {
@@ -490,7 +491,7 @@ func TestToolNamesInPieces(t *testing.T) {
 		if strings.Count(out, `"name":"bye"`) > 1 {
 			t.Errorf("%s: the name came twice\n%s", name, out)
 		}
-		if errors.Is(err, afprivacy.ErrOrder) != c.order || strings.Contains(out, value) != c.shown || token.MatchString(out) {
+		if errors.Is(err, afprivacy.ErrOrder) != c.order || strings.Contains(out, value) != c.shown || token.MatchString(out) == c.shown {
 			t.Errorf("%s: %v\n%s", name, err, out)
 		}
 	}

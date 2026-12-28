@@ -12,21 +12,11 @@ import (
 // without learning it. Longer ones come before their own starts.
 var partNames = []string{"_first", "_last4", "_last", "_initials", "_area", "_domain", "_digits", "_length", "_spelled", "_dashed", "_dotted", "_intl", "_plusdashed", "_plus", "_one"}
 
-const partUnknown = "?"
-
 // partAt returns which of partNames is at text[i:], and its length there.
-// With more, text may go on, and it is partUnknown while that matters.
-func partAt(text string, i int, more bool) (string, int) {
+func partAt(text string, i int) (string, int) {
 	rest, skipped := text[i:], 0
 	for skipped < 2 && strings.HasPrefix(rest, `\`) {
 		rest, skipped = rest[1:], skipped+1
-	}
-	if more {
-		for _, part := range partNames {
-			if len(rest) < len(part) && strings.EqualFold(rest, part[:len(rest)]) {
-				return partUnknown, 0
-			}
-		}
 	}
 	for _, part := range partNames {
 		if len(rest) >= len(part) && strings.EqualFold(rest[:len(part)], part) {
