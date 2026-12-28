@@ -259,7 +259,7 @@ Answers customer questions about their orders.
 - Private values: `runtime/afprivacy` replaces emails, phones, cards, keys and names the host supplies with
   placeholders before a request leaves. Set `Model: session.Wrap(m)` and `ValidateToolCall: session.CheckToolCall`.
   Answers keep the placeholders: `session.Values(answer)` lists what they stand for, and the app puts the values in
-  as plain text after it has made links and formatting. Tools get values only if `Config.Tool` restores them. It
+  as plain text after it has made links and formatting, in one pass with the longest placeholder first. Tools get values only if `Config.Tool` restores them. It
   doesn't find unknown names, or a first name that is a common word ("May") on its own, and doesn't read images and PDFs.
 - Long conversations: `runtime/afcompact`. Set `BeforeTurn: (&afcompact.Compactor{Budget: n,
   Summarize: afcompact.Summarize(model), SummarizeChunk: afcompact.SummarizeChunk(model)}).BeforeTurn`.
