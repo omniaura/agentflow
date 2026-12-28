@@ -501,6 +501,8 @@ type exchange struct {
 	tools map[string]string
 	// begun has the calls of a chat stream whose arguments have begun.
 	begun map[string]bool
+	// provider has the calls of a chat stream that the provider runs itself.
+	provider map[string]bool
 	// open are the arguments that a stream is sending, and calls all of them.
 	open  []*channel
 	calls map[string]*channel
@@ -508,7 +510,7 @@ type exchange struct {
 }
 
 func (s *Session) exchange(ctx context.Context) *exchange {
-	return &exchange{s: s, tools: map[string]string{}, begun: map[string]bool{}, calls: map[string]*channel{}, ctx: ctx}
+	return &exchange{s: s, tools: map[string]string{}, begun: map[string]bool{}, provider: map[string]bool{}, calls: map[string]*channel{}, ctx: ctx}
 }
 
 // toolName is the tool that n, an item or an event about one, calls. It is ""

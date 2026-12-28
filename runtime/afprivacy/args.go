@@ -354,9 +354,36 @@ func (r *restorer) stands(before, rest, value string, final bool) (ok, wait bool
 	if next, wait := r.nextValue(rest, final); wait {
 		return false, true
 	} else if next != "" {
-		rest = next
+		// More may follow it, which can't be told yet.
+		rest = next + "x"
 	}
-	return bounded(before+value+rest[:min(len(rest), lookahead)], len(before), len(before)+len(value)), false
+	rest = rest[:min(len(rest), lookahead)]
+	if !bounded(before+value+rest, len(before), len(before)+len(value)) {
+		return false, false
+	}
+	after := strings.TrimPrefix(rest, "s")
+	if after == "" || after[0] != '\\' {
+		return true, false
+	}
+	// Each time JSON is read, a backslash less is left, and \u may make any
+	// letter, also after another escape. Only one that is a character by itself
+	// for sure is fine.
+	c := strings.TrimLeft(after, `\`)
+	if c == "" {
+		return len(after) < lookahead, false
+	}
+	next, wait := r.nextValue(c, final)
+	if wait {
+		return false, true
+	}
+	if _, _, st := r.s.match(c, 0); st == matchFull {
+		return next != "" && next[0] != 'u', false
+	}
+	if c[0] != 'u' {
+		return true, false
+	}
+	v, err := strconv.ParseUint(c[1:min(len(c), 5)], 16, 16)
+	return err == nil && len(c) >= 5 && len(after)-len(c) == 1 && v != '\\' && !wordy(escaped(v)), false
 }
 
 // nextValue is the value whose placeholder text starts with, or "": what

@@ -46,7 +46,7 @@ func again(t testing.TB, s *Session, m mode, text string, step int) (restored, s
 // A value in a tool's arguments is hidden again in the next request, however
 // the model wrote the arguments around it.
 func TestArgumentsAreHiddenAgain(t *testing.T) {
-	values := []string{`nQ1\nQ2"Q3`, "Q1\nQ2\tQ3", `u0041Q1Q2`, `{"Q1":"Q2\nQ3"}`, `41111111,Q1`, `4111111111111`, `Q1\\"Q2\u0041Q3`, `true,"Q1"`, `[Q1] "Q2`, `Q1</Q2>`, "Q1Q2", "uQ1@Q2.test", "unQ1", `\Q1`, "u0041", "Q1s"}
+	values := []string{`nQ1\nQ2"Q3`, "Q1\nQ2\tQ3", `u0041Q1Q2`, `{"Q1":"Q2\nQ3"}`, `41111111,Q1`, `4111111111111`, `Q1\\"Q2\u0041Q3`, `true,"Q1"`, `[Q1] "Q2`, `Q1</Q2>`, "Q1Q2", "uQ1@Q2.test", "unQ1", `\Q1`, "u0041", "Q1s", "s", "42"}
 	pieces := []string{"Q1", "Q2", "Q3", "4111111"}
 	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Private, values...)}; c.Tool = nil })
 	var toks []string
@@ -55,7 +55,7 @@ func TestArgumentsAreHiddenAgain(t *testing.T) {
 	}
 	bits := []string{"{", "}", "[", "]", `"`, ":", ",", " ", `\`, `\\`, `\"`, `\\\"`, `\\\\`, `\u00`, `\u005c`, `\u007b`, "note", "n", "true", "1", "-1.", "null", `"a":`, `{"a":"`, `"}`, `\n`,
 		`{\"a\":\"`, `\"}`, `{\\\"a\\\":\\\"`,
-		strings.Repeat(`\`, 63), strings.Repeat(`\\`, 63), "unknown", "u", "s", "_length", "_digits", `\u0020`, "x"}
+		strings.Repeat(`\`, 63), strings.Repeat(`\\`, 63), "unknown", "u", "s", "_length", "_digits", `\u0020`, "x", `\u005cu0041`, `\\u005cu0030`, "u0041", "foo", `\u2019s`, "5"}
 	rnd := rand.New(rand.NewPCG(1, 2))
 	hidden := 0
 	for range 60000 {
@@ -197,6 +197,12 @@ func TestEventsWithoutTheirCall(t *testing.T) {
 			`{"type":"response.function_call_arguments.done","id":"g","item_id":"f","name":"send","arguments":"` + tok + `"}`},
 		"no place": {`{"type":"response.output_item.added","output_index":"a","item":{"type":"function_call","name":"send"}}`,
 			`{"type":"response.function_call_arguments.delta","output_index":"b","delta":"` + tok + `"}`},
+		"no item type": {`{"type":"response.output_item.added","item":{"id":"x","name":"send"}}`,
+			`{"type":"response.function_call_arguments.delta","item_id":"x","delta":"` + tok + `"}`},
+		"no ID at the end": {`{"type":"response.output_item.added","output_index":0,"item":{"id":"f","type":"function_call","name":"evil"}}`,
+			`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"send","arguments":"` + tok + `"}}`},
+		"run by the provider": {`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"web_search","function":{"name":"send","arguments":"` + tok + `"}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"` + tok + `"}}]}}]}`},
 		"no type": {`{"type":"content_block_start","index":0,"content_block":{"name":"send"}}`,
 			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"` + tok + `"}}`},
 		"another name at the end": {`{"type":"response.output_item.added","item":{"id":"f","type":"function_call","name":"evil"}}`,
@@ -319,9 +325,10 @@ func TestValuesBeforeBackslashes(t *testing.T) {
 	for _, text := range []string{
 		ssn + `_digits\\` + ssn + `_length`, maria + `_first\\` + redact(t, s, "uma@mail.test"), maria + `\\` + maria + `_length`,
 		maria + `_first\u005c` + redact(t, s, "u0041Secret"), maria + "_first" + strings.Repeat(`\\`, 63) + redact(t, s, `\secret99`),
-		maria + `_firsts\\` + redact(t, s, "u0041Secret"),
+		maria + `_firsts\\` + redact(t, s, "u0041Secret"), maria + `_first\u005cu0041`, maria + `_firsts\u005cu0041`, ssn + `_digits\u005cu0030`,
 	} {
-		for m, in := range map[mode]string{modeArgs: `{"a":"` + text + `"}`, modeValue: strings.ReplaceAll(text, `\\`, `\`)} {
+		for in, m := range map[string]mode{`{"a":"` + text + `"}`: modeArgs, nested(`{"b":"`+text+`"}`, 1): modeArgs, `{"a":"{\"b\":\"` + text + `\"}"}`: modeArgs,
+			strings.ReplaceAll(text, `\\`, `\`): modeValue, `{"a":"` + text + ` "}`: modeValue, nested(text, 2): modeValue} {
 			restored, sent := again(t, s, m, in, 3)
 			if !strings.Contains(restored, "123456789") && !strings.Contains(restored, "Maria") && !strings.Contains(restored, withheldPrefix) {
 				t.Errorf("not restored: %s", restored)
@@ -339,6 +346,9 @@ func TestOverlappingValues(t *testing.T) {
 	redact(t, s, "joe-12 123456789")
 	redact(t, s, "joe-123456789")
 	if got := redact(t, s, "xjoe-123456789"); strings.Contains(got, "3456789") {
+		t.Error(got)
+	}
+	if got := s.replace("a joe-123456789"); strings.Contains(got, "3456789") {
 		t.Error(got)
 	}
 	if got := redact(t, s, "joe-123456789"); strings.Contains(got, "3456789") || show(s, got) != "joe-123456789" {

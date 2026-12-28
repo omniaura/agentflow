@@ -328,25 +328,21 @@ func (s *Session) learn(ctx context.Context, text string, answer bool) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// known has the spans that are replaced as they are.
-	known := map[Span]bool{}
-	// What a detector finds may start or end inside a known value, as when digits
-	// stand before a phone number, and so may another known value: hide both as one.
-	for i := range len(text) {
-		if n, _ := s.index.at(text, i); n > 0 {
-			known[Span{Start: i, End: i + n}] = true
-			spans = append(spans, Span{Start: i, End: i + n, Kind: s.index.all[text[i:i+n]].kind})
+	if len(spans) > 0 {
+		// What a detector finds may start or end inside a known value, as
+		// when digits stand before a phone number: hide both as one.
+		for i := 0; i < len(text); i++ {
+			if n, _ := s.index.at(text, i); n > 0 {
+				spans = append(spans, Span{Start: i, End: i + n, Kind: s.index.all[text[i:i+n]].kind})
+				i += n - 1
+			}
 		}
 	}
 	for _, sp := range merge(spans) {
-		value := text[sp.Start:sp.End]
-		if known[Span{Start: sp.Start, End: sp.End}] {
-			continue
-		}
 		if len(s.byToken) >= maxValues {
 			return errors.New("afprivacy: too many private values for one session")
 		}
-		s.add(entry{value: value, kind: sp.Kind}, sp.Of, !bounded(text, sp.Start, sp.End))
+		s.add(entry{value: text[sp.Start:sp.End], kind: sp.Kind}, sp.Of, !bounded(text, sp.Start, sp.End))
 	}
 	if len(s.scanned) >= maxScanned {
 		clear(s.scanned)
@@ -489,6 +485,7 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 			i++
 			continue
 		}
+		n, token = s.overlap(text, i, n, token)
 		if p, _ := partAt(text, i+n, false); p != "" {
 			// "Ana Ruiz_first.pdf" is not about Ana's first name.
 			token = s.alias(text[i:i+n], token)
@@ -512,6 +509,32 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 	}
 	b.WriteString(text[last:])
 	return b.String(), off
+}
+
+// maxOverlap is the longest part that two values are expected to share.
+const maxOverlap = 256
+
+// overlap extends the value at text[i:i+n] by other values that start in it and go
+// on after it, and returns the length and placeholder of all of them as one.
+// The caller holds mu.
+func (s *Session) overlap(text string, i, n int, token string) (int, string) {
+	first, end := text[i:i+n], i+n
+	for j := max(i+1, end-maxOverlap); j < end; j++ {
+		if m, _ := s.index.at(text, j); j+m > end && text[j:j+m] != first {
+			end = j + m
+		}
+	}
+	if end == i+n {
+		return n, token
+	}
+	all := text[i:end]
+	if s.index.all[all] == nil && len(s.byToken) < maxValues {
+		s.add(entry{value: all, kind: s.index.all[first].kind}, "", true)
+	}
+	if known := s.index.all[all]; known != nil {
+		token = known.token
+	}
+	return end - i, token
 }
 
 // placeholderAt returns the end of a placeholder of this session at text[i:],

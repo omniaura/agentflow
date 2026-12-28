@@ -158,7 +158,7 @@ func (l *layer) place(value string, least int) (string, bool) {
 	for range levels - at.depth {
 		out = escapeJSON(out)
 	}
-	if at.form != 't' && !(at.child == nil && at.word == "" && (at.want == 'v' || at.want == 'V') && digitsOf(value) == value) {
+	if at.form != 't' && !(at.child == nil && at.word == "" && (at.want == 'v' || at.want == 'V') && digitsOf(value) == value && len(value) >= minNumber) {
 		// Such as after a backslash or outside quotes: fine only if the text
 		// isn't JSON then.
 		try := *at

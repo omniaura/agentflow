@@ -402,17 +402,22 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 			return e
 		}}}, noScope, nil
 	case typ == "response.output_item.added":
-		if item := n.get("item"); item != nil && hostCall(item.text("type")) {
+		if item := n.get("item"); item.text("type") != "" && hostCall(item.text("type")) {
 			// Without an ID, its events go by its place.
 			id, name := item.text("id"), item.text("name")
-			if id == "" {
-				id = "#" + digits(n.get("output_index"))
+			places := []string{id}
+			if at := "#" + digits(n.get("output_index")); id == "" {
+				places = []string{at}
+			} else if n.get("output_index") != nil {
+				places = append(places, at)
 			}
-			if was := x.tools[id]; was != "" && name != "" && was != name {
-				return nil, nil, ErrOrder
-			}
-			if name != "" {
-				x.tools[id] = name
+			for _, at := range places {
+				if was := x.tools[at]; was != "" && name != "" && was != name {
+					return nil, nil, ErrOrder
+				}
+				if name != "" {
+					x.tools[at] = name
+				}
 			}
 		}
 	case typ == "response.output_item.done":
@@ -479,6 +484,9 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 				}
 				id := scope + ".tool." + index(c)
 				fn := c.get("function")
+				if x.provider[id] = x.provider[id] || !hostCall(c.text("type")); x.provider[id] {
+					continue
+				}
 				// A name may come in pieces, or again. It says what the tool may
 				// get, so it can't change once the arguments have begun.
 				if name, was := fn.text("name"), x.tools[id]; name != "" {
