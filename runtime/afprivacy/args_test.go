@@ -439,3 +439,33 @@ func TestOverlappingValues(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+// Text that is JSON is read as JSON, however its strings are written.
+func TestRedactJSON(t *testing.T) {
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Maria Lopez")} })
+	redactJSON := func(text string) string {
+		t.Helper()
+		out, err := s.RedactJSON(context.Background(), text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, text := range []string{
+		`{"to": "\u006daria@mail.test"}`, `{"a":"m\u0061ria\u0040mail.test","a":"x"}`, `{"{\"to\":\"m\\u0061ria\\u0040mail.test\"}":"x"}`,
+		`{"a":"{\"b\":\"\\u006daria@mail.test\"}"}`, `[1.50, {"M\u0061ria Lopez" : null}]`, `{"phone": 4155550123}`, `{"password":"MySecret!9\"99"}`, ` "m\u0061ria\u0040mail.test" `,
+	} {
+		out := redactJSON(text)
+		if !json.Valid([]byte(out)) || lost("["+out+"]", []string{"aria", "4155550123", "MySecret"}, 0) != "" {
+			t.Errorf("%s became %s", text, out)
+		}
+	}
+	for _, text := range []string{`{ "a" : [1.50, "x"] }`, `["password", "a\"b"]`, `[not JSON]`, `{"a":1`, `"a" and "b"`, ` "a" `, `"`, ``, `7`} {
+		if out := redactJSON(text); out != text {
+			t.Errorf("%s became %s", text, out)
+		}
+	}
+	if out := redactJSON(`print("maria@mail.test")`); strings.Contains(out, "maria") {
+		t.Error(out)
+	}
+}

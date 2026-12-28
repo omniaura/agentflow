@@ -279,12 +279,34 @@ func (s *Session) Prime(ctx context.Context, texts ...string) error {
 }
 
 // Redact returns text with its private values replaced. Every value the
-// session has seen is replaced, not only the ones detected in text.
+// session has seen is replaced, not only the ones detected in text. For text that
+// may be JSON, use RedactJSON.
 func (s *Session) Redact(ctx context.Context, text string) (string, error) {
 	if err := s.learn(ctx, text, false); err != nil {
 		return "", err
 	}
 	return s.replace(text), nil
+}
+
+// RedactJSON is Redact for text that may be JSON, such as a tool's result. In an
+// object, an array or a string it finds values however they are written, also in
+// keys, numbers and JSON in a string, and what it returns is JSON too. A number
+// that is replaced becomes a string. All the rest keeps every byte. Text that
+// isn't JSON is redacted as it is.
+func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
+	inner := strings.TrimSpace(text)
+	if len(inner) > 1 && inner[0] == '"' && json.Valid([]byte(inner)) {
+		// embedded reads objects and arrays.
+		out, err := s.RedactJSON(ctx, "["+inner+"]")
+		if err != nil {
+			return "", err
+		}
+		return strings.Replace(text, inner, out[1:len(out)-1], 1), nil
+	}
+	if err := s.learnDeep(ctx, text, 0, false); err != nil {
+		return "", err
+	}
+	return s.replaceAny(text, false), nil
 }
 
 // learn records the private values in text. In the model's own earlier words,
