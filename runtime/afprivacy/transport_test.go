@@ -964,16 +964,20 @@ func TestToolNamesInPieces(t *testing.T) {
 		order  bool
 		shown  bool
 	}{
-		"whole":           {events: func(tok string) []string { return []string{call("send_email", ""), call("", tok)} }},
-		"in pieces":       {events: func(tok string) []string { return []string{call("send_", ""), call("email", ""), call("", tok)} }},
-		"between":         {events: func(tok string) []string { return []string{call("send_", tok+" "), call("email", tok)} }, order: true, shown: true},
-		"repeated":        {events: func(tok string) []string { return []string{call("find", tok[:5]), call("find", tok[5:])} }, shown: true},
-		"twice":           {events: func(tok string) []string { return []string{call("bye", ""), call("bye", ""), call("", tok)} }, order: true},
+		"whole":     {events: func(tok string) []string { return []string{call("send_email", ""), call("", tok)} }},
+		"in pieces": {events: func(tok string) []string { return []string{call("send_", ""), call("email", ""), call("", tok)} }},
+		"between":   {events: func(tok string) []string { return []string{call("send_", tok+" "), call("email", tok)} }, order: true, shown: true},
+		"repeated":  {events: func(tok string) []string { return []string{call("find", tok[:5]), call("find", tok[5:])} }, shown: true},
+		"twice":     {events: func(tok string) []string { return []string{call("bye", ""), call("bye", ""), call("", tok)} }, order: true},
+		"three times": {events: func(tok string) []string {
+			return []string{call("hi", ""), call("hi", ""), call("hi", ""), call("", tok)}
+		}, order: true},
+		"later again":     {events: func(tok string) []string { return []string{call("hi", tok), call("hi", ""), call("hi", tok)} }, order: true},
 		"allowed, pieces": {events: func(tok string) []string { return []string{call("fi", ""), call("nd", tok)} }, shown: true},
 	} {
 		srv, _ := provider(t, func(tok string) []string { return append(c.events(tok), "[DONE]") })
 		s, err := afprivacy.New(afprivacy.Config{Key: []byte("0123456789abcdef"), Tool: func(name string) afprivacy.ToolAction {
-			if name == "send_email" || name == "byebye" {
+			if name == "send_email" || name == "byebye" || name == "hihihi" {
 				return afprivacy.RefuseArgs
 			}
 			return afprivacy.RestoreArgs

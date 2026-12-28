@@ -940,13 +940,17 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 				// A name may come in pieces, or again. It says what the tool may
 				// get, so it can't change once the arguments have begun.
 				if name, was := fn.text("name"), x.tools[id]; name != "" {
-					again := name == was
-					if x.begun[id] && !again || again && x.s.action(was) != x.s.action(was+name) {
-						// The same again could be the next piece, as clients read it.
-						return nil, nil, ErrOrder
+					// The same again is a repeat, or the next piece as clients
+					// read it. Both names must allow the same. None is this long.
+					if len(x.joined[id]) < 1024 {
+						x.joined[id] += name
 					}
+					again := name == was
 					if !again {
 						x.tools[id] += name
+					}
+					if x.begun[id] && !again || x.s.action(x.tools[id]) != x.s.action(x.joined[id]) {
+						return nil, nil, ErrOrder
 					}
 				}
 				x.begun[id] = x.begun[id] || fn.text("arguments") != ""
