@@ -333,19 +333,16 @@ func index(n *node) string {
 	return digits(n.get("index"))
 }
 
-// digits is n as a whole number, or "0" if it isn't a number. One that isn't
-// whole, or is too large, is no place: no client can say which call it means.
+// digits is n as a whole number, or "0" if it isn't there. Anything else than a
+// whole number is no place: no client can say which call it means.
 func digits(n *node) string {
-	if n == nil {
+	if n == nil || n.kind == 0 && n.raw == "null" {
 		return "0"
 	}
 	// "-0" and "2e0" are whole numbers too.
 	f, err := strconv.ParseFloat(n.raw, 64)
-	if n.kind != 0 || err != nil && !errors.Is(err, strconv.ErrRange) {
-		return "0"
-	}
-	if f != math.Trunc(f) || math.Abs(f) > math.MaxInt32 {
-		return strconv.Itoa(math.MaxInt32)
+	if n.kind != 0 || err != nil || f != math.Trunc(f) || math.Abs(f) > math.MaxInt32 {
+		return noPlace
 	}
 	return strconv.Itoa(int(f))
 }

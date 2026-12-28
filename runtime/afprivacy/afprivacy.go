@@ -335,6 +335,9 @@ func (s *Session) learn(ctx context.Context, text string, answer bool) error {
 		}
 	}
 	for _, sp := range merge(spans) {
+		if len(s.byToken) >= maxValues {
+			return errors.New("afprivacy: too many private values for one session")
+		}
 		s.add(entry{value: text[sp.Start:sp.End], kind: sp.Kind}, sp.Of, !bounded(text, sp.Start, sp.End))
 	}
 	if len(s.scanned) >= maxScanned {
@@ -343,6 +346,10 @@ func (s *Session) learn(ctx context.Context, text string, answer bool) error {
 	s.scanned[id] = struct{}{}
 	return nil
 }
+
+// maxValues leaves most codes free, so that one is found fast and a code that
+// the model makes up is rarely another value's.
+const maxValues = 1 << 17
 
 // maxScanned bounds the memory of texts already read: a text that is
 // forgotten is only read again.
@@ -430,9 +437,9 @@ func (s *Session) add(e entry, of string, inWord bool) {
 // token returns a placeholder for e that is not in use. The caller holds mu.
 func (s *Session) token(e entry) string {
 	name := string(e.kind[:1]) + strings.ToLower(string(e.kind[1:]))
-	for n := byte(0); ; n++ {
+	for n := uint32(0); ; n++ {
 		m := hmac.New(sha256.New, s.key)
-		m.Write([]byte{n})
+		m.Write(binary.BigEndian.AppendUint32(nil, n))
 		io.WriteString(m, string(e.kind))
 		m.Write([]byte{0})
 		io.WriteString(m, e.value)

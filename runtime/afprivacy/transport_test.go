@@ -521,3 +521,17 @@ func TestStreamedAnswersNeverHoldValues(t *testing.T) {
 		}
 	}
 }
+
+// A place that isn't a number could be read as another call's.
+func TestUnreadablePlacesEndTheStream(t *testing.T) {
+	for _, at := range []string{`"1"`, "1.5", "1e99", "[]"} {
+		srv, _ := provider(t, func(tok string) []string {
+			return []string{`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"1","name":"send","input":{}}}`,
+				`{"type":"content_block_delta","index":` + at + `,"delta":{"type":"input_json_delta","partial_json":` + q(tok) + `}}`}
+		})
+		out, err := post(t, session(t), srv.URL, `{"messages":[{"role":"user","content":"`+value+`"}]}`)
+		if !errors.Is(err, afprivacy.ErrOrder) || strings.Contains(out, value) {
+			t.Errorf("%s: %v %s", at, err, out)
+		}
+	}
+}

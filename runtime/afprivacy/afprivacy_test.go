@@ -1091,6 +1091,17 @@ func TestManyValuesAreFast(t *testing.T) {
 	}
 }
 
+// With no code left, a request isn't sent, and nothing hangs.
+func TestTooManyValuesStopTheRequest(t *testing.T) {
+	s := newSession(t)
+	for i := range maxValues {
+		s.byToken[fmt.Sprintf("email_%06d", i)] = entry{value: "x", kind: Email}
+	}
+	if _, err := s.Redact(context.Background(), "maria@mail.test"); err == nil || strings.Contains(err.Error(), "maria") {
+		t.Error(err)
+	}
+}
+
 func FuzzRoundTrip(f *testing.F) {
 	for _, s := range []string{"maria@mail.test +1 415 555 0123", "EMAIL_123456 a@b.test", `{"a":"x@y.test","phone":4155550123}`, "12 Elm St, 4111 1111 1111 1111", "é@é.test\\_12345", "::", "+", "IPADDR_1234IPADDR_1234"} {
 		f.Add(s, uint8(3))
