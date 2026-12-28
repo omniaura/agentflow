@@ -44,8 +44,9 @@ type addressScan struct {
 	link    linkState
 	escaped bool // after a backslash in link
 	depth   int  // of the parentheses in link
-	bang    bool // a JSON string ended in "!"
-	label   bool // a JSON string ended in "]"
+	str     bool // in a JSON string
+	bang    int  // a JSON string ended in "!": how many come that may go on, a name and a text
+	label   int  // the same for "]"
 	html    htmlScan
 	blank   bool   // only space since the last line's end
 	cr      bool   // the last byte was "\r"
@@ -106,10 +107,12 @@ func (s *addressScan) destination(c byte, edge bool) {
 		if c == '>' && !s.escaped || c == '\n' {
 			s.link = noLink
 		}
-	case s.last&0xffff == ']'<<8|'(':
+	case s.link == noLink && s.last&0xffff == ']'<<8|'(':
 		s.link, s.depth = linkOpen, 1
 	case s.link == linkOpen && c == '<':
 		s.link = inAngle
+	case s.link == linkOpen && c == '\v':
+		// CommonMark takes it for space.
 	case s.link == inLink && space(c):
 		s.link = noLink
 	case s.link != noLink && !space(c):
@@ -124,10 +127,11 @@ func (s *addressScan) destination(c byte, edge bool) {
 			}
 		}
 	}
-	s.escaped = c == '\\' && !s.escaped
+	escaped := s.escaped
+	s.escaped = c == '\\' && !escaped
 	if c == '[' {
 		s.bracket, s.defines = true, s.defines || !s.text
-	} else if c == ']' {
+	} else if c == ']' && !escaped {
 		s.bracket = false
 	}
 }
@@ -154,7 +158,7 @@ func (s *addressScan) feed(text string) {
 // link reference from starting there.
 func (s *addressScan) breaks(c byte) bool {
 	last := byte(s.last)
-	return s.valued && (c == '[' && (last == '!' || s.bang && last == stringEdge) || c == ':' && (last == ']' && (s.images || s.defines) || s.label && last == stringEdge))
+	return s.valued && (c == '[' && (last == '!' || s.bang > 0 && s.str && last == stringEdge) || c == ':' && (last == ']' && (s.images || s.defines) || s.label > 0 && s.str && last == stringEdge))
 }
 
 func space(c byte) bool { return c == ' ' || c == '\n' || c == '\t' || c == '\f' }
@@ -196,8 +200,16 @@ func (s *addressScan) next(c byte) {
 	if edge {
 		s.whole, s.begun = false, ""
 		// A client may show the next string right after this one.
-		s.bang = s.bang || byte(s.last>>8) == '!'
-		s.label = s.label || byte(s.last>>8) == ']'
+		s.str = !s.str
+		if last := byte(s.last >> 8); !s.str {
+			s.bang, s.label = max(s.bang-1, 0), max(s.label-1, 0)
+			switch last {
+			case '!':
+				s.bang = 2
+			case ']':
+				s.label = 2
+			}
+		}
 		if s.html.state == htmlOpen {
 			s.html.state = htmlOver
 		}
@@ -221,7 +233,7 @@ func (s *addressScan) next(c byte) {
 	} else if c != ' ' && c != '\t' && !edge {
 		s.blank = false
 	}
-	if two == '!'<<8|'[' || s.bang && two == stringEdge<<8|'[' {
+	if two == '!'<<8|'[' || s.bang > 0 && s.str && two == stringEdge<<8|'[' {
 		s.image, s.images = true, true
 		if s.ref != noRef {
 			s.ref = refIn
@@ -230,12 +242,12 @@ func (s *addressScan) next(c byte) {
 		s.image = false
 	}
 	if paragraph || edge {
-		s.defines = false
+		s.defines, s.bracket = false, false
 	}
 	s.text = c != '\n' && !edge && (s.text || !strings.ContainsRune(" \t>-*+.)0123456789", rune(c)))
 
 	switch {
-	case two == ']'<<8|':', s.label && two == stringEdge<<8|':':
+	case two == ']'<<8|':', s.label > 0 && s.str && two == stringEdge<<8|':':
 		s.ref, s.refs = refURL, true
 	case s.ref == refURL && paragraph, s.ref == refIn && (paragraph || c == '\n' && !s.images):
 		s.ref = noRef

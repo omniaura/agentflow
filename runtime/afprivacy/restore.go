@@ -116,7 +116,7 @@ func (r *restorer) position(pos int, end bool) int {
 
 func (s *Session) restorer(m mode, a ToolAction) *restorer {
 	r := &restorer{s: s, mode: m, action: a, image: &addressScan{}, escape: jsonEscapes{strings: true}, ctx: context.Background()}
-	r.blocks = blocks{s: s, args: m.args(), refuse: r.inAddress}
+	r.blocks = blocks{s: s, args: m.args(), refuse: r.inAddress, refs: func() bool { return r.ahead().image.refs }}
 	return r
 }
 
@@ -583,7 +583,7 @@ func (r *restorer) show(b *strings.Builder, s, after string, track bool) {
 		last = end
 	}
 	if !r.mode.args() && r.image.valued {
-		if s != "" && byte(r.image.last) == '<' && letter(r.char(s)) && (track || after == "" || !autolink(s)) {
+		if s != "" && byte(r.image.last) == '<' && (letter(r.char(s)) || r.mode == modeJSON && s[0] == '"') && (track || after == "" || !autolink(s)) {
 			// The "<" came from another block or a value, or a value follows it.
 			b.WriteByte(' ')
 			if track {

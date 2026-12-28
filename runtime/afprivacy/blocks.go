@@ -51,6 +51,8 @@ type blocks struct {
 	args bool
 	// refuse reports whether a block can't work after the text written so far.
 	refuse func() bool
+	// refs reports whether a label in [...] can name an address by now.
+	refs func() bool
 	// done counts the blocks worked out.
 	done int
 	// noEnd is how much of held is known to hold no block's end.
@@ -153,7 +155,7 @@ func (b *blocks) block(text string, final bool) (int, string, bool) {
 		}
 		read = len(m[0]) + end
 	}
-	if refused || addressed.MatchString(body[:end]) {
+	if refused || addressed.MatchString(body[:end]) || strings.IndexByte(body[:end], ']') >= 0 && b.refs() {
 		// Which address comes first could tell something about the values.
 		// The lines as the model wrote them, in its order.
 		return read, strings.Trim(body[:end], "\n"), false

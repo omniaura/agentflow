@@ -712,7 +712,9 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 			if was := x.tools[id]; was != "" && name != "" && was != name {
 				return nil, nil, ErrOrder
 			}
-			x.tools[id] = name
+			if name != "" {
+				x.tools[id] = name
+			}
 			if content := item.get("content"); content != nil && content.kind == '[' {
 				for i, part := range content.vals {
 					more, err := x.partPieces(n, part, contentPlace(n, i))
