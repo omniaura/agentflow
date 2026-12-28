@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -530,6 +532,45 @@ func TestQuotedText(t *testing.T) {
 				t.Errorf("%s became %s", text, out)
 			}
 		}
+	}
+	// JSON in the string has values too, which must not hide the others from view.
+	for text, gone := range map[string][]string{
+		`"{\"a\":\"alice@mail.test\",\"password\":\"MyPass\n99\"}"`:                                  {"alice", "MyPass"},
+		`{"payload":"\"{\\\"a\\\":\\\"alice@mail.test\\\",\\\"password\\\":\\\"MyPass\\n99\\\"}\""}`: {"alice", "MyPass"},
+		`"{\"a\":\"alice@mail.test\",\"b\":\"\t@mail.test\"}"`:                                       {"alice", "@mail"},
+		`"\"password: MyPass\u002099! alice@mail.test\n\""`:                                          {"alice", "MyPass"},
+		`"{\"a\":\"alice@mail.test\",\"p\":\"C:\temp\notes\"}"`:                                      {"alice", "temp"},
+	} {
+		for _, find := range []func(*Session) string{
+			func(s *Session) string { out, _ := s.RedactJSON(context.Background(), text); return out },
+			func(s *Session) string {
+				_ = s.learnDeep(context.Background(), text, 0, false)
+				return s.replaceAny(text, false)
+			},
+		} {
+			out := find(newSession(t, func(c *Config) { c.Detectors = s.cfg.Detectors }))
+			if !json.Valid([]byte(out)) || slices.ContainsFunc(gone, func(part string) bool { return strings.Contains(out, part) }) {
+				t.Errorf("%s became %s", text, out)
+			}
+		}
+	}
+	// JSON in a string stays JSON, and all but the value stays as it was written.
+	for text, want := range map[string]string{
+		`"{\"password\":\"MySecret!999\",\"x\":\"\\u0061\/\"}"`: `"{\"password\":\"*\",\"x\":\"\\u0061\/\"}"`,
+		`{"a\u0062":"\u0061 \/ m\u0061ria@mail.test \u0062"}`:   `{"a\u0062":"\u0061 \/ * \u0062"}`,
+		`{"a":"{\"phone\":4155550123,\"b\":\"\\u0061\"}"}`:      `{"a":"{\"phone\":\"*\",\"b\":\"\\u0061\"}"}`,
+		`"{\"a\":\"{\\\"password\\\":\\\"MySecret!999\\\"}\"}"`: `"{\"a\":\"{\\\"password\\\":\\\"*\\\"}\"}"`,
+	} {
+		s := newSession(t)
+		out, err := s.RedactJSON(context.Background(), text)
+		if got := regexp.MustCompile(`[A-Z][a-z]+_[0-9]{6}(_[a-z]+)?`).ReplaceAllString(out, "*"); err != nil || got != want {
+			t.Errorf("%s became %s: %v", text, out, err)
+		}
+	}
+	// What follows a value isn't a form of its placeholder.
+	form := newSession(t)
+	if out, _ := form.RedactJSON(context.Background(), `"alice@mail.test \t@mail.test_spelled"`); !strings.HasSuffix(show(form, out), `t@mail.test_spelled"`) {
+		t.Error(out, show(form, out))
 	}
 	// Bytes that are no UTF-8 stay, and so does what is around the value.
 	for _, before := range []string{"\xff ", "\xff\xfe\xc3 ", "\xf0\x9f ", "\xed\xa0\x80 ", strings.Repeat("\xff", 40) + " ", "\xff\\n ", `\ud83d` + "\xff "} {

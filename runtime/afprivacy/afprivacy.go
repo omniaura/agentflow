@@ -48,7 +48,6 @@
 package afprivacy
 
 import (
-	"cmp"
 	"context"
 	"crypto/hkdf"
 	"crypto/hmac"
@@ -317,7 +316,9 @@ func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
 		// All of it is one value.
 		out = `"` + known.token + `"`
 	case n.kind == '"':
-		out = s.replaceString(n, false, 0)
+		s.mu.Lock()
+		out, _ = s.write(inner, s.inString(n, true, false, 0), false)
+		s.mu.Unlock()
 	default:
 		out = s.replaceAny(inner, false)
 	}
@@ -515,7 +516,12 @@ func (s *Session) replace(text string) string {
 func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	found := s.matches(text, answer)
+	return s.write(text, s.matches(text, answer), mapped)
+}
+
+// write puts the placeholders of found, which are in order, into text. The caller
+// holds mu.
+func (s *Session) write(text string, found []match, mapped bool) (string, offsets) {
 	if len(found) == 0 {
 		return text, nil
 	}
@@ -535,7 +541,8 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 	return b.String(), off
 }
 
-// match is a place in a text whose value is replaced by a placeholder.
+// match is a place in a text whose value is replaced by a placeholder, token. With
+// no token, it holds more than one value or a part of one.
 type match struct {
 	start, end int
 	token      string
@@ -573,95 +580,6 @@ func (s *Session) matches(text string, answer bool) []match {
 		i += n
 	}
 	return out
-}
-
-// replaceQuoted replaces the values in n, a JSON string. It may as well be
-// something else in quotes, such as "C:\temp", so values are found in it as it is
-// written and in what it stands for. Both are replaced in one go, by whole
-// escapes, so what comes out is a JSON string too.
-func (s *Session) replaceQuoted(n *node, answer bool) string {
-	inner := n.raw[1 : len(n.raw)-1]
-	// Where each escape and character is, here and in what it stands for.
-	type unit struct{ raw, rawEnd, str, strEnd int }
-	var units []unit
-	for raw, str := 0, 0; raw < len(inner); {
-		_, size := utf8.DecodeRuneInString(inner[raw:])
-		if inner[raw] == '\\' {
-			if size = 2; inner[raw+1] == 'u' {
-				size = 6
-			}
-			// Two escapes may be one character.
-			var one string
-			if size == 6 && strings.HasPrefix(inner[raw+6:], `\u`) && json.Unmarshal([]byte(`"`+inner[raw:raw+12]+`"`), &one) == nil && utf8.RuneCountInString(one) == 1 {
-				size = 12
-			}
-		}
-		// Without an escape in it, n.str is inner, also where that is no UTF-8.
-		one := inner[raw : raw+size]
-		if n.str != inner {
-			_ = json.Unmarshal([]byte(`"`+one+`"`), &one)
-		}
-		units = append(units, unit{raw, raw + size, str, str + len(one)})
-		raw, str = raw+size, str+len(one)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var found []match
-	u := 0
-	for _, m := range s.matches(n.str, answer) {
-		for units[u].strEnd <= m.start {
-			u++
-		}
-		start := units[u].raw
-		for units[u].strEnd < m.end {
-			u++
-		}
-		found = append(found, match{start, units[u].rawEnd, m.token})
-	}
-	u = 0
-	for _, m := range s.matches(n.raw, answer) {
-		// Without the quotes around it.
-		start, end := max(m.start-1, 0), min(m.end-1, len(inner))
-		if start >= end {
-			continue
-		}
-		for units[u].rawEnd <= start {
-			u++
-		}
-		from := units[u].raw
-		for units[u].rawEnd < end {
-			u++
-		}
-		token := m.token
-		if from != m.start-1 || units[u].rawEnd != m.end-1 {
-			token = ""
-		}
-		found = append(found, match{from, units[u].rawEnd, token})
-	}
-	if len(found) == 0 {
-		return n.raw
-	}
-	// The longest first, and what it stands for before what is written.
-	slices.SortStableFunc(found, func(a, b match) int { return cmp.Or(a.start-b.start, b.end-a.end) })
-	var b strings.Builder
-	b.WriteByte('"')
-	last := 0
-	for i := 0; i < len(found); {
-		m := found[i]
-		for i++; i < len(found) && found[i].start < m.end; i++ {
-			if found[i].end > m.end {
-				m.end, m.token = found[i].end, ""
-			}
-		}
-		if m.token == "" {
-			m.token = s.join(inner[m.start:m.end])
-		}
-		b.WriteString(inner[last:m.start] + m.token)
-		s.stats.Replaced++
-		last = m.end
-	}
-	b.WriteString(inner[last:] + `"`)
-	return b.String()
 }
 
 // maxOverlap is the longest part that two values are expected to share.
@@ -738,7 +656,10 @@ func (s *Session) alias(value, token string) string {
 	if a := s.aliases[token]; a != "" {
 		return a
 	}
-	e := entry{value: value, kind: literal, alias: s.known(value).kind}
+	e := entry{value: value, kind: literal, alias: Private}
+	if known := s.known(value); known != nil {
+		e.alias = known.kind
+	}
 	a := s.token(e)
 	s.byToken[strings.ToLower(a)], s.aliases[token] = e, a
 	return a
