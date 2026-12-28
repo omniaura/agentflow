@@ -638,7 +638,7 @@ func (x *exchange) restore(n *node, key string, parent *node, skip map[*node]boo
 			// A client may show it with the reply's texts.
 			scan = &addressScan{}
 			scan.unclear()
-		} else if key == "choices" || strings.Contains(typ, "reasoning") || strings.Contains(typ, "summary") {
+		} else if key == "choices" || strings.Contains(typ, "reasoning") || reasoning(typ) {
 			// Another reply, or no part of it.
 			scan = &addressScan{}
 		}

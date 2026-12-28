@@ -195,12 +195,13 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 				i = len(calls) - 1
 			}
 			if c := calls[i]; name != "" && name != c.name {
-				// What the tool may get depends on its name, which may be the
-				// next piece of it or the whole.
-				if c.action = x.s.action(c.name + name); c.action == RestoreArgs {
-					c.action = x.s.action(name)
+				// What the tool may get depends on its whole name. This is the
+				// next piece of it, or all of it so far.
+				if strings.HasPrefix(name, c.name) {
+					c.name = ""
 				}
-				if c.name = name; c.begun {
+				c.name += name
+				if c.action = x.s.action(c.name); c.begun {
 					c.action = RefuseArgs
 				}
 			}

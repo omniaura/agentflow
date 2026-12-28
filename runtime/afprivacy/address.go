@@ -48,7 +48,7 @@ type addressScan struct {
 
 // loadable starts an address that a browser may load from another host. A
 // browser takes a backslash for a slash.
-var loadable = regexp.MustCompile(`^(?:https?:|wss?:|ftp:|file:|data:|blob:|javascript:|[/\\\\]{2})`)
+var loadable = regexp.MustCompile(`^(?:https?:|wss?:|ftp:|file:|data:|blob:|javascript:|www\.|[/\\\\]{2})`)
 
 // begin adds c to the start of a JSON string. Browsers skip controls and space
 // before an address, and tabs and line ends anywhere in it.
@@ -143,10 +143,12 @@ func (s *addressScan) next(c byte) {
 	} else if s.json {
 		s.begin(c)
 	}
+	reference := s.reference(c)
 	switch {
-	case edge || space(c) || c == '<' || c == '>':
+	case edge || space(c):
+		// Not "<" or ">", which an address in a Markdown link can have.
 		s.address = false
-	case s.reference(c), slash(c) && slash(byte(s.last>>8)), four == 'h'<<24|'t'<<16|'t'<<8|'p', four == 'w'<<24|'w'<<16|'w'<<8|'.', two == '&'<<8|'#':
+	case reference, slash(c) && slash(byte(s.last>>8)), four == 'h'<<24|'t'<<16|'t'<<8|'p', four == 'w'<<24|'w'<<16|'w'<<8|'.', two == '&'<<8|'#':
 		s.address = true
 	}
 
@@ -305,7 +307,8 @@ func startsTag(text string) (tag, clear bool) {
 		return false, false
 	}
 	if !letter(text[1]) {
-		return false, true
+		// A client may show the next JSON string right after this one.
+		return text[1] == stringEdge, true
 	}
 	end := strings.IndexAny(text, " \n\t\f\r/>\x00")
 	if end < 0 || end > maxTag {

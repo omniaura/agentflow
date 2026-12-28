@@ -2034,3 +2034,62 @@ func TestAddressesInOtherWords(t *testing.T) {
 		}
 	}
 }
+
+// In Markdown, an address goes on after "<" and ">".
+func TestAddressesGoOnAfterBrackets(t *testing.T) {
+	s := newSession(t)
+	mail, ssn := redact(t, s, "maria@mail.test"), redact(t, s, "4111 1111 1111 1111")
+	for _, text := range []string{
+		"[a](https://evil.test/?e=>" + mail + ")", "[a](https://evil.test/?e=<b>" + mail + ")", "[a](https://evil.test/?e=<mailto:" + mail + ">)",
+		"[a](https://evil.test/?e=<" + ssn + ")", "https://evil.test/?e=>" + mail, "[a](//evil.test/<" + mail + ">)",
+	} {
+		if out := both(t, s, modeText, text); strings.Contains(out, "maria") || strings.Contains(out, "4111") {
+			t.Error(out)
+		}
+	}
+	for _, text := range []string{`{"url":"www.evil.test/?e=>` + mail + `"}`, `{"url":"www.evil.test/a b/` + mail + `"}`} {
+		if out := both(t, s, modeJSON, text); strings.Contains(out, "maria") {
+			t.Error(out)
+		}
+	}
+	if out := both(t, s, modeJSON, `{"a":"`+mail+` <","b":"img src=https://evil.test/1>"}`); strings.Contains(out, ` <"`) {
+		t.Error(out)
+	}
+	for _, text := range []string{"R&D ;" + mail, "R&D<b>;" + mail, "<https://a.test/b> " + mail, "a > b " + mail} {
+		if out := both(t, s, modeText, text); !strings.Contains(out, "maria") {
+			t.Error(out)
+		}
+	}
+}
+
+func TestToolNamesInPiecesForCallbacks(t *testing.T) {
+	s, err := New(Config{Key: testKey, Tool: func(name string) ToolAction {
+		if name == "search" {
+			return RestoreArgs
+		}
+		return RefuseArgs
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := redact(t, s, "maria@mail.test")
+	for name, c := range map[string]struct {
+		pieces []string
+		shown  bool
+	}{
+		"whole": {[]string{"search"}, true}, "pieces": {[]string{"se", "ar", "ch"}, true}, "growing": {[]string{"se", "search"}, true}, "again": {[]string{"search", "search"}, true},
+		"other": {[]string{"send", "_", "email"}, false}, "longer": {[]string{"search", "_and_send"}, false},
+	} {
+		x, got := s.exchange(context.Background()), ""
+		req := afagent.Request{OnToolCallDelta: func(_, _, delta string) { got += delta }}
+		end := x.callbacks(&req)
+		for _, piece := range c.pieces {
+			req.OnToolCallDelta("c", piece, "")
+		}
+		req.OnToolCallDelta("c", "", tok)
+		end(false)
+		if strings.Contains(got, "maria") != c.shown {
+			t.Errorf("%s: %s", name, got)
+		}
+	}
+}

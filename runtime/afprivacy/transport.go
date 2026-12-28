@@ -689,6 +689,9 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 	}
 	typ := n.text("type")
 	switch {
+	case strings.HasPrefix(typ, "content_block_") && index(n) == strconv.Itoa(math.MaxInt32):
+		// No place: see digits.
+		return nil, nil, ErrOrder
 	case typ == "content_block_start":
 		block := n.get("content_block")
 		x.tools[index(n)] = block.text("name")
@@ -705,7 +708,11 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 		return out, noScope, err
 	case typ == "response.output_item.added":
 		if item := n.get("item"); item != nil {
-			x.tools[item.text("id")] = item.text("name")
+			id, name := item.text("id"), item.text("name")
+			if was, ok := x.tools[id]; ok && id != "" && was != name {
+				return nil, nil, ErrOrder
+			}
+			x.tools[id] = name
 			if content := item.get("content"); content != nil && content.kind == '[' {
 				for i, part := range content.vals {
 					more, err := x.partPieces(n, part, contentPlace(n, i))
@@ -925,6 +932,9 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 		}
 		if calls := delta.get("tool_calls"); calls != nil {
 			for _, c := range calls.vals {
+				if index(c) == strconv.Itoa(math.MaxInt32) {
+					return nil, nil, ErrOrder
+				}
 				id := scope + ".tool." + index(c)
 				fn := c.get("function")
 				// A name may come in pieces, or again. It says what the tool may
