@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/url"
 	"regexp"
 	"slices"
@@ -436,7 +437,7 @@ func (s *Session) find(text string, answer bool, depth int) []match {
 	// A field that is a value as a whole, whatever it looks like: a tool may have
 	// got it.
 	if known := s.known(text); known != nil && !(answer && s.placeholderAt(text, 0) == len(text)) {
-		return []match{{0, len(text), known.token}}
+		return []match{{end: len(text), token: known.token}}
 	}
 	if depth >= maxDepth {
 		return s.matches(text, answer)
@@ -456,7 +457,7 @@ func (s *Session) find(text string, answer bool, depth int) []match {
 			// A number becomes a string.
 			r, _ := s.write(v.raw, found, false)
 			s.stats.Replaced -= len(found)
-			out = append(out, match{v.at, v.at + len(v.raw), `"` + r + `"`})
+			out = append(out, match{v.at, v.at + len(v.raw), `"` + r + `"`, len(found) - 1})
 		}
 		return nil
 	})
@@ -481,7 +482,7 @@ func (s *Session) inString(n *node, written, answer bool, depth int) []match {
 		for u.strEnd < m.end {
 			u.next()
 		}
-		found[i] = match{start, u.end, escapeJSON(m.token)}
+		found[i] = match{start, u.end, escapeJSON(m.token), m.more}
 	}
 	if written {
 		u = units{text: inner}
@@ -499,7 +500,7 @@ func (s *Session) inString(n *node, written, answer bool, depth int) []match {
 			for u.end < min(end, len(inner)) {
 				u.next()
 			}
-			whole := match{start, u.end, m.token}
+			whole := match{start: start, end: u.end, token: m.token}
 			if u.end > end && strings.HasSuffix(inner[:u.end], `\"`) {
 				// The value ended in the escape of the quote after it, which is still
 				// needed there, as are the backslashes before that.
@@ -510,6 +511,8 @@ func (s *Session) inString(n *node, written, answer bool, depth int) []match {
 			}
 			if whole.start != first || whole.end != end {
 				whole.token = ""
+			} else {
+				whole.token = s.follow(inner[start:u.end], m.token, unescape(inner[u.end:], maxPart))
 			}
 			if whole.end > whole.start {
 				found = append(found, whole)
@@ -524,7 +527,7 @@ func (s *Session) inString(n *node, written, answer bool, depth int) []match {
 	return found
 }
 
-// merge sorts found, places in text, and makes one of those that overlap. The
+// merge sorts found, places in the inside of a JSON string, and makes one of those that overlap. The
 // caller holds mu.
 func (s *Session) merge(text string, found []match) []match {
 	// The longest first, and of two equal ones the one that came first.
@@ -534,17 +537,16 @@ func (s *Session) merge(text string, found []match) []match {
 		if len(out) == 0 || m.start >= out[len(out)-1].end {
 			out = append(out, m)
 		} else if last := &out[len(out)-1]; m.end > last.end {
-			last.end, last.token = m.end, ""
+			last.end, last.token, last.more = m.end, "", 0
 		}
 	}
 	for i, m := range out {
 		if m.token != "" {
 			continue
 		}
-		out[i].token = s.join(text[m.start:m.end])
-		if p, _ := partAt(text, m.end); p != "" {
-			out[i].token = s.alias(text[m.start:m.end], out[i].token)
-		}
+		// Its value is what the text stands for, as those of others are.
+		value := unescape(text[m.start:m.end], m.end-m.start)
+		out[i].token = s.follow(value, s.join(value), unescape(text[m.end:], maxPart))
 	}
 	return out
 }
@@ -586,6 +588,25 @@ func (u *units) next() {
 	}
 	u.end += size
 	u.strEnd += length
+}
+
+// maxPart is more than the characters of any form's name.
+const maxPart = 24
+
+// unescape returns what the first characters of text, which is from the inside of a
+// JSON string, stand for: at most limit.
+func unescape(text string, limit int) string {
+	u := units{text: text}
+	for range limit {
+		if u.next(); u.end == len(text) {
+			break
+		}
+	}
+	out := text[:u.end]
+	if strings.IndexByte(out, '\\') >= 0 {
+		_ = json.Unmarshal([]byte(`"`+out+`"`), &out)
+	}
+	return out
 }
 
 // hexEscape returns the code of an escape such as \u0061 at the start of text.

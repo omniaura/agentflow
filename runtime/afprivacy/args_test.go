@@ -569,8 +569,43 @@ func TestQuotedText(t *testing.T) {
 	}
 	// What follows a value isn't a form of its placeholder.
 	form := newSession(t)
-	if out, _ := form.RedactJSON(context.Background(), `"alice@mail.test \t@mail.test_spelled"`); !strings.HasSuffix(show(form, out), `t@mail.test_spelled"`) {
+	if out, _ := form.RedactJSON(context.Background(), `"alice@mail.test \t@mail.test_spelled"`); !strings.HasSuffix(show(form, out), "\t@mail.test_spelled\"") {
 		t.Error(out, show(form, out))
+	}
+	for text, want := range map[string]string{
+		`"\t@mail.test\u005fspelled"`: "\t@mail.test_spelled", `"\t@mail.test\u005flength"`: "\t@mail.test_length", `"Lopez4\n"`: "Lopez4\n",
+		// The value of what was joined is the text, not how it was written.
+		`"alice@mail.test\t@mail.test"`: "alice@mail.test\t@mail.test",
+	} {
+		s := newSession(t, func(c *Config) {
+			c.Detectors = []Detector{Rules(), KnownNames("Maria Lopez"), Known(Private, `"Lopez`)}
+		})
+		redact(t, s, "Maria Lopez")
+		redact(t, s, `"Lopez`)
+		out, _ := s.RedactJSON(context.Background(), text)
+		var got string
+		if err := json.Unmarshal([]byte(out), &got); err != nil || show(s, got) != want {
+			t.Errorf("%s became %s, which is %q", text, out, show(s, got))
+		}
+	}
+	// Detectors read what a string stands for, also when it has no escapes.
+	strict := newSession(t, func(c *Config) {
+		c.Detectors = []Detector{DetectorFunc(func(_ context.Context, text string) ([]Span, error) {
+			if text == "Kingfisher" {
+				return []Span{{Start: 0, End: len(text), Kind: Private}}, nil
+			}
+			return nil, nil
+		})}
+	})
+	if out, _ := strict.RedactJSON(context.Background(), ` "Kingfisher" `); strings.Contains(out, "Kingfisher") {
+		t.Error(out)
+	}
+	// Each placeholder counts.
+	for text, want := range map[string]int{`"[REDACTED]"`: 1, `[1234.5678]`: 2, `{"a":"[1234.5678, 7]"}`: 2, `"5678 a\n1234"`: 2} {
+		s := newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Private, `"[REDACTED]"`, "1234", "5678")} })
+		if out, _ := s.RedactJSON(context.Background(), text); s.Stats().Replaced != want {
+			t.Errorf("%s became %s: %d", text, out, s.Stats().Replaced)
+		}
 	}
 	// Bytes that are no UTF-8 stay, and so does what is around the value.
 	for _, before := range []string{"\xff ", "\xff\xfe\xc3 ", "\xf0\x9f ", "\xed\xa0\x80 ", strings.Repeat("\xff", 40) + " ", "\xff\\n ", `\ud83d` + "\xff "} {

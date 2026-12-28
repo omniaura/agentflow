@@ -307,21 +307,25 @@ func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
 	if embedded(inner) == nil && (inner == "" || inner[0] != '"' || !json.Valid([]byte(inner))) {
 		return s.replaceAny(text, false), nil
 	}
-	s.mu.Lock()
-	known := s.known(inner)
-	s.mu.Unlock()
-	var out string
-	switch n, _ := parseJSON(inner); {
-	case known != nil:
-		// All of it is one value.
-		out = `"` + known.token + `"`
-	case n.kind == '"':
-		s.mu.Lock()
-		out, _ = s.write(inner, s.inString(n, true, false, 0), false)
-		s.mu.Unlock()
-	default:
-		out = s.replaceAny(inner, false)
+	n, _ := parseJSON(inner)
+	if n.kind == '"' && n.str == n.raw[1:len(n.raw)-1] {
+		// Detectors have read it only with its quotes.
+		if err := s.learnDeep(ctx, n.str, 1, false); err != nil {
+			return "", err
+		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var found []match
+	if known := s.known(inner); known != nil {
+		// All of it is one value.
+		found = []match{{end: len(inner), token: `"` + known.token + `"`}}
+	} else if n.kind == '"' {
+		found = s.inString(n, true, false, 0)
+	} else {
+		found = s.find(inner, false, 0)
+	}
+	out, _ := s.write(inner, found, false)
 	at := strings.Index(text, inner)
 	return text[:at] + out + text[at+len(inner):], nil
 }
@@ -534,9 +538,9 @@ func (s *Session) write(text string, found []match, mapped bool) (string, offset
 			off.add(text[last:m.start], m.token, text[m.start:m.end])
 		}
 		b.WriteString(m.token)
+		s.stats.Replaced += 1 + m.more
 		last = m.end
 	}
-	s.stats.Replaced += len(found)
 	b.WriteString(text[last:])
 	return b.String(), off
 }
@@ -546,6 +550,8 @@ func (s *Session) write(text string, found []match, mapped bool) (string, offset
 type match struct {
 	start, end int
 	token      string
+	// more is how many placeholders token has besides the first.
+	more int
 }
 
 // matches finds the values in text, in order. The caller holds mu.
@@ -567,19 +573,27 @@ func (s *Session) matches(text string, answer bool) []match {
 			continue
 		}
 		n, token = s.overlap(text, i, n, token)
-		if p, _ := partAt(text, i+n); p != "" {
-			// "Ana Ruiz_first.pdf" is not about Ana's first name.
-			token = s.alias(text[i:i+n], token)
-		} else if form := token[strings.LastIndexByte(token, '_'):]; !digit(form[1]) {
-			// Nor is a 4 after a last name about the last 4 digits.
-			if p, _ := partAt(form+text[i+n:min(len(text), i+n+len("dashed"))], 0); p != form {
-				token = s.alias(text[i:i+n], token)
-			}
-		}
-		out = append(out, match{i, i + n, token})
+		token = s.follow(text[i:i+n], token, text[i+n:])
+		out = append(out, match{start: i, end: i + n, token: token})
 		i += n
 	}
 	return out
+}
+
+// follow returns token, the placeholder of value, or another one if rest, which
+// comes after it, would make it one of its forms. The caller holds mu.
+func (s *Session) follow(value, token, rest string) string {
+	// "Ana Ruiz_first.pdf" is not about Ana's first name.
+	if p, _ := partAt(rest, 0); p != "" {
+		return s.alias(value, token)
+	}
+	// Nor is a 4 after a last name about the last 4 digits.
+	if form := token[strings.LastIndexByte(token, '_'):]; !digit(form[1]) {
+		if p, _ := partAt(form+rest[:min(len(rest), len("dashed"))], 0); p != form {
+			return s.alias(value, token)
+		}
+	}
+	return token
 }
 
 // maxOverlap is the longest part that two values are expected to share.
@@ -655,6 +669,9 @@ func (s *Session) placeholderAt(text string, i int) int {
 func (s *Session) alias(value, token string) string {
 	if a := s.aliases[token]; a != "" {
 		return a
+	}
+	if s.byToken[strings.ToLower(token)].alias != "" {
+		return token
 	}
 	e := entry{value: value, kind: literal, alias: Private}
 	if known := s.known(value); known != nil {
