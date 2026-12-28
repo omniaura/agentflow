@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -1287,6 +1288,9 @@ func TestRedactAnswerKeepsPlaceholders(t *testing.T) {
 		"in JSON":      `{"to":"` + email + `","names":["` + person + `"],"n":[1,2]}`,
 		"in a string":  `"` + person + `"`,
 		"made up":      "Ask Person_000001 and Email_12345.",
+		"a label":      "The password: " + person + "_first, or " + email + ".",
+		"a JSON label": `{"password":"` + person + `","api_key":"` + email + `_domain","token":"Secret_000001"}`,
+		"a cue":        "Your API key is " + person + "_initials.",
 		"no value":     "Done.",
 	} {
 		values := s.Stats().Values
@@ -1294,8 +1298,8 @@ func TestRedactAnswerKeepsPlaceholders(t *testing.T) {
 		if err != nil || out != answer {
 			t.Errorf("%s: %q became %q, %v", name, answer, out, err)
 		}
-		if got := s.Stats().Values; got[literal] != values[literal] {
-			t.Errorf("%s: a placeholder was taken for text", name)
+		if got := s.Stats().Values; !maps.Equal(got, values) {
+			t.Errorf("%s: a placeholder was taken for a value: %v, before %v", name, got, values)
 		}
 	}
 
@@ -1308,5 +1312,104 @@ func TestRedactAnswerKeepsPlaceholders(t *testing.T) {
 	// Somebody else's text that looks like a placeholder is still one of its own.
 	if typed, err := s.Redact(ctx, "I typed "+person); err != nil || strings.Contains(typed, person) {
 		t.Errorf("typed %q, %v", typed, err)
+	}
+}
+
+// Real values next to placeholders, overlapping them and in JSON don't get through.
+func TestRedactAnswerHidesValues(t *testing.T) {
+	ctx := context.Background()
+	s := newSession(t, func(c *Config) {
+		c.Detectors = []Detector{Rules(), KnownNames("Ana Ruiz", "First Novak")}
+	})
+	redact := func(text string) string {
+		t.Helper()
+		out, err := s.Redact(ctx, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	answer := func(text string) string {
+		t.Helper()
+		out, err := s.RedactAnswer(ctx, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	person := redact("Ana Ruiz")
+
+	// The number starts inside what looks like a placeholder.
+	redact("account number: 123456-7890")
+	redact("see Person_123456")
+	if out := answer("Person_123456-7890"); strings.Contains(out, "7890") {
+		t.Errorf("the end of a number is left: %q", out)
+	}
+	redact("Call me at +1 415-555-0123")
+	for _, text := range []string{"Phone_4155550123 is mine", "Email_415-555-0123", person + " 4155550123"} {
+		if out := answer(text); strings.Contains(out, "0123") {
+			t.Errorf("a number after a kind: %q became %q", text, out)
+		}
+	}
+
+	in := `{"Ana Ruiz":"` + person + `","n":[4155550123],"s":"{\"to\":\"ana@mail.test\",\"who\":\"` + person + `_first\"}","password":"hunter2!"}`
+	out := answer(in)
+	if !json.Valid([]byte(out)) || strings.Count(out, person) != 3 {
+		t.Errorf("got %s", out)
+	}
+	for _, gone := range []string{"Ana", "ana@", "4155550123", "hunter2"} {
+		if strings.Contains(out, gone) {
+			t.Errorf("%q is left in %s", gone, out)
+		}
+	}
+	// A person called First doesn't change the forms.
+	if out := answer("Hi " + person + "_first, meet First Novak"); !strings.HasPrefix(out, "Hi "+person+"_first, meet Person_") || strings.Contains(out, "Novak") {
+		t.Errorf("got %q", out)
+	}
+}
+
+// The same words are read in both ways, in either order, and altered ones stay the
+// model's also after somebody repeated them.
+func TestRedactAnswerAndRedactOfTheSameText(t *testing.T) {
+	ctx := context.Background()
+	for _, answerFirst := range []bool{true, false} {
+		for _, code := range []string{"", "Person_000001", "Email_12345", "Email_1234567"} {
+			s := newSession(t, func(c *Config) { c.Detectors = []Detector{KnownNames("Ana Ruiz")} })
+			person, err := s.Redact(ctx, "Ana Ruiz")
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := "Ask " + person + "."
+			if code != "" {
+				text = "Ask " + code + "."
+			}
+			for _, answer := range []bool{answerFirst, !answerFirst, answerFirst} {
+				read := s.Redact
+				if answer {
+					read = s.RedactAnswer
+				}
+				if out, err := read(ctx, text); err != nil || (out == text) != answer {
+					t.Errorf("%q as an answer %v, answers first %v: %q, %v", text, answer, answerFirst, out, err)
+				}
+			}
+		}
+	}
+}
+
+// A label before a placeholder doesn't make the placeholder a value, which a tool that
+// may have none would then get.
+func TestALabelledPlaceholderIsStillRefused(t *testing.T) {
+	ctx := context.Background()
+	s := newSession(t, func(c *Config) { c.Tool = func(string) ToolAction { return RefuseArgs } })
+	asked, err := s.Redact(ctx, "password: hunter2!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := strings.TrimPrefix(asked, "password: ")
+	if _, err := s.RedactAnswer(ctx, `{"password":"`+secret+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckToolCall(ctx, afagent.ToolCall{Name: "search", Arguments: `{"q":"` + secret + `"}`}); err == nil {
+		t.Error("the call was made")
 	}
 }

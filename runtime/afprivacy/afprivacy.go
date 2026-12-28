@@ -377,6 +377,14 @@ func (s *Session) learn(ctx context.Context, text string, answer bool) error {
 			}
 		}
 	}
+	if answer && len(spans) > 0 {
+		// "password: Person_482193_first" has no password: what a detector finds in
+		// nothing but a placeholder, or in its name, isn't a value.
+		codes := s.codeSpans(text)
+		spans = slices.DeleteFunc(spans, func(sp Span) bool {
+			return slices.ContainsFunc(codes, func(c Span) bool { return c.Start <= sp.Start && sp.End <= c.End })
+		})
+	}
 	for i := 0; i < len(text) && !answer; i++ {
 		if _, code, st := s.match(text, i); st == matchFull {
 			end := code
@@ -413,6 +421,28 @@ func (s *Session) learn(ctx context.Context, text string, answer bool) error {
 	}
 	s.scanned[id] = struct{}{}
 	return nil
+}
+
+// codeSpans returns where text has what looks like a placeholder, with its form. One more
+// digit than a code has may be a slip of the model. Many more are a number.
+func (s *Session) codeSpans(text string) []Span {
+	var out []Span
+	for i := 0; i < len(text); i++ {
+		_, code, st := s.match(text, i)
+		if st != matchFull {
+			continue
+		}
+		end := code
+		for end < len(text) && digit(text[end]) {
+			end++
+		}
+		if n := end - code; n >= minCode && n <= codeLen+1 {
+			end += formAt(text, end)
+			out = append(out, Span{Start: i, End: end})
+			i = end - 1
+		}
+	}
+	return out
 }
 
 // maxValues leaves most codes free, so that one is found fast and a code that
@@ -574,9 +604,15 @@ func (s *Session) matches(text string, answer bool) []match {
 		n, token := s.index.at(text[after:], i-after)
 		if answer {
 			// A value may start with what looks like a placeholder.
-			if end := s.placeholderAt(text, i); end > 0 && n <= end-i {
-				i, after = end, end
-				continue
+			if end := s.placeholderAt(text, i); end > 0 {
+				end += formAt(text, end)
+				if n <= end-i {
+					// So may one that goes on after it.
+					if n, token = s.overlap(text, i, end-i, ""); n == end-i {
+						i, after = end, end
+						continue
+					}
+				}
 			}
 		}
 		if n == 0 {
@@ -660,15 +696,23 @@ func (s *Session) known(value string) *indexed {
 // or 0. The caller holds mu.
 func (s *Session) placeholderAt(text string, i int) int {
 	kind, code, st := s.match(text, i)
+	if st != matchFull {
+		return 0
+	}
+	// One that the model made up or altered is its own text, also when somebody
+	// repeats it.
+	run := code
+	for run < len(text) && digit(text[run]) {
+		run++
+	}
+	if known := s.index.all[text[i:run]]; known != nil && known.kind == literal {
+		return run
+	}
 	end := code + codeLen
-	if st != matchFull || end > len(text) || digitsOf(text[code:end]) != text[code:end] {
+	if end > len(text) || digitsOf(text[code:end]) != text[code:end] {
 		return 0
 	}
 	if _, ok := s.byToken[strings.ToLower(string(kind)+"_"+text[code:end])]; ok {
-		return end
-	}
-	// One that the model made up is its own text, also when somebody repeats it.
-	if known := s.index.all[text[i:end]]; known != nil && known.kind == literal && (end == len(text) || !digit(text[end])) {
 		return end
 	}
 	return 0
