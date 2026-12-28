@@ -410,6 +410,12 @@ func (s *Session) replaceDeep(text string, answer bool, depth int) string {
 		out, _ := s.replaceIn(text, false, answer)
 		return out
 	}
+	return s.replaceLeaves(n, text, answer, depth)
+}
+
+// replaceLeaves replaces the values in the strings, keys and numbers of n, which
+// is text.
+func (s *Session) replaceLeaves(n *node, text string, answer bool, depth int) string {
 	var b strings.Builder
 	last := 0
 	_ = leaves(n, "", func(v *node) error {

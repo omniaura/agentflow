@@ -295,18 +295,36 @@ func (s *Session) Redact(ctx context.Context, text string) (string, error) {
 // isn't JSON is redacted as it is.
 func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
 	inner := strings.TrimSpace(text)
-	if len(inner) > 1 && inner[0] == '"' && json.Valid([]byte(inner)) {
+	list := inner
+	if strings.HasPrefix(inner, `"`) {
 		// embedded reads objects and arrays.
-		out, err := s.RedactJSON(ctx, "["+inner+"]")
-		if err != nil {
-			return "", err
-		}
-		return strings.Replace(text, inner, out[1:len(out)-1], 1), nil
+		list = "[" + inner + "]"
 	}
-	if err := s.learnDeep(ctx, text, 0, false); err != nil {
+	n := embedded(list)
+	if n == nil {
+		list = text
+	}
+	if err := s.learnDeep(ctx, list, 0, false); err != nil {
 		return "", err
 	}
-	return s.replaceAny(text, false), nil
+	if n == nil {
+		return s.replaceAny(text, false), nil
+	}
+	var out string
+	s.mu.Lock()
+	known := s.known(inner)
+	if known != nil {
+		s.stats.Replaced++
+	}
+	s.mu.Unlock()
+	if known != nil {
+		// All of it is one value.
+		out = `"` + known.token + `"`
+	} else if out = s.replaceLeaves(n, list, false, 0); list != inner {
+		out = out[1 : len(out)-1]
+	}
+	at := strings.Index(text, inner)
+	return text[:at] + out + text[at+len(inner):], nil
 }
 
 // learn records the private values in text. In the model's own earlier words,
