@@ -310,7 +310,9 @@ func (s *Session) learnNode(ctx context.Context, n *node, answer bool) error {
 // learnLabelled learns the string at a key, which may be the label of its
 // value: {"password": "..."}.
 func (s *Session) learnLabelled(ctx context.Context, label, text string, depth int, answer bool) error {
-	if label != "" && len(text) <= 128 && embedded(text) == nil {
+	if n := embedded(text); label != "" && n != nil && n.kind == '"' && depth < maxDepth {
+		return s.learnLabelled(ctx, label, n.str, depth+1, answer)
+	} else if label != "" && len(text) <= 128 && n == nil {
 		return s.learn(ctx, spaced(label)+": "+text, answer)
 	}
 	return s.learnDeep(ctx, text, depth, answer)
@@ -320,7 +322,7 @@ func (s *Session) learnLabelled(ctx context.Context, label, text string, depth i
 // all tool arguments: its values may be escaped.
 func embedded(text string) *node {
 	t := strings.TrimLeft(text, " \t\r\n")
-	if t == "" || t[0] != '{' && t[0] != '[' {
+	if t == "" || t[0] != '{' && t[0] != '[' && t[0] != '"' {
 		return nil
 	}
 	n, err := parseJSON(text)

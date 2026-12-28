@@ -291,40 +291,20 @@ func (s *Session) Redact(ctx context.Context, text string) (string, error) {
 // RedactJSON is Redact for text that may be JSON, such as a tool's result. In an
 // object, an array or a string it finds values however they are written, also in
 // keys, numbers and JSON in a string, and what it returns is JSON too. A number
-// that is replaced becomes a string. All the rest keeps every byte. Text that
-// isn't JSON is redacted as it is.
+// that is replaced becomes a string. All the rest keeps every byte.
+//
+// Any other text is redacted as it is. So is a number alone, such as a phone
+// number: put it in a list if the result has to be JSON.
 func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
-	inner := strings.TrimSpace(text)
-	list := inner
-	if strings.HasPrefix(inner, `"`) {
-		// embedded reads objects and arrays.
-		list = "[" + inner + "]"
-	}
-	n := embedded(list)
-	if n == nil {
-		list = text
-	}
-	if err := s.learnDeep(ctx, list, 0, false); err != nil {
+	if err := s.learnDeep(ctx, text, 0, false); err != nil {
 		return "", err
 	}
-	if n == nil {
-		return s.replaceAny(text, false), nil
-	}
-	var out string
-	s.mu.Lock()
-	known := s.known(inner)
-	if known != nil {
-		s.stats.Replaced++
-	}
-	s.mu.Unlock()
-	if known != nil {
+	out := s.replaceAny(text, false)
+	if embedded(text) != nil && embedded(out) == nil {
 		// All of it is one value.
-		out = `"` + known.token + `"`
-	} else if out = s.replaceLeaves(n, list, false, 0); list != inner {
-		out = out[1 : len(out)-1]
+		out = `"` + out + `"`
 	}
-	at := strings.Index(text, inner)
-	return text[:at] + out + text[at+len(inner):], nil
+	return out, nil
 }
 
 // learn records the private values in text. In the model's own earlier words,

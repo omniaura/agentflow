@@ -453,7 +453,7 @@ func TestRedactJSON(t *testing.T) {
 	}
 	for _, text := range []string{
 		`{"to": "\u006daria@mail.test"}`, `{"a":"m\u0061ria\u0040mail.test","a":"x"}`, `{"{\"to\":\"m\\u0061ria\\u0040mail.test\"}":"x"}`,
-		`{"a":"{\"b\":\"\\u006daria@mail.test\"}"}`, `[1.50, {"M\u0061ria Lopez" : null}]`, `{"phone": 4155550123}`, `{"password":"MySecret!9\"99"}`, ` "m\u0061ria\u0040mail.test" `,
+		`{"a":"{\"b\":\"\\u006daria@mail.test\"}"}`, `[1.50, {"M\u0061ria Lopez" : null}]`, `{"phone": 4155550123}`, `{"password":"MySecret!9\"99"}`, `{"password":"\"MySecret!999\""}`, `{"a":"\"m\\u0061ria\\u0040mail.test\""}`, ` "m\u0061ria\u0040mail.test" `,
 	} {
 		out := redactJSON(text)
 		if !json.Valid([]byte(out)) || lost("["+out+"]", []string{"aria", "4155550123", "MySecret"}, 0) != "" {
@@ -468,13 +468,16 @@ func TestRedactJSON(t *testing.T) {
 	if out := redactJSON(`print("maria@mail.test")`); strings.Contains(out, "maria") {
 		t.Error(out)
 	}
+	if out := redactJSON("4155550123"); out != "4155550123" && strings.Contains(out, `"`) {
+		t.Error("a number alone became JSON:", out)
+	}
 	// A value may be JSON itself, and may look like what is put around a string.
 	odd := []string{`["key"]`, `{"key":"b"}`, `"quoted"`}
 	s = newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Private, odd...)} })
 	for _, v := range odd {
 		redact(t, s, v)
 	}
-	for _, text := range append(odd, `"key"`, ` ["key"] `, `{"a":["key"]}`, `{"a":"[\"key\"]"}`) {
+	for _, text := range append(odd, `"key"`, ` ["key"] `, `{"a":["key"]}`, `{"a":"[\"key\"]"}`, `{"\"m\\u0061ria\\u0040mail.test\"":1}`) {
 		out := redactJSON(text)
 		if !json.Valid([]byte(out)) || out != text && !strings.Contains(out, "Private_") {
 			t.Errorf("%s became %s", text, out)
