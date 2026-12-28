@@ -237,7 +237,10 @@ func TestValuesThatOnlyLookListed(t *testing.T) {
 	secret := strings.TrimPrefix(redact(t, s, "password: P@ssword123!"), "password: ")
 	for answer, want := range map[string]string{
 		e + " " + e + "_area":               "maria@mail.test " + e + "_area",
-		e + " " + e + "0":                   "maria@mail.test " + e + "0",
+		e + "0 x" + e:                       "maria@mail.test0 xmaria@mail.test",
+		p + " " + p + "0 x" + p:             "Maria Lopez " + p + "0 x" + p,
+		e + " invoic" + strings.ToUpper(e):  "maria@mail.test invoic" + strings.ToUpper(e),
+		redact(t, s, "+1 200 000 0000x5"):   "+1 200 000 0000x5",
 		"voice" + strings.ToLower(e):        "voice" + strings.ToLower(e),
 		p + "_firstname " + p + "_first's":  p + "_firstname Maria's",
 		p + "s " + p + "_last " + p + "名":   "Maria Lopezs Lopez Maria Lopez名",

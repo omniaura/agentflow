@@ -65,17 +65,21 @@ func (s *Session) Values(answer string) []Value {
 			real = e.alias
 		}
 		if end-code > codeLen {
-			value = ""
+			// A digit after a value, or another code.
+			if end = code + codeLen; !s.inWord(value) {
+				value, end = "", wordEnd(answer, end)
+			}
 		} else if e.kind != literal {
 			bare := end
 			if value, end = e.form(answer, end); end > bare {
 				// More letters make it another word, such as _firstname.
-				if n := wordEnd(answer, end); n > end {
+				if n := wordEnd(answer, end); n > end && !s.inWord(value) {
 					value, end = "", n
 				}
 			}
 		}
-		if r, _ := utf8.DecodeLastRuneInString(answer[last:i]); i > last && glued(r, 'x') {
+		written := answer[i] < 'a' && answer[i+1] >= 'a' && s.inWord(e.value)
+		if r, _ := utf8.DecodeLastRuneInString(answer[last:i]); i > last && glued(r, 'x') && !written {
 			// The end of another word, such as voicemail_482193.
 			value = ""
 			for start > last {
@@ -97,6 +101,15 @@ func (s *Session) Values(answer string) []Value {
 		last, i = end, end-1
 	}
 	return out
+}
+
+// inWord reports whether value is hidden within a word too, so that its
+// placeholder can stand in one.
+func (s *Session) inWord(value string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	known := s.index.all[value]
+	return known != nil && known.inWord
 }
 
 // wordEnd returns the end of the word that goes on at text[i:]. A plural or
