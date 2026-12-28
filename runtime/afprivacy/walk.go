@@ -1,6 +1,7 @@
 package afprivacy
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"net/url"
@@ -132,7 +133,7 @@ func (w *walker) walk(n *node, key string, parent *node) {
 		if n.text("role") == "assistant" {
 			w.from(start, func(sl *slot) { sl.answer = true })
 		}
-		if n.text("signature") != "" {
+		if signed(n) {
 			w.from(start, func(sl *slot) { sl.signed = true })
 		}
 	case '[':
@@ -510,12 +511,21 @@ func (s *Session) exchange(ctx context.Context) *exchange {
 	return &exchange{s: s, tools: map[string]string{}, begun: map[string]bool{}, calls: map[string]*channel{}, ctx: ctx}
 }
 
-// toolName is the tool that n, an item or an event about one, calls.
+// toolName is the tool that n, an item or an event about one, calls. It is ""
+// when n says another name than its call had before.
 func (x *exchange) toolName(n *node) string {
-	if name := n.text("name"); name != "" {
-		return name
+	name, was := n.text("name"), ""
+	if id := n.text("id"); id != "" {
+		was = x.tools[id]
+	} else if n.text("type") != "" && strings.HasPrefix(n.text("type"), "response.") {
+		if was = x.tools[callScope(n)]; was == "" {
+			return ""
+		}
 	}
-	return x.tools[n.text("item_id")]
+	if name != "" && was != "" && name != was {
+		return ""
+	}
+	return cmp.Or(name, was)
 }
 
 // action is what a tool's arguments get. A tool whose name isn't known yet
@@ -541,38 +551,78 @@ func hostCall(typ string) bool {
 	return strings.HasPrefix(typ, "response.function_call_arguments.") || strings.HasPrefix(typ, "response.custom_tool_call_input.")
 }
 
-// restore puts values in the arguments of an answer's tool calls. skip holds
-// strings that a stream's channels restore.
+// inside are the keys that lead from an answer, or an event of one, to its calls.
+var inside = map[string]bool{"choices": true, "message": true, "delta": true, "content": true, "content_block": true,
+	"response": true, "output": true, "item": true, "tool_calls": true, "function_call": true, "function": true, "custom": true}
+
+// restore puts values in the arguments of an answer's tool calls, and nowhere
+// else. skip holds strings that a stream's channels restore.
 func (x *exchange) restore(n *node, skip map[*node]bool) {
+	x.mapCitations(n)
+	x.restoreCalls(n, "", skip)
+}
+
+// restoreCalls is restore for n, which is at key.
+func (x *exchange) restoreCalls(n *node, key string, skip map[*node]bool) {
 	if n.kind == '[' {
 		for _, v := range n.vals {
-			x.restore(v, skip)
+			x.restoreCalls(v, key, skip)
 		}
 		return
 	}
 	if n.kind != '{' {
 		return
 	}
-	x.mapCitation(n)
-	host := hostCall(n.text("type"))
+	typ := n.text("type")
+	call := typ != "" && hostCall(typ)
+	switch key {
+	case "function", "custom", "function_call":
+		// In Chat Completions, which has the type around it.
+		call = typ == ""
+	case "tool_calls":
+		if !hostCall(typ) {
+			return
+		}
+		call = false
+	}
+	if !call {
+		if typ != "" && key != "tool_calls" && typ != "message" && !strings.HasPrefix(typ, "message_") &&
+			!strings.HasPrefix(typ, "content_block_") && !strings.HasPrefix(typ, "response.") {
+			// Anything else, such as a search that the provider ran.
+			return
+		}
+		for i, k := range n.keys {
+			if inside[k.str] {
+				x.restoreCalls(n.vals[i], k.str, skip)
+			}
+		}
+		return
+	}
 	for i, k := range n.keys {
 		v := n.vals[i]
 		switch {
-		case skip[v], k.str == "error":
-		case k.str == "input" && v.kind == '{' && n.get("name") != nil:
-			if host {
-				x.restoreArgs(v, x.s.action(n.text("name")))
-			}
-		case v.kind == '"' && (k.str == "arguments" || k.str == "input") && host && (k.str == "arguments" || x.toolName(n) != ""):
+		case skip[v]:
+		case k.str == "input" && v.kind == '{':
+			x.restoreArgs(v, x.s.action(x.toolName(n)))
+		case v.kind == '"' && (k.str == "arguments" || k.str == "input"):
 			m := modeArgs
 			if k.str == "input" {
 				// Any text, not JSON.
 				m = modeValue
 			}
 			v.setStr(x.s.restorer(x.ctx, m, x.s.action(x.toolName(n))).whole(v.str))
-		default:
-			x.restore(v, skip)
 		}
+	}
+}
+
+// mapCitations maps the citations under n, outside of tool arguments.
+func (x *exchange) mapCitations(n *node) {
+	x.mapCitation(n)
+	for i, v := range n.vals {
+		if n.kind == '{' && (n.keys[i].str == "input" || n.keys[i].str == "arguments") {
+			continue
+		}
+		x.mapCitations(v)
 	}
 }
 

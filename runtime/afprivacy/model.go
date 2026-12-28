@@ -179,13 +179,15 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 			if c := calls[i]; name != "" && name != c.name {
 				// What the tool may get depends on its whole name. This is the
 				// next piece of it, or all of it so far.
-				joined := c.name + name
-				if strings.HasPrefix(name, c.name) {
-					c.name = name
-				} else {
-					c.name = joined
+				action, joined := x.s.action(c.name+name), c.name+name
+				if c.name != "" && strings.HasPrefix(name, c.name) {
+					// Either could be meant, so both have to agree.
+					if x.s.action(name) != action {
+						action = RefuseArgs
+					}
+					joined = name
 				}
-				if c.action = x.s.action(c.name); c.begun {
+				if c.name, c.action = joined, action; c.begun {
 					c.action = RefuseArgs
 				}
 			}
@@ -193,7 +195,7 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 			onDelta(id, name, calls[i].push(delta))
 		}
 	}
-	if onCall != nil {
+	if onDelta != nil || onCall != nil {
 		req.OnToolCallDone = func(id, name string) {
 			// A later call may have the same ID, or none.
 			calls = slices.DeleteFunc(calls, func(c *args) bool {
@@ -202,7 +204,9 @@ func (x *exchange) callbacks(req *afagent.Request) func(cut bool) {
 				}
 				return c.id == id
 			})
-			onCall(id, name)
+			if onCall != nil {
+				onCall(id, name)
+			}
 		}
 	}
 	return func(cut bool) {

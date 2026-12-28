@@ -1,6 +1,9 @@
 package afprivacy
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 // dropStale removes signed reasoning that would have to change to hide a
 // value: the provider would refuse the whole request over its signature.
@@ -22,7 +25,7 @@ func (s *Session) dropSigned(n *node) bool {
 	changed := false
 	for i := 0; i < len(n.vals); i++ {
 		v := n.vals[i]
-		if v.kind == '{' && v.text("signature") != "" && s.stale(v) {
+		if signed(v) && s.stale(v) {
 			changed = true
 			switch {
 			case n.kind == '{':
@@ -34,7 +37,7 @@ func (s *Session) dropSigned(n *node) bool {
 				n.vals = slices.Delete(n.vals, i, i+1)
 				i--
 				continue
-			case v.text("type") == "thinking":
+			case strings.HasSuffix(v.text("type"), "thinking"):
 				// A message can't be empty.
 				text := &node{kind: '{'}
 				text.put("type", stringNode("text"))
@@ -54,10 +57,27 @@ func (s *Session) dropSigned(n *node) bool {
 	return changed
 }
 
+// signed reports reasoning whose signature covers its text.
+func signed(n *node) bool {
+	typ := n.text("type")
+	return n.text("signature") != "" && (strings.HasSuffix(typ, "thinking") || strings.HasPrefix(typ, "reasoning"))
+}
+
 // stale reports whether a text under a signed block holds a value.
 func (s *Session) stale(n *node) bool {
+	before := s.Stats().Replaced
+	defer func() {
+		// Nothing was sent.
+		s.mu.Lock()
+		s.stats.Replaced = before
+		s.mu.Unlock()
+	}()
+	return s.holdsValue(n)
+}
+
+func (s *Session) holdsValue(n *node) bool {
 	if n.kind == '"' && s.replaceAny(n.str, true) != n.str {
 		return true
 	}
-	return slices.ContainsFunc(n.vals, s.stale)
+	return slices.ContainsFunc(n.vals, s.holdsValue)
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 )
 
 // Value is what a placeholder in an answer stands for.
@@ -19,44 +20,100 @@ type Value struct {
 func (v Value) Format(f fmt.State, _ rune) { io.WriteString(f, v.Placeholder) }
 
 // Values lists what the placeholders in an answer stand for, each once, for the
-// app that shows the answer to the person whose values they are. The app first
-// makes links, images and formatting of the answer as it is, and then puts each
-// value in as plain text: never in an address or an attribute, and never before
-// something that reads the text again, such as a search for links. It takes the
-// longest placeholder that fits: Person_300121_first, not Person_300121.
+// app that shows the answer to the person whose values they are.
+//
+// The app first makes links, images and formatting of the answer as it is. Then
+// it goes through each piece of plain text once, from start to end. Where a
+// listed placeholder starts, it takes the longest one that fits, such as
+// Person_300121_first and not Person_300121, writes its value and goes on after
+// it. It never looks at what it wrote: a value may itself look like a
+// placeholder. Letter case counts, and a placeholder needs no space around it.
+//
+// A value is any text. It may hold <, & or a line break, so it goes in as text and
+// not as HTML, never in an address, an attribute, a command or a query, and never
+// before something that reads the text again, such as a search for links.
 //
 // A placeholder that isn't listed was altered or made up by the model. It stays.
+// So does one that is listed as itself, with the kind Text: it only starts like a
+// real one, as Email_482193_area does.
 func (s *Session) Values(answer string) []Value {
 	var out []Value
 	seen := map[string]bool{}
+	last := 0 // where the placeholder before ends
 	for i := 0; i < len(answer); i++ {
 		kind, code, st := s.match(answer, i)
 		if st != matchFull {
 			continue
 		}
 		end := code
-		for end < len(answer) && end-code < codeLen && digit(answer[end]) {
+		for end < len(answer) && digit(answer[end]) {
 			end++
 		}
-		if end-code == codeLen {
-			s.mu.Lock()
-			e, ok := s.byToken[strings.ToLower(string(kind)+"_"+answer[code:end])]
-			s.mu.Unlock()
-			if ok {
-				value := e.value
-				if e.kind != literal {
-					value, end = e.form(answer, end)
-				}
-				name := strings.ReplaceAll(answer[i:end], `\`, "")
-				if value != "" && !seen[name] {
-					seen[name] = true
-					out = append(out, Value{name, e.kind, value})
+		if end-code < codeLen {
+			i = end - 1
+			continue
+		}
+		s.mu.Lock()
+		e, ok := s.byToken[strings.ToLower(string(kind)+"_"+answer[code:code+codeLen])]
+		s.mu.Unlock()
+		if !ok {
+			i = end - 1
+			continue
+		}
+		start, value, real := i, e.value, e.kind
+		if e.alias != "" {
+			real = e.alias
+		}
+		if end-code > codeLen {
+			value = ""
+		} else if e.kind != literal {
+			bare := end
+			if value, end = e.form(answer, end); end > bare {
+				// More letters make it another word, such as _firstname.
+				if n := wordEnd(answer, end); n > end {
+					value, end = "", n
 				}
 			}
 		}
-		i = end - 1
+		if r, _ := utf8.DecodeLastRuneInString(answer[last:i]); i > last && glued(r, 'x') {
+			// The end of another word, such as voicemail_482193.
+			value = ""
+			for start > last {
+				r, n := utf8.DecodeLastRuneInString(answer[last:start])
+				if !glued(r, 'x') {
+					break
+				}
+				start -= n
+			}
+		}
+		name := strings.ReplaceAll(answer[start:end], `\`, "")
+		if value == "" {
+			value, real = name, Text
+		}
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, Value{name, real, value})
+		}
+		last, i = end, end-1
 	}
 	return out
+}
+
+// wordEnd returns the end of the word that goes on at text[i:]. A plural or
+// possessive s is none.
+func wordEnd(text string, i int) int {
+	end := i
+	for end < len(text) {
+		r, n := utf8.DecodeRuneInString(text[end:])
+		if !glued(r, 'x') {
+			break
+		}
+		end += n
+	}
+	if text[i:end] == "s" {
+		return i
+	}
+	return end
 }
 
 // form reads the forms after e's placeholder, which ends at text[end:]. It

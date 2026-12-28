@@ -91,8 +91,8 @@ func (m *Model) Complete(ctx context.Context, req afagent.Request) (afagent.Resp
 					req.OnReasoning(t.Thinking)
 				}
 			case anthropic.InputJSONDelta:
-				if req.OnToolCallDelta != nil {
-					b := blocks[ev.Index]
+				// A tool that Claude runs itself, such as its web search, is no call.
+				if b := blocks[ev.Index]; b.kind == "tool_use" && req.OnToolCallDelta != nil {
 					req.OnToolCallDelta(b.id, b.name, t.PartialJSON)
 				}
 			}

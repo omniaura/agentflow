@@ -403,7 +403,11 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 		}}}, noScope, nil
 	case typ == "response.output_item.added":
 		if item := n.get("item"); item != nil && hostCall(item.text("type")) {
+			// Without an ID, its events go by its place.
 			id, name := item.text("id"), item.text("name")
+			if id == "" {
+				id = "#" + digits(n.get("output_index"))
+			}
 			if was := x.tools[id]; was != "" && name != "" && was != name {
 				return nil, nil, ErrOrder
 			}
@@ -419,7 +423,7 @@ func (x *exchange) pieces(n *node) (out []piece, ends func(scope string) bool, e
 	case strings.HasSuffix(typ, ".done") && hostCall(typ):
 		return nil, scopeIs(callScope(n)), nil
 	case strings.HasSuffix(typ, ".delta") && hostCall(typ) && n.text("delta") != "":
-		p := piece{n: n.get("delta"), id: callScope(n), scope: callScope(n), mode: modeArgs, tool: x.tools[n.text("item_id")]}
+		p := piece{n: n.get("delta"), id: callScope(n), scope: callScope(n), mode: modeArgs, tool: x.tools[callScope(n)]}
 		if strings.Contains(typ, "tool_call_input") {
 			// Any text, not JSON.
 			p.mode = modeValue

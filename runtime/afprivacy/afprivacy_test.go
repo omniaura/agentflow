@@ -946,7 +946,7 @@ func TestEscapesAroundNames(t *testing.T) {
 func TestStaleSummariesAreDropped(t *testing.T) {
 	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Dana Reyes")} })
 	m := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
-	native := `{"reasoning_details":[{"type":"reasoning.summary","summary":"maria@mail.test or Dana","signature":"sig"},{"type":"x"}],"one":{"text":"maria@mail.test or Dana","signature":"sig"}}`
+	native := `{"reasoning_details":[{"type":"reasoning.summary","summary":"maria@mail.test or Dana","signature":"sig"},{"type":"x"}],"one":{"type":"thinking","thinking":"maria@mail.test or Dana","signature":"sig"}}`
 	if _, err := s.Wrap(m).Complete(context.Background(), afagent.Request{Messages: []afagent.Message{{Role: afagent.Assistant, Native: &afagent.Native{Data: json.RawMessage(native)}}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -1254,7 +1254,7 @@ func TestToolNamesInPiecesForCallbacks(t *testing.T) {
 		pieces []string
 		shown  bool
 	}{
-		"whole": {[]string{"search"}, true}, "pieces": {[]string{"se", "ar", "ch"}, true}, "growing": {[]string{"se", "search"}, true}, "again": {[]string{"search", "search"}, true},
+		"whole": {[]string{"search"}, true}, "pieces": {[]string{"se", "ar", "ch"}, true}, "growing": {[]string{"se", "search"}, false}, "again": {[]string{"search", "search"}, true},
 		"other": {[]string{"send", "_", "email"}, false}, "longer": {[]string{"search", "_and_send"}, false},
 	} {
 		x, got := s.exchange(context.Background()), ""
@@ -1278,7 +1278,7 @@ func TestValues(t *testing.T) {
 	p, e := redact(t, s, "Maria Lopez"), redact(t, s, "maria@mail.test")
 	redact(t, s, "bob@other.test")
 	answer := "Hi " + p + "_first, [" + strings.ToUpper(e) + "](https://a.test/?q=" + e + ") " + p + `\_first Email_000000 ` + e + "_area"
-	want := []Value{{p + "_first", Person, "Maria"}, {strings.ToUpper(e), Email, "maria@mail.test"}, {e, Email, "maria@mail.test"}}
+	want := []Value{{p + "_first", Person, "Maria"}, {strings.ToUpper(e), Email, "maria@mail.test"}, {e, Email, "maria@mail.test"}, {e + "_area", Text, e + "_area"}}
 	got := s.Values(answer)
 	if !slices.Equal(got, want) {
 		j, _ := json.Marshal(got)

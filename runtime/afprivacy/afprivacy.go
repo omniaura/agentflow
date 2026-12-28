@@ -84,8 +84,11 @@ const (
 	Person  Kind = "PERSON"
 	// Private is any other value a host wants hidden.
 	Private Kind = "PRIVATE"
-	// literal is user text that looks like a placeholder.
-	literal Kind = "TEXT"
+	// Text is not a private value: it is text of the conversation that looks
+	// like a placeholder. A host doesn't use it for its own values.
+	Text Kind = "TEXT"
+
+	literal = Text
 )
 
 var builtinKinds = []Kind{Email, Phone, Card, SSN, IBAN, IP, Address, Secret, Account, Person, Private, literal}
@@ -186,8 +189,9 @@ type Stats struct {
 type entry struct {
 	value string
 	kind  Kind
-	// alias is another placeholder for a value that has one.
-	alias bool
+	// alias, when set, is the value's own kind: this is another placeholder for
+	// a value that has one.
+	alias Kind
 }
 
 // Session holds one conversation's map in memory. It is safe for concurrent
@@ -401,9 +405,11 @@ func (s *Session) add(e entry, of string, inWord bool) {
 	if of != "" {
 		full := entry{value: of, kind: e.kind}
 		s.add(full, "", false)
+		token := s.index.all[of].token
 		for _, part := range []string{"_first", "_last"} {
-			if full.part(part) == e.value {
-				s.index.add(e.value, s.index.all[of].token+part, e.kind, inWord)
+			// The full name may have been found as another kind, without these forms.
+			if s.byToken[strings.ToLower(token)].part(part) == e.value {
+				s.index.add(e.value, token+part, e.kind, inWord)
 				return
 			}
 		}
@@ -464,14 +470,17 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 	var b strings.Builder
 	var off offsets
 	last := 0
+	// What follows a placeholder is not part of its word.
+	after := 0
 	for i := 0; i < len(text); {
+		n, token := s.index.at(text[after:], i-after)
 		if answer {
-			if end := s.placeholderAt(text, i); end > 0 {
-				i = end
+			// A value may start with what looks like a placeholder.
+			if end := s.placeholderAt(text, i); end > 0 && n <= end-i {
+				i, after = end, end
 				continue
 			}
 		}
-		n, token := s.index.at(text, i)
 		if n == 0 {
 			i++
 			continue
@@ -504,10 +513,14 @@ func (s *Session) placeholderAt(text string, i int) int {
 	if st != matchFull || end > len(text) || digitsOf(text[code:end]) != text[code:end] {
 		return 0
 	}
-	if _, ok := s.byToken[strings.ToLower(string(kind)+"_"+text[code:end])]; !ok {
-		return 0
+	if _, ok := s.byToken[strings.ToLower(string(kind)+"_"+text[code:end])]; ok {
+		return end
 	}
-	return end
+	// One that the model made up is its own text, also when somebody repeats it.
+	if known := s.index.all[text[i:end]]; known != nil && known.kind == literal && (end == len(text) || !digit(text[end])) {
+		return end
+	}
+	return 0
 }
 
 // alias returns another placeholder for value, for text that goes on as if it
@@ -517,7 +530,7 @@ func (s *Session) alias(value, token string) string {
 	if a := s.aliases[token]; a != "" {
 		return a
 	}
-	e := entry{value: value, kind: literal, alias: true}
+	e := entry{value: value, kind: literal, alias: s.index.all[value].kind}
 	a := s.token(e)
 	s.byToken[strings.ToLower(a)], s.aliases[token] = e, a
 	return a
@@ -542,7 +555,21 @@ type indexed struct {
 	inWord       bool
 }
 
+// add adds a value, and how it looks with escapes: JSON that can't be read is
+// searched as it is.
 func (x *valueIndex) add(v, token string, kind Kind, inWord bool) {
+	x.put(v, token, kind, inWord)
+	for range maxEscaped {
+		e := escapeJSON(v)
+		if e == v || x.all[e] != nil {
+			return
+		}
+		x.put(e, token, kind, true)
+		v = e
+	}
+}
+
+func (x *valueIndex) put(v, token string, kind Kind, inWord bool) {
 	if x.all == nil {
 		x.all, x.long = map[string]*indexed{}, map[string][]string{}
 	}

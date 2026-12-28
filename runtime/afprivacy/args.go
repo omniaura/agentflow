@@ -86,6 +86,8 @@ type restorer struct {
 	before string
 	// broken means that the arguments so far end in a broken escape.
 	broken bool
+	// text is how what was written so far reads.
+	text layer
 }
 
 func (s *Session) restorer(ctx context.Context, m mode, a ToolAction) *restorer {
@@ -235,7 +237,7 @@ func (r *restorer) run(final bool) string {
 				if e.kind != literal {
 					value, end, wait = r.form(e, text, end, final)
 				}
-				if !wait && (e.kind != literal || e.alias) && value != "" {
+				if !wait && (e.kind != literal || e.alias != "") && value != "" {
 					known, wait = r.stands(text, i, end, value, final)
 				}
 				if wait {
@@ -254,6 +256,18 @@ func (r *restorer) run(final bool) string {
 		emit(i)
 		if known && value == "" {
 			value = "unknown"
+		}
+		if known && r.action == RestoreArgs {
+			least := 0
+			if r.mode == modeArgs {
+				least = 1
+			}
+			// After a backslash, a value such as u0041 would change how the text
+			// before it reads.
+			escape := strings.HasSuffix(r.before, `\`) && value[0] == 'u' && hexDigits(value[1:]) == min(4, len(value)-1)
+			if value, known = r.text.place(value, least); escape {
+				known = false
+			}
 		}
 		out := r.resolve(kind, value, known)
 		b.WriteString(out)
@@ -276,6 +290,7 @@ func (r *restorer) run(final bool) string {
 }
 
 func (r *restorer) remember(text string) {
+	r.text.feed(text)
 	r.before += text
 	r.before = r.before[max(0, len(r.before)-16):]
 }
@@ -295,7 +310,7 @@ func (r *restorer) form(e entry, text string, end int, final bool) (value string
 		}
 		end += n
 		switch {
-		case !argForms[p] || last != "" && p != "_first" && p != "_last":
+		case !argForms[p] || last != "":
 			value = ""
 		case (p == "_first" || p == "_last") && !r.hidden(e.part(p)):
 			// Such as "May": on its own it wouldn't be hidden again.
@@ -377,7 +392,7 @@ func (r *restorer) nextValue(text string, final bool) (value string, wait bool) 
 	return value, wait
 }
 
-// resolve is what a placeholder becomes.
+// resolve is what a placeholder becomes. value is as it has to be written.
 func (r *restorer) resolve(kind Kind, value string, known bool) string {
 	s := r.s
 	s.mu.Lock()
@@ -395,10 +410,7 @@ func (r *restorer) resolve(kind Kind, value string, known bool) string {
 		return "[private " + noun(kind) + "]"
 	}
 	s.stats.Restored++
-	if r.mode == modeValue {
-		return value
-	}
-	return escapeJSON(value)
+	return value
 }
 
 func escapeJSON(s string) string {

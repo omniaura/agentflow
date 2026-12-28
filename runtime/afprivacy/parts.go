@@ -62,14 +62,12 @@ func (e entry) part(name string) string {
 			return b.String()
 		}
 	case "_domain":
-		if i := strings.LastIndexByte(e.value, '@'); i >= 0 {
+		if i := strings.LastIndexByte(e.value, '@'); i >= 0 && e.kind == Email {
 			return e.value[i+1:]
 		}
 	case "_digits":
 		if e.kind == Phone || e.kind == Card || e.kind == SSN {
-			if d := digitsOf(e.value); d != e.value {
-				return d
-			}
+			return digitsOf(e.value)
 		}
 	case "_dashed", "_dotted", "_intl", "_plusdashed", "_plus", "_one":
 		if d := usPhone(e); d != "" {
