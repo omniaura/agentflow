@@ -300,17 +300,28 @@ func (s *Session) Redact(ctx context.Context, text string) (string, error) {
 // Any other text is redacted as it is. So is a number alone, such as a phone
 // number: put it in a list if the result has to be JSON.
 func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
-	if err := s.learnDeep(ctx, text, 0, false); err != nil {
+	return s.redactJSON(ctx, text, false)
+}
+
+// RedactAnswer is RedactJSON for text the model wrote, such as an answer that is sent
+// on to be embedded or checked. The placeholders in it stay, where the other methods
+// take them for text that only looks like one and replace them.
+func (s *Session) RedactAnswer(ctx context.Context, text string) (string, error) {
+	return s.redactJSON(ctx, text, true)
+}
+
+func (s *Session) redactJSON(ctx context.Context, text string, answer bool) (string, error) {
+	if err := s.learnDeep(ctx, text, 0, answer); err != nil {
 		return "", err
 	}
 	inner := strings.Trim(text, " \t\r\n")
 	if embedded(inner) == nil && (inner == "" || inner[0] != '"' || !json.Valid([]byte(inner))) {
-		return s.replaceAny(text, false), nil
+		return s.replaceAny(text, answer), nil
 	}
 	n, _ := parseJSON(inner)
 	if n.kind == '"' && n.str == n.raw[1:len(n.raw)-1] {
 		// Detectors have read it only with its quotes.
-		if err := s.learnDeep(ctx, n.str, 1, false); err != nil {
+		if err := s.learnDeep(ctx, n.str, 1, answer); err != nil {
 			return "", err
 		}
 	}
@@ -321,9 +332,9 @@ func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
 		// All of it is one value.
 		found = []match{{end: len(inner), token: `"` + known.token + `"`}}
 	} else if n.kind == '"' {
-		found = s.inString(n, true, false, 0)
+		found = s.inString(n, true, answer, 0)
 	} else {
-		found = s.find(inner, false, 0)
+		found = s.find(inner, answer, 0)
 	}
 	out, _ := s.write(inner, found, false)
 	at := strings.Index(text, inner)

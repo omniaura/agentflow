@@ -1263,3 +1263,50 @@ func TestValuesInOlderAnswersAreHidden(t *testing.T) {
 		}
 	}
 }
+
+// The model's own words are sent on with the placeholders they have, and with new ones
+// for values they hold.
+func TestRedactAnswerKeepsPlaceholders(t *testing.T) {
+	ctx := context.Background()
+	s := newSession(t, func(c *Config) {
+		c.Detectors = []Detector{Rules(), KnownNames("Ana Ruiz", "Bo Lind")}
+	})
+	asked, err := s.Redact(ctx, "Write to Ana Ruiz, ana@mail.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := regexp.MustCompile(`(?:Person|Email)_\d{6}`).FindAllString(asked, -1)
+	if len(found) != 2 {
+		t.Fatalf("asked %q", asked)
+	}
+	person, email := found[0], found[1]
+	for name, answer := range map[string]string{
+		"one alone":    person,
+		"in a text":    "I wrote to " + person + " at " + email + ".",
+		"a form of it": "Hi " + person + "_first, is " + person + "_last right?",
+		"in JSON":      `{"to":"` + email + `","names":["` + person + `"],"n":[1,2]}`,
+		"in a string":  `"` + person + `"`,
+		"made up":      "Ask Person_000001 and Email_12345.",
+		"no value":     "Done.",
+	} {
+		values := s.Stats().Values
+		out, err := s.RedactAnswer(ctx, answer)
+		if err != nil || out != answer {
+			t.Errorf("%s: %q became %q, %v", name, answer, out, err)
+		}
+		if got := s.Stats().Values; got[literal] != values[literal] {
+			t.Errorf("%s: a placeholder was taken for text", name)
+		}
+	}
+
+	// A value is hidden also here, whether the session knows it or not, and by the same
+	// placeholder.
+	out, err := s.RedactAnswer(ctx, "Ana Ruiz is "+person+", and Bo Lind has bo@mail.test.")
+	if err != nil || !strings.HasPrefix(out, person+" is "+person+", and Person_") || strings.Contains(out, "Bo") || strings.Contains(out, "bo@") {
+		t.Errorf("got %q, %v", out, err)
+	}
+	// Somebody else's text that looks like a placeholder is still one of its own.
+	if typed, err := s.Redact(ctx, "I typed "+person); err != nil || strings.Contains(typed, person) {
+		t.Errorf("typed %q, %v", typed, err)
+	}
+}
