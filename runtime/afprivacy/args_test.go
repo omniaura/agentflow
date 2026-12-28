@@ -362,19 +362,26 @@ func TestSecretsAroundPlaceholders(t *testing.T) {
 }
 
 func TestSignedReasoningOnly(t *testing.T) {
-	s := newSession(t)
-	m := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
 	native := `{"metadata":{"signature":"v1","user":"maria@mail.test"},"content":[{"type":"thinking","thinking":"maybe Email_000000","signature":"sig"}]}`
-	if _, err := s.Wrap(m).Complete(context.Background(), afagent.Request{Messages: []afagent.Message{
-		{Role: afagent.Assistant, Native: &afagent.Native{Data: json.RawMessage(native)}}, {Role: afagent.User, Content: "what is Email_000000?"}}}); err != nil {
-		t.Fatal(err)
-	}
-	got := string(m.seen[0].Messages[0].Native.Data)
-	if !strings.Contains(got, `"thinking":"maybe Email_000000","signature":"sig"`) || !strings.Contains(got, `"signature":"v1","user":"Email_`) {
-		t.Error(got)
-	}
-	if user := m.seen[0].Messages[1].Content; !strings.Contains(user, "Text_") {
-		t.Error(user)
+	for asked, stays := range map[string]bool{
+		"what is that?": true,
+		// The code that the model made up is somebody's text now, and is replaced. That would
+		// break the signature, so the reasoning goes.
+		"what is Email_000000?": false,
+	} {
+		s := newSession(t)
+		m := &echo{f: func(afagent.Request) afagent.Response { return afagent.Response{} }}
+		if _, err := s.Wrap(m).Complete(context.Background(), afagent.Request{Messages: []afagent.Message{
+			{Role: afagent.Assistant, Native: &afagent.Native{Data: json.RawMessage(native)}}, {Role: afagent.User, Content: asked}}}); err != nil {
+			t.Fatal(err)
+		}
+		got := string(m.seen[0].Messages[0].Native.Data)
+		if strings.Contains(got, `"thinking":"maybe Email_000000","signature":"sig"`) != stays || !strings.Contains(got, `"signature":"v1","user":"Email_`) {
+			t.Errorf("%q: %s", asked, got)
+		}
+		if user := m.seen[0].Messages[1].Content; strings.Contains(user, "Text_") == stays {
+			t.Errorf("%q: %s", asked, user)
+		}
 	}
 }
 

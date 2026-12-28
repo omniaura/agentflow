@@ -1396,30 +1396,71 @@ func TestRedactAnswerHidesValues(t *testing.T) {
 	}
 }
 
-// The same words are read in both ways, in either order, and altered ones stay the
-// model's also after somebody repeated them.
+// The same words are read in both ways, in either order. A placeholder of the session
+// stays in every answer. A code that the model made up stays until somebody repeats it.
 func TestRedactAnswerAndRedactOfTheSameText(t *testing.T) {
 	ctx := context.Background()
-	for _, answerFirst := range []bool{true, false} {
-		for _, code := range []string{"", "Person_000001", "Email_12345", "Email_1234567"} {
-			s := newSession(t, func(c *Config) { c.Detectors = []Detector{KnownNames("Ana Ruiz")} })
-			person, err := s.Redact(ctx, "Ana Ruiz")
+	for _, code := range []string{"", "Person_000001", "Email_12345", "Email_1234567"} {
+		s := newSession(t, func(c *Config) { c.Detectors = []Detector{KnownNames("Ana Ruiz")} })
+		read := func(f func(context.Context, string) (string, error), text string) string {
+			t.Helper()
+			out, err := f(ctx, text)
 			if err != nil {
 				t.Fatal(err)
 			}
-			text := "Ask " + person + "."
-			if code != "" {
-				text = "Ask " + code + "."
+			return out
+		}
+		own := code == ""
+		if own {
+			code = read(s.Redact, "Ana Ruiz")
+		}
+		text := "Ask " + code + "."
+		if out := read(s.RedactAnswer, text); out != text {
+			t.Errorf("%q in an answer became %q", text, out)
+		}
+		question := read(s.Redact, text)
+		if question == text {
+			t.Errorf("%q in a question stays", text)
+		}
+		want := question
+		if own {
+			want = text
+		}
+		for range 2 {
+			if out := read(s.RedactAnswer, text); out != want {
+				t.Errorf("%q in an answer after a question became %q, want %q", text, out, want)
 			}
-			for _, answer := range []bool{answerFirst, !answerFirst, answerFirst} {
-				read := s.Redact
-				if answer {
-					read = s.RedactAnswer
-				}
-				if out, err := read(ctx, text); err != nil || (out == text) != answer {
-					t.Errorf("%q as an answer %v, answers first %v: %q, %v", text, answer, answerFirst, out, err)
-				}
+		}
+	}
+}
+
+// What looks like a placeholder and isn't one of the session has no exemption, however it
+// came to be known.
+func TestValuesThatLookLikePlaceholders(t *testing.T) {
+	ctx := context.Background()
+	for name, c := range map[string]struct {
+		before []string
+		answer string
+		gone   string
+	}{
+		"a password":                    {[]string{"see Secret_123456"}, "password: Secret_123456", "Secret_123456"},
+		"a password in JSON":            {[]string{"see Secret_123456"}, `{"password":"Secret_123456"}`, "Secret_123456"},
+		"found to be one later":         {[]string{"see Secret_123456", "password: Secret_123456"}, "Use Secret_123456", "Secret_123456"},
+		"both in one text":              {[]string{"I wrote Secret_123456; password: Secret_123456"}, "Use Secret_123456", "Secret_123456"},
+		"one with a form's name":        {[]string{"see Person_123456", "password: Person_123456_first"}, "Person_123456_first", "123456"},
+		"the same as a field":           {[]string{"see Person_123456", "password: Person_123456_first"}, `{"a":"Person_123456_first"}`, "123456"},
+		"a name that is a form":         {[]string{"meet first novak and First", "see Person_123456"}, "Person_123456_first", "123456"},
+		"a name that is a kind":         {[]string{"Orson Card and Card", "see Card_123456"}, "Card_123456", "Card"},
+		"an account before more digits": {[]string{"account number: 735192", "see Account_735192"}, "Account_735192 a", "735192"},
+	} {
+		s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("First Novak", "Orson Card")} })
+		for _, text := range c.before {
+			if _, err := s.Redact(ctx, text); err != nil {
+				t.Fatal(err)
 			}
+		}
+		if out, err := s.RedactAnswer(ctx, c.answer); err != nil || strings.Contains(out, c.gone) {
+			t.Errorf("%s: %q became %q, %v", name, c.answer, out, err)
 		}
 	}
 }
@@ -1489,7 +1530,7 @@ func TestLongAnswersAreReadFast(t *testing.T) {
 
 // A known value that Redact hides in a text isn't left by RedactAnswer either.
 func FuzzAnswersHideWhatQuestionsHide(f *testing.F) {
-	values := []string{"4155550123", "735192", "123456-7890", "ana@mail.test", "Ruiz", "hunter2!"}
+	values := []string{"4155550123", "735192", "123456-7890", "ana@mail.test", "Ruiz", "hunter2!", "Secret_123456"}
 	for _, v := range values {
 		for _, form := range []string{"%s", "Phone_%s", "Person_%s_first", "password: Secret_%s", `{"a":"Account_%s"}`, `{"Card_%s":["x"]}`, "text_%s_last_spelled", `Email\_%s`} {
 			f.Add(fmt.Sprintf(form, v), "see "+fmt.Sprintf(form, v))
@@ -1499,7 +1540,7 @@ func FuzzAnswersHideWhatQuestionsHide(f *testing.F) {
 		ctx := context.Background()
 		both := func(answer bool) string {
 			s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Ana Ruiz")} })
-			for _, before := range []string{"Call +1 415-555-0123", "account number: 735192", "account number: 123456-7890", "ana@mail.test", "Ana Ruiz", "password: hunter2!", typed} {
+			for _, before := range []string{"Call +1 415-555-0123", "account number: 735192", "account number: 123456-7890", "ana@mail.test", "Ana Ruiz", "password: hunter2!", "password: Secret_123456", typed} {
 				if _, err := s.Redact(ctx, before); err != nil {
 					t.Skip()
 				}
@@ -1515,8 +1556,21 @@ func FuzzAnswersHideWhatQuestionsHide(f *testing.F) {
 			return out
 		}
 		question, answer := both(false), both(true)
+		// Glued to a letter or a digit it is another word, which a question only hides if it
+		// looks like a placeholder.
+		left := func(text, v string) bool {
+			for at := 0; ; at++ {
+				i := strings.Index(text[at:], v)
+				if i < 0 {
+					return false
+				}
+				if at += i; bounded(text, at, at+len(v)) {
+					return true
+				}
+			}
+		}
 		for _, v := range values {
-			if strings.Contains(answer, v) && !strings.Contains(question, v) {
+			if left(answer, v) && !strings.Contains(question, v) {
 				t.Errorf("%q after %q: %q is hidden in the question %q and left in the answer %q", text, typed, v, question, answer)
 			}
 		}

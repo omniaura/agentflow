@@ -305,9 +305,7 @@ func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
 
 // RedactAnswer is RedactJSON for text the model wrote, such as an answer that is sent
 // on to be embedded or checked. The session's placeholders in it stay, where the other
-// methods take them for text that only looks like one and replace them. Codes that the
-// model made up stay too, unless there is a value in them or a detector takes them for
-// one, as after "password:".
+// methods take them for text that only looks like one and replace them.
 func (s *Session) RedactAnswer(ctx context.Context, text string) (string, error) {
 	return s.redactJSON(ctx, text, true)
 }
@@ -435,7 +433,7 @@ func (s *Session) ownSpans(text string) []Span {
 		if i > 0 && alnum(text[i-1]) {
 			continue
 		}
-		if end := s.tokenAt(text, i); end > 0 {
+		if end := s.placeholderAt(text, i); end > 0 {
 			end += formAt(text, end)
 			out = append(out, Span{Start: i, End: end})
 			i = end - 1
@@ -691,9 +689,10 @@ func (s *Session) known(value string) *indexed {
 	return s.joined[value]
 }
 
-// tokenAt returns the end of a placeholder that this session made at text[i:], or 0. The
-// caller holds mu.
-func (s *Session) tokenAt(text string, i int) int {
+// placeholderAt returns the end of a placeholder that this session made at text[i:], or
+// 0. A code that the model made up is none: once somebody repeated it, it is replaced
+// like other text. The caller holds mu.
+func (s *Session) placeholderAt(text string, i int) int {
 	kind, code, st := s.match(text, i)
 	end := code + codeLen
 	if st != matchFull || end > len(text) || digitsOf(text[code:end]) != text[code:end] {
@@ -701,32 +700,6 @@ func (s *Session) tokenAt(text string, i int) int {
 	}
 	if _, ok := s.byToken[strings.ToLower(string(kind)+"_"+text[code:end])]; !ok {
 		return 0
-	}
-	return end
-}
-
-// placeholderAt is tokenAt, and also finds a code that the model made up or altered and
-// somebody has repeated: it is its own text. The caller holds mu.
-func (s *Session) placeholderAt(text string, i int) int {
-	if end := s.tokenAt(text, i); end > 0 {
-		return end
-	}
-	_, code, st := s.match(text, i)
-	if st != matchFull {
-		return 0
-	}
-	end := code
-	for end < len(text) && digit(text[end]) {
-		end++
-	}
-	// One more digit than a code has may be a slip of the model. Many more are a number.
-	if known := s.index.all[text[i:end]]; known == nil || known.kind != literal || end-code > codeLen+1 {
-		return 0
-	}
-	for j := i + 1; j < end; j++ {
-		if n, _ := s.index.at(text, j); n > 0 {
-			return 0 // "Account_123456" of somebody whose account that is.
-		}
 	}
 	return end
 }
