@@ -416,6 +416,10 @@ func (x *exchange) repeats(n *node, skip map[*node]bool) (before []namedEvent, e
 		switch {
 		case c == nil:
 			reply, last, err := x.follow(replyName, id, at)
+			if err == nil && place == n {
+				// A new text, so the item of this ID has it.
+				_, err = x.item(n.text("item_id"), n.get("output_index"), owner{message: true})
+			}
 			if err != nil {
 				return err
 			}
@@ -621,6 +625,9 @@ func (x *exchange) item(id string, index *node, by owner) (int, error) {
 		// items at one place are ones that a client may keep apart.
 		by.place = at
 		if other := x.owners[by]; by.message && other != "" && other != id {
+			return 0, ErrOrder
+		}
+		if a, b := x.owners[owner{at, true, true}], x.owners[owner{at, false, true}]; a != "" && b != "" && id != a && id != b {
 			return 0, ErrOrder
 		}
 		x.owners[by] = id
@@ -846,6 +853,10 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 	ended := map[string]bool{}
 	for _, ch := range choices.vals {
 		scope := index(ch)
+		if scope == strconv.Itoa(math.MaxInt32) {
+			// No place: see digits.
+			return nil, nil, ErrOrder
+		}
 		delta := ch.get("delta")
 		if f := ch.get("finish_reason"); f != nil && f.kind == '"' && f.str != "" {
 			ended[scope] = true

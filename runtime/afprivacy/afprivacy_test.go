@@ -1987,3 +1987,50 @@ func TestPositionsAfterABrokenEscape(t *testing.T) {
 		t.Errorf("%q: %d is at %d, want %d", out, from, got, want)
 	}
 }
+
+// An address in <...> is one only if nothing comes after it.
+func TestValuesThatBecomeTags(t *testing.T) {
+	s := newSession(t)
+	mail, card := redact(t, s, "maria@mail.test"), redact(t, s, "4111 1111 1111 1111")
+	for _, end := range []string{` autofocus onfocus="x(this.tagName)">`, `/style="background:url(//e.test)">`, "\nonfocus=x()>", ""} {
+		for _, m := range []mode{modeText, modeJSON} {
+			for _, tok := range []string{mail, card} {
+				if out := both(t, s, m, "<mailto:"+tok+end); strings.Contains(out, "maria") || strings.Contains(out, "4111") {
+					t.Errorf("%q", out)
+				}
+			}
+			if out := both(t, s, m, "<"+mail+end); strings.Contains(out, "<maria") {
+				t.Errorf("%q", out)
+			}
+		}
+	}
+	for text, want := range map[string]string{"<" + mail + ">": "<maria@mail.test>", "<mailto:" + mail + "> " + mail: "<mailto:maria@mail.test> maria@mail.test", "<mailto:" + card + ">": "<mailto:private>"} {
+		if out := both(t, s, modeText, text); out != want {
+			t.Errorf("%q became %q", text, out)
+		}
+	}
+	// Strings of JSON that a client shows one after another.
+	for _, text := range []string{
+		`{"a":"` + mail + ` <https://a","b":"autofocus","c":"onfocus=x()>"}`, `{"a":"` + mail + ` <https://a","b":"style=background:url(//e.test)>"}`,
+	} {
+		if out := both(t, s, modeJSON, text); strings.Contains(out, " <h") {
+			t.Error(out)
+		}
+	}
+}
+
+// Markdown decodes references and backslashes in an address.
+func TestAddressesInOtherWords(t *testing.T) {
+	s := newSession(t)
+	tok := redact(t, s, "maria@mail.test")
+	for _, address := range []string{"&sol;&sol;evil.test/", "/&sol;evil.test/", "www&period;evil.test/", "ht&Tab;tps:evil.test/", "/&NewLine;/evil.test/", "&bsol;&bsol;evil.test/", `\/\/evil.test/`, `/\evil.test/`, `\\\\evil.test/`} {
+		if out := both(t, s, modeText, "[a]("+address+"?e="+tok+")"); strings.Contains(out, "maria") {
+			t.Error(out)
+		}
+	}
+	for _, text := range []string{"Tom &amp; " + tok, "a&nbsp;" + tok, "AT&T;" + " " + tok, "a/b " + tok, "R&D: " + tok, "&mdash;" + tok} {
+		if out := both(t, s, modeText, text); !strings.Contains(out, "maria") {
+			t.Error(out)
+		}
+	}
+}

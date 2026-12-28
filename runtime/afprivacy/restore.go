@@ -351,10 +351,25 @@ func (r *restorer) run(final bool) string {
 		if known && value == "" {
 			value = "unknown"
 		}
+		after := ""
+		if open, mail := r.image.html.addressed(); (open || mail) && known && !r.mode.args() {
+			if end == len(text) && !final {
+				r.held = text[i:]
+				return b.String()
+			}
+			// Only as the whole of <...> is it an address. Anything after it
+			// would make it a tag with attributes.
+			if strings.HasPrefix(text[end:], ">") {
+				after = ">"
+			}
+			if mail && (after == "" || !autolink("mailto:"+value)) {
+				r.image.html.state = htmlOver
+			}
+		}
 		out := r.resolve(kind, value, known)
 		r.image.valued = r.image.valued || !r.image.inside()
 		from := b.Len()
-		r.show(&b, out, "", false)
+		r.show(&b, out, after, false)
 		r.off.replace(text[i:end], b.String()[from:])
 		last = end
 		i = end - 1
@@ -568,7 +583,7 @@ func (r *restorer) show(b *strings.Builder, s, after string, track bool) {
 		last = end
 	}
 	if !r.mode.args() && r.image.valued {
-		if s != "" && byte(r.image.last) == '<' && letter(r.char(s)) && (track || !autolink(s)) {
+		if s != "" && byte(r.image.last) == '<' && letter(r.char(s)) && (track || after == "" || !autolink(s)) {
 			// The "<" came from another block or a value, or a value follows it.
 			b.WriteByte(' ')
 			if track {

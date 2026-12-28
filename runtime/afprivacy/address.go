@@ -12,7 +12,7 @@ import (
 // loads something, as a browser would. It knows a few plain forms that don't,
 // and says no to the rest:
 //
-//   - a web address, up to the next space, and in JSON a whole string that
+//   - a web address, up to the next space, however its slashes are written, and in JSON a whole string that
 //     starts with one, as a client may load a field that holds an address
 //   - a Markdown image, from ![ to the end of its paragraph: what comes later
 //     in the paragraph can still decide whether it is one, as the end of a code
@@ -31,6 +31,7 @@ import (
 // before, no link reference. A space breaks them: see breaks and startsTag.
 type addressScan struct {
 	last    uint64 // the last 8 bytes, in lower case
+	entity  string // the character reference so far, from its "&"
 	address bool   // in a web address
 	image   bool   // in the paragraph of a Markdown image
 	ref     refState
@@ -103,6 +104,35 @@ func (s *addressScan) breaks(c byte) bool {
 
 func space(c byte) bool { return c == ' ' || c == '\n' || c == '\t' || c == '\f' }
 
+// slash reports what a browser may take for a slash. A backslash can also stand
+// before one in Markdown.
+func slash(c byte) bool { return c == '/' || c == '\\' }
+
+// textReferences are the common character references that no address needs.
+var textReferences = func() map[string]bool {
+	m := map[string]bool{}
+	for _, t := range strings.Fields("amp lt gt quot apos nbsp ndash mdash hellip lsquo rsquo ldquo rdquo laquo raquo bull middot copy reg trade deg times euro pound yen cent sect para larr rarr uarr darr harr check") {
+		m["&"+t] = true
+	}
+	return m
+}()
+
+// reference reports the end of a character reference by name, as in &sol;, that
+// could be a part of an address.
+func (s *addressScan) reference(c byte) bool {
+	name := s.entity
+	switch {
+	case c == '&':
+		s.entity = "&"
+	case name != "" && (c >= 'a' && c <= 'z' || c >= '0' && c <= '9') && len(name) < 40:
+		s.entity += string(rune(c))
+	default:
+		s.entity = ""
+		return c == ';' && len(name) > 1 && !textReferences[name]
+	}
+	return false
+}
+
 func (s *addressScan) next(c byte) {
 	s.last = s.last<<8 | uint64(c)
 	two, four := s.last&0xffff, s.last&0xffffffff
@@ -116,7 +146,7 @@ func (s *addressScan) next(c byte) {
 	switch {
 	case edge || space(c) || c == '<' || c == '>':
 		s.address = false
-	case four == 'h'<<24|'t'<<16|'t'<<8|'p', four == 'w'<<24|'w'<<16|'w'<<8|'.', two == '/'<<8|'/', two == '&'<<8|'#':
+	case s.reference(c), slash(c) && slash(byte(s.last>>8)), four == 'h'<<24|'t'<<16|'t'<<8|'p', four == 'w'<<24|'w'<<16|'w'<<8|'.', two == '&'<<8|'#':
 		s.address = true
 	}
 
@@ -218,6 +248,11 @@ func (h *htmlScan) next(c byte) {
 	}
 }
 
+// addressed reports whether an address in <...> may come now, or in <mailto:...>.
+func (h *htmlScan) addressed() (open, mail bool) {
+	return h.state == htmlOpen, h.state == htmlName && h.name == "mailto:"
+}
+
 func (h *htmlScan) inside() bool {
 	switch h.state {
 	case htmlText, htmlOpen:
@@ -260,7 +295,7 @@ const maxTag = 32
 func onlyLink(s string) bool {
 	s = strings.ToLower(s)
 	return (strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")) &&
-		!strings.ContainsAny(s, "<\"'`\\") && !strings.ContainsFunc(s, unicode.IsSpace) && !tagAttribute.MatchString(s)
+		!strings.ContainsAny(s, "<\"'`\\\x00") && !strings.ContainsFunc(s, unicode.IsSpace) && !tagAttribute.MatchString(s)
 }
 
 // startsTag reports whether text, which starts with "<", starts a tag that can

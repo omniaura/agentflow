@@ -723,7 +723,7 @@ func isItem(n *node) bool {
 }
 
 func reasoning(typ string) bool {
-	return strings.Contains(typ, "reasoning") || strings.Contains(typ, "summary")
+	return typ == "reasoning_text" || typ == "summary_text"
 }
 
 // knownPart reports a type of the parts of a reply that exchange.repeats
