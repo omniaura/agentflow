@@ -1396,7 +1396,7 @@ func TestRedactAnswerHidesValues(t *testing.T) {
 	}
 }
 
-// The same words are read in both ways, in either order. A placeholder of the session
+// The same words are read as an answer, as a question and as an answer again. A placeholder of the session
 // stays in every answer. A code that the model made up stays until somebody repeats it.
 func TestRedactAnswerAndRedactOfTheSameText(t *testing.T) {
 	ctx := context.Background()
@@ -1465,6 +1465,43 @@ func TestValuesThatLookLikePlaceholders(t *testing.T) {
 	}
 }
 
+// A placeholder is one where Values has a value for it, and only there.
+func TestOnlyRealPlaceholdersStay(t *testing.T) {
+	ctx := context.Background()
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Ana Ruiz", "First Novak")} })
+	redact := func(text string) string {
+		t.Helper()
+		out, err := s.Redact(ctx, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	person, email := redact("Ana Ruiz"), redact("ana@mail.test")
+	digits := strings.TrimPrefix(email, "Email_")
+	redact("First Novak")
+	redact("account number: " + digits)
+	redact("password: " + email + "_first")
+	for text, gone := range map[string]string{
+		"in" + strings.ToLower(person) + "_First": "First",
+		"x" + person + "_First":                   "First",
+		"caf\u00e9" + person + "_First":           "First",
+		"voicemail_" + digits:                     digits,
+		email + "_First":                          "First",
+		`{"password":"` + email + `_first"}`:      "_first",
+		"I'd use " + email + "_first":             "_first",
+	} {
+		if out, err := s.RedactAnswer(ctx, text); err != nil || strings.Contains(out, gone) {
+			t.Errorf("%q became %q, %v", text, out, err)
+		}
+	}
+	for _, text := range []string{person + "_first", person + "_last_spelled", email + "_domain", person + "s", "(" + person + ")", `Person\_` + strings.TrimPrefix(person, "Person_")} {
+		if out, err := s.RedactAnswer(ctx, text); err != nil || out != text {
+			t.Errorf("%q became %q, %v", text, out, err)
+		}
+	}
+}
+
 // A label before a placeholder doesn't make the placeholder a value, which a tool that
 // may have none would then get.
 func TestALabelledPlaceholderIsStillRefused(t *testing.T) {
@@ -1475,7 +1512,7 @@ func TestALabelledPlaceholderIsStillRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := strings.TrimPrefix(asked, "password: ")
-	for _, form := range []string{"", "_spelled", "_last_spelled"} {
+	for _, form := range []string{"", "_spelled", "_length"} {
 		if _, err := s.RedactAnswer(ctx, `{"password":"`+secret+form+`"}`); err != nil {
 			t.Fatal(err)
 		}
@@ -1530,21 +1567,28 @@ func TestLongAnswersAreReadFast(t *testing.T) {
 
 // A known value that Redact hides in a text isn't left by RedactAnswer either.
 func FuzzAnswersHideWhatQuestionsHide(f *testing.F) {
-	values := []string{"4155550123", "735192", "123456-7890", "ana@mail.test", "Ruiz", "hunter2!", "Secret_123456"}
+	values := []string{"4155550123", "735192", "123456-7890", "ana@mail.test", "Ruiz", "hunter2!", "Secret_123456", "First", "Card"}
 	for _, v := range values {
 		for _, form := range []string{"%s", "Phone_%s", "Person_%s_first", "password: Secret_%s", `{"a":"Account_%s"}`, `{"Card_%s":["x"]}`, "text_%s_last_spelled", `Email\_%s`} {
 			f.Add(fmt.Sprintf(form, v), "see "+fmt.Sprintf(form, v))
 		}
 	}
+	// @P and @E are placeholders of the session.
+	for _, text := range []string{"@P_First", "x@P_first", "@E_First", "@E_First Novak", `{"a":"@P_last_spelled"}`, "in@P735192", "password: @E_first", "@P@E_Card"} {
+		f.Add(text, "password: "+text)
+	}
 	f.Fuzz(func(t *testing.T, text, typed string) {
 		ctx := context.Background()
 		both := func(answer bool) string {
-			s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Ana Ruiz")} })
-			for _, before := range []string{"Call +1 415-555-0123", "account number: 735192", "account number: 123456-7890", "ana@mail.test", "Ana Ruiz", "password: hunter2!", "password: Secret_123456", typed} {
+			s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Ana Ruiz", "First Novak", "Bo Card")} })
+			for _, before := range []string{"Call +1 415-555-0123", "account number: 735192", "account number: 123456-7890", "ana@mail.test", "Ana Ruiz", "First Novak", "Bo Card", "password: hunter2!", "password: Secret_123456", typed} {
 				if _, err := s.Redact(ctx, before); err != nil {
 					t.Skip()
 				}
 			}
+			person, _ := s.Redact(ctx, "Ana Ruiz")
+			email, _ := s.Redact(ctx, "ana@mail.test")
+			text := strings.NewReplacer("@P", person, "@E", email).Replace(text)
 			read := s.Redact
 			if answer {
 				read = s.RedactAnswer
@@ -1552,6 +1596,15 @@ func FuzzAnswersHideWhatQuestionsHide(f *testing.F) {
 			out, err := read(ctx, text)
 			if err != nil {
 				t.Skip()
+			}
+			if answer {
+				// What a person sees as a value isn't left in the text: "_First" is part of it.
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				own := s.own(out)
+				for _, o := range slices.Backward(own) {
+					out = out[:o.start] + " " + out[o.end:]
+				}
 			}
 			return out
 		}

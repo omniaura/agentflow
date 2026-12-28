@@ -40,6 +40,29 @@ func (v Value) Format(f fmt.State, _ rune) { io.WriteString(f, v.Placeholder) }
 func (s *Session) Values(answer string) []Value {
 	var out []Value
 	seen := map[string]bool{}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.placeholdersIn(answer) {
+		if name := f.val.Placeholder; !seen[name] {
+			seen[name] = true
+			out = append(out, f.val)
+		}
+	}
+	return out
+}
+
+// found is a placeholder in a text, at text[start:end]. One that only starts like a real
+// one is there too, as its own text.
+type found struct {
+	start, end int
+	val        Value
+	real       bool
+}
+
+// placeholdersIn finds the placeholders of this session in text, in order. The caller
+// holds mu.
+func (s *Session) placeholdersIn(answer string) []found {
+	var out []found
 	last := 0 // where the placeholder before ends
 	for i := 0; i < len(answer); i++ {
 		kind, code, st := s.match(answer, i)
@@ -54,9 +77,7 @@ func (s *Session) Values(answer string) []Value {
 			i = end - 1
 			continue
 		}
-		s.mu.Lock()
 		e, ok := s.byToken[strings.ToLower(string(kind)+"_"+answer[code:code+codeLen])]
-		s.mu.Unlock()
 		if !ok {
 			i = end - 1
 			continue
@@ -92,30 +113,30 @@ func (s *Session) Values(answer string) []Value {
 			}
 		}
 		name := strings.ReplaceAll(answer[start:end], `\`, "")
-		if value == "" {
+		isReal := value != ""
+		if !isReal {
 			value, real = name, Text
 		}
-		if !seen[name] {
-			seen[name] = true
-			out = append(out, Value{name, real, value})
-		}
+		out = append(out, found{start, end, Value{name, real, value}, isReal})
 		last, i = end, end-1
 	}
 	return out
 }
 
-// starts reports whether a placeholder starts at text[i:].
+// starts reports whether a placeholder starts at text[i:]. The caller holds mu.
 func (s *Session) starts(text string, i int) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.placeholderAt(text, i) > 0
+	kind, code, st := s.match(text, i)
+	end := code + codeLen
+	if st != matchFull || end > len(text) || digitsOf(text[code:end]) != text[code:end] {
+		return false
+	}
+	_, ok := s.byToken[strings.ToLower(string(kind)+"_"+text[code:end])]
+	return ok
 }
 
 // inWord reports whether value is hidden within a word too, so that its
-// placeholder can stand in one.
+// placeholder can stand in one. The caller holds mu.
 func (s *Session) inWord(value string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	known := s.known(value)
 	return known != nil && known.inWord
 }

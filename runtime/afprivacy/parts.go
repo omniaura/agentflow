@@ -26,20 +26,6 @@ func partAt(text string, i int) (string, int) {
 	return "", 0
 }
 
-// formAt returns the length of a form's name at text[i:], after a placeholder, or 0.
-func formAt(text string, i int) int {
-	part, n := partAt(text, i)
-	if part == "_first" || part == "_last" {
-		if next, more := partAt(text, i+n); next == "_spelled" {
-			n += more
-		}
-	}
-	if n > 0 && i+n < len(text) && alnum(text[i+n]) {
-		return 0
-	}
-	return n
-}
-
 // part returns a form of e's value, or "" if it has none.
 func (e entry) part(name string) string {
 	words := strings.Fields(e.value)
