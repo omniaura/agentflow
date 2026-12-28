@@ -291,7 +291,11 @@ func (s *Session) Redact(ctx context.Context, text string) (string, error) {
 // RedactJSON is Redact for text that may be JSON, such as a tool's result. In an
 // object, an array or a string it finds values however they are written, also in
 // keys, numbers and JSON in a string, and what it returns is JSON too. A number
-// that is replaced becomes a string. All the rest keeps every byte.
+// that is replaced becomes a string. Strings that hold no value, and all around
+// them, keep every byte.
+//
+// Detectors read the strings, not the JSON around them, as in requests: a value that
+// is an object or a list itself isn't found.
 //
 // Any other text is redacted as it is. So is a number alone, such as a phone
 // number: put it in a list if the result has to be JSON.
