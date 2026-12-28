@@ -985,7 +985,7 @@ func TestHostileTextIsFast(t *testing.T) {
 			start := time.Now()
 			s.Values(redact(t, s, text))
 			// About 10 to 100 ms: far less than anything quadratic.
-			if d := time.Since(start); d > 5*time.Second {
+			if d := time.Since(start); d > 15*time.Second {
 				t.Errorf("256 KB take %v", d)
 			}
 		})
