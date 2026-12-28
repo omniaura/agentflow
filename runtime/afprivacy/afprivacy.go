@@ -300,17 +300,28 @@ func (s *Session) Redact(ctx context.Context, text string) (string, error) {
 // Any other text is redacted as it is. So is a number alone, such as a phone
 // number: put it in a list if the result has to be JSON.
 func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
-	if err := s.learnDeep(ctx, text, 0, false); err != nil {
+	return s.redactJSON(ctx, text, false)
+}
+
+// RedactAnswer is RedactJSON for text the model wrote, such as an answer that is sent
+// on to be embedded or checked. The session's placeholders in it stay, where the other
+// methods take them for text that only looks like one and replace them.
+func (s *Session) RedactAnswer(ctx context.Context, text string) (string, error) {
+	return s.redactJSON(ctx, text, true)
+}
+
+func (s *Session) redactJSON(ctx context.Context, text string, answer bool) (string, error) {
+	if err := s.learnDeep(ctx, text, 0, answer); err != nil {
 		return "", err
 	}
 	inner := strings.Trim(text, " \t\r\n")
 	if embedded(inner) == nil && (inner == "" || inner[0] != '"' || !json.Valid([]byte(inner))) {
-		return s.replaceAny(text, false), nil
+		return s.replaceAny(text, answer), nil
 	}
 	n, _ := parseJSON(inner)
 	if n.kind == '"' && n.str == n.raw[1:len(n.raw)-1] {
 		// Detectors have read it only with its quotes.
-		if err := s.learnDeep(ctx, n.str, 1, false); err != nil {
+		if err := s.learnDeep(ctx, n.str, 1, answer); err != nil {
 			return "", err
 		}
 	}
@@ -321,9 +332,9 @@ func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
 		// All of it is one value.
 		found = []match{{end: len(inner), token: `"` + known.token + `"`}}
 	} else if n.kind == '"' {
-		found = s.inString(n, true, false, 0)
+		found = s.inString(n, true, answer, 0)
 	} else {
-		found = s.find(inner, false, 0)
+		found = s.find(inner, answer, 0)
 	}
 	out, _ := s.write(inner, found, false)
 	at := strings.Index(text, inner)
@@ -366,6 +377,17 @@ func (s *Session) learn(ctx context.Context, text string, answer bool) error {
 			}
 		}
 	}
+	if answer && len(spans) > 0 {
+		// "password: Person_482193_first" has no password: what a detector finds in
+		// nothing but a placeholder of the session, or in its name, isn't a value.
+		s.mu.Lock()
+		own := s.own(text)
+		s.mu.Unlock()
+		spans = slices.DeleteFunc(spans, func(sp Span) bool {
+			i, _ := slices.BinarySearchFunc(own, sp.End, func(o found, end int) int { return o.end - end })
+			return i < len(own) && own[i].start <= sp.Start
+		})
+	}
 	for i := 0; i < len(text) && !answer; i++ {
 		if _, code, st := s.match(text, i); st == matchFull {
 			end := code
@@ -402,6 +424,12 @@ func (s *Session) learn(ctx context.Context, text string, answer bool) error {
 	}
 	s.scanned[id] = struct{}{}
 	return nil
+}
+
+// own returns where text has placeholders of this session with a value, and their forms,
+// in order: exactly those that Values gives a value for. The caller holds mu.
+func (s *Session) own(text string) []found {
+	return slices.DeleteFunc(s.placeholdersIn(text), func(f found) bool { return !f.real })
 }
 
 // maxValues leaves most codes free, so that one is found fast and a code that
@@ -557,15 +585,25 @@ type match struct {
 // matches finds the values in text, in order. The caller holds mu.
 func (s *Session) matches(text string, answer bool) []match {
 	var out []match
+	var own []found
+	if answer {
+		own = s.own(text)
+	}
 	// What follows a placeholder is not part of its word.
 	after := 0
 	for i := 0; i < len(text); {
 		n, token := s.index.at(text[after:], i-after)
-		if answer {
-			// A value may start with what looks like a placeholder.
-			if end := s.placeholderAt(text, i); end > 0 && n <= end-i {
-				i, after = end, end
-				continue
+		for len(own) > 0 && own[0].start < i {
+			own = own[1:]
+		}
+		if len(own) > 0 && own[0].start == i {
+			// A value may start with what looks like a placeholder, or in one, and go on
+			// after it.
+			if end := own[0].end; n <= end-i {
+				if n, token = s.overlap(text, i, end-i, ""); n == end-i {
+					i, after = end, end
+					continue
+				}
 			}
 		}
 		if n == 0 {
@@ -645,22 +683,11 @@ func (s *Session) known(value string) *indexed {
 	return s.joined[value]
 }
 
-// placeholderAt returns the end of a placeholder of this session at text[i:],
-// or 0. The caller holds mu.
-func (s *Session) placeholderAt(text string, i int) int {
-	kind, code, st := s.match(text, i)
-	end := code + codeLen
-	if st != matchFull || end > len(text) || digitsOf(text[code:end]) != text[code:end] {
-		return 0
-	}
-	if _, ok := s.byToken[strings.ToLower(string(kind)+"_"+text[code:end])]; ok {
-		return end
-	}
-	// One that the model made up is its own text, also when somebody repeats it.
-	if known := s.index.all[text[i:end]]; known != nil && known.kind == literal && (end == len(text) || !digit(text[end])) {
-		return end
-	}
-	return 0
+// isPlaceholder reports whether text is nothing but a placeholder of this session, with
+// or without a form. The caller holds mu.
+func (s *Session) isPlaceholder(text string) bool {
+	own := s.own(text)
+	return len(own) == 1 && own[0].start == 0 && own[0].end == len(text)
 }
 
 // alias returns another placeholder for value, for text that goes on as if it

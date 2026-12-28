@@ -436,7 +436,7 @@ func (s *Session) replaceAny(text string, answer bool) string {
 func (s *Session) find(text string, answer bool, depth int) []match {
 	// A field that is a value as a whole, whatever it looks like: a tool may have
 	// got it.
-	if known := s.known(text); known != nil && !(answer && s.placeholderAt(text, 0) == len(text)) {
+	if known := s.known(text); known != nil && !(answer && s.isPlaceholder(text)) {
 		return []match{{end: len(text), token: known.token}}
 	}
 	if depth >= maxDepth {
