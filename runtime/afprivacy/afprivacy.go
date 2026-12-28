@@ -528,7 +528,9 @@ func (s *Session) overlap(text string, i, n int, token string) (int, string) {
 		return n, token
 	}
 	all := text[i:end]
-	if s.index.all[all] == nil && len(s.byToken) < maxValues {
+	// A full session still has room here: learn stops the next request, and until
+	// then nothing may get lost.
+	if s.index.all[all] == nil && len(s.byToken) < 2*maxValues {
 		// It is no phone number or name, whose other forms would count too.
 		s.add(entry{value: all, kind: Private}, "", true)
 	}
