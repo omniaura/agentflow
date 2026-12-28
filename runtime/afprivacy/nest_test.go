@@ -269,6 +269,11 @@ func TestValuesThatOnlyLookListed(t *testing.T) {
 			t.Errorf("%s is private", v.Placeholder)
 		}
 	}
+	for _, text := range []string{`\BMaria`, `Lopez Lopez0\bLopez`} {
+		if show(s, redact(t, s, text)) != text {
+			t.Error(redact(t, s, text))
+		}
+	}
 	// A list may hold a value that looks like another placeholder.
 	text := redact(t, s, "code "+e)
 	if got := show(s, e+" "+text); got != "maria@mail.test code "+e {

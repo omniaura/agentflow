@@ -79,8 +79,8 @@ func (s *Session) Values(answer string) []Value {
 				}
 			}
 		}
-		written := answer[i] < 'a' && answer[i+1] >= 'a' && s.inWord(e.value)
-		if r, _ := utf8.DecodeLastRuneInString(answer[last:i]); i > last && glued(r, 'x') && !written {
+		written := answer[i] < 'a' && answer[i+1] >= 'a' && s.inWord(value)
+		if r, ok := runeBefore(answer[last:i]); ok && glued(r, 'x') && !written {
 			// The end of another word, such as voicemail_482193.
 			value = ""
 			for start > last {
