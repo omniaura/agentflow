@@ -929,11 +929,15 @@ func (x *exchange) chatPieces(n, choices *node) (out []piece, ends func(string) 
 				fn := c.get("function")
 				// A name may come in pieces, or again. It says what the tool may
 				// get, so it can't change once the arguments have begun.
-				if name := fn.text("name"); name != "" && name != x.tools[id] {
-					if x.begun[id] {
+				if name, was := fn.text("name"), x.tools[id]; name != "" {
+					again := name == was
+					if x.begun[id] && !again || again && x.s.action(was) != x.s.action(was+name) {
+						// The same again could be the next piece, as clients read it.
 						return nil, nil, ErrOrder
 					}
-					x.tools[id] += name
+					if !again {
+						x.tools[id] += name
+					}
 				}
 				x.begun[id] = x.begun[id] || fn.text("arguments") != ""
 				idx := &node{raw: index(c)}
