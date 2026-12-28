@@ -3,7 +3,10 @@ package afprivacy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/rand/v2"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -437,5 +440,247 @@ func TestOverlappingValues(t *testing.T) {
 	}
 	if got := redact(t, s, "joe-123456789"); strings.Contains(got, "3456789") || show(s, got) != "joe-123456789" {
 		t.Error(got)
+	}
+}
+
+// Text that is JSON is read as JSON, however its strings are written.
+func TestRedactJSON(t *testing.T) {
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), KnownNames("Maria Lopez")} })
+	redactJSON := func(text string) string {
+		t.Helper()
+		out, err := s.RedactJSON(context.Background(), text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, text := range []string{
+		`{"to": "\u006daria@mail.test"}`, `{"a":"m\u0061ria\u0040mail.test","a":"x"}`, `{"{\"to\":\"m\\u0061ria\\u0040mail.test\"}":"x"}`,
+		`{"a":"{\"b\":\"\\u006daria@mail.test\"}"}`, `[1.50, {"M\u0061ria Lopez" : null}]`, `{"phone": 4155550123}`, `{"password":"MySecret!9\"99"}`, `{"password":"\"MySecret!999\""}`, `{"a":"\"m\\u0061ria\\u0040mail.test\""}`, `{"\"m\\u0061ria\\u0040mail.test\"":1}`, `"\"m\\u0061ria\\u0040mail.test\""`, ` "m\u0061ria\u0040mail.test" `,
+	} {
+		out := redactJSON(text)
+		if !json.Valid([]byte(out)) || lost("["+out+"]", []string{"aria", "4155550123", "MySecret"}, 0) != "" {
+			t.Errorf("%s became %s", text, out)
+		}
+	}
+	for _, text := range []string{`{ "a" : [1.50, "x"] }`, `["password", "a\"b"]`, `[not JSON]`, `{"a":1`, `"a" and "b"`, ` "a" `, `"`, ``, `7`} {
+		if out := redactJSON(text); out != text {
+			t.Errorf("%s became %s", text, out)
+		}
+	}
+	if out := redactJSON(`print("maria@mail.test")`); strings.Contains(out, "maria") {
+		t.Error(out)
+	}
+	if out := redactJSON("4155550123"); out != "4155550123" && strings.Contains(out, `"`) {
+		t.Error("a number alone became JSON:", out)
+	}
+	// A value may be JSON itself, and may look like what is put around a string.
+	odd := []string{`["key"]`, `{"key":"b"}`, `"quoted"`}
+	s = newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Private, odd...)} })
+	for _, v := range odd {
+		redact(t, s, v)
+	}
+	for _, text := range append(odd, `"key"`, ` ["key"] `, `{"a":["key"]}`, `{"a":"[\"key\"]"}`) {
+		out := redactJSON(text)
+		if !json.Valid([]byte(out)) || out != text && !strings.Contains(out, "Private_") {
+			t.Errorf("%s became %s", text, out)
+		}
+	}
+	for _, v := range odd {
+		for _, text := range []string{v, " " + v + "\n"} {
+			if out := redactJSON(text); strings.Contains(out, "key") || strings.Contains(out, "quoted") || !json.Valid([]byte(out)) {
+				t.Errorf("%q became %q", text, out)
+			}
+		}
+	}
+}
+
+// Text in quotes may be a JSON string or not: a value is found either way, in a
+// request too.
+func TestQuotedText(t *testing.T) {
+	s := newSession(t, func(c *Config) {
+		c.Detectors = []Detector{Rules(), Known(Private, `C:\temp\notes`, `"secret"`)}
+	})
+	for text, gone := range map[string]string{
+		`{"password": "\"MyPass\\n99\""}`: "MyPass", `"password: MyPass\n99"`: "MyPass", `"My password is MyPass\n99"`: "MyPass", `{"pin": "\"[1234]\""}`: "1234", `{"password":"\"[123456]\""}`: "123456",
+		`"C:\temp\notes"`: "temp", ` "secret" `: "secret", `{"password": "\"secret\""}`: "secret", `"to m\u0061ria@mail.test"`: "mail.test", `{"a":"\"x\\u0040y.test\""}`: "y.test",
+		nested(`{"pin":"\"1234\""}`, 4): "1234",
+	} {
+		s := newSession(t, func(c *Config) { c.Detectors = s.cfg.Detectors })
+		if err := s.learnDeep(context.Background(), text, 0, false); err != nil {
+			t.Fatal(err)
+		}
+		if out := s.replaceAny(text, false); strings.Contains(out, gone) {
+			t.Errorf("%s became %s", text, out)
+		}
+		if out, err := s.RedactJSON(context.Background(), text); err != nil || json.Valid([]byte(text)) && !json.Valid([]byte(out)) {
+			t.Errorf("%s became %s: %v", text, out, err)
+		}
+	}
+	// More than one value in one string, some only as it is written.
+	for text, gone := range map[string][]string{
+		`"password: MyPass\n99 m\u0061ria@mail.test"`: {"MyPass", "ria@", "aria"}, `"alice@mail.test \t@mail.test"`: {"alice", "mail.test"}, `{"msg": "\"\\t@mail.test maria\\u0040mail.test\""}`: {"mail.test"},
+		`"C:\temp\notes m\u0061ria@mail.test"`: {"temp", "ria@"}, `"\ud83d\ude00maria@mail.test\ud83d\ude00"`: {"maria"}, `"maria@mail.test\n"`: {"maria"},
+	} {
+		s := newSession(t, func(c *Config) { c.Detectors = s.cfg.Detectors })
+		out, err := s.RedactJSON(context.Background(), text)
+		if err != nil || !json.Valid([]byte(out)) {
+			t.Errorf("%s became %s: %v", text, out, err)
+		}
+		for _, part := range gone {
+			if strings.Contains(out, part) {
+				t.Errorf("%s became %s", text, out)
+			}
+		}
+	}
+	// JSON in the string has values too, which must not hide the others from view.
+	for text, gone := range map[string][]string{
+		`"{\"a\":\"alice@mail.test\",\"password\":\"MyPass\n99\"}"`:                                  {"alice", "MyPass"},
+		`{"payload":"\"{\\\"a\\\":\\\"alice@mail.test\\\",\\\"password\\\":\\\"MyPass\\n99\\\"}\""}`: {"alice", "MyPass"},
+		`"{\"a\":\"alice@mail.test\",\"b\":\"\t@mail.test\"}"`:                                       {"alice", "@mail"},
+		`"\"password: MyPass\u002099! alice@mail.test\n\""`:                                          {"alice", "MyPass"},
+		`"{\"a\":\"alice@mail.test\",\"p\":\"C:\temp\notes\"}"`:                                      {"alice", "temp"},
+	} {
+		for _, find := range []func(*Session) string{
+			func(s *Session) string { out, _ := s.RedactJSON(context.Background(), text); return out },
+			func(s *Session) string {
+				_ = s.learnDeep(context.Background(), text, 0, false)
+				return s.replaceAny(text, false)
+			},
+		} {
+			out := find(newSession(t, func(c *Config) { c.Detectors = s.cfg.Detectors }))
+			if !json.Valid([]byte(out)) || slices.ContainsFunc(gone, func(part string) bool { return strings.Contains(out, part) }) {
+				t.Errorf("%s became %s", text, out)
+			}
+		}
+	}
+	// JSON in a string stays JSON, and all but the value stays as it was written.
+	for text, want := range map[string]string{
+		`"{\"password\":\"MySecret!999\",\"x\":\"\\u0061\/\"}"`: `"{\"password\":\"*\",\"x\":\"\\u0061\/\"}"`,
+		`{"a\u0062":"\u0061 \/ m\u0061ria@mail.test \u0062"}`:   `{"a\u0062":"\u0061 \/ * \u0062"}`,
+		`{"a":"{\"phone\":4155550123,\"b\":\"\\u0061\"}"}`:      `{"a":"{\"phone\":\"*\",\"b\":\"\\u0061\"}"}`,
+		`"{\"a\":\"{\\\"password\\\":\\\"MySecret!999\\\"}\"}"`: `"{\"a\":\"{\\\"password\\\":\\\"*\\\"}\"}"`,
+	} {
+		s := newSession(t)
+		out, err := s.RedactJSON(context.Background(), text)
+		if got := regexp.MustCompile(`[A-Z][a-z]+_[0-9]{6}(_[a-z]+)?`).ReplaceAllString(out, "*"); err != nil || got != want {
+			t.Errorf("%s became %s: %v", text, out, err)
+		}
+	}
+	// What follows a value isn't a form of its placeholder.
+	form := newSession(t)
+	if out, _ := form.RedactJSON(context.Background(), `"alice@mail.test \t@mail.test_spelled"`); !strings.HasSuffix(show(form, out), "\t@mail.test_spelled\"") {
+		t.Error(out, show(form, out))
+	}
+	for text, want := range map[string]string{
+		`"\t@mail.test\u005fspelled"`: "\t@mail.test_spelled", `"\t@mail.test\u005flength"`: "\t@mail.test_length", `"Lopez4\n"`: "Lopez4\n",
+		// The value of what was joined is the text, not how it was written.
+		`"alice@mail.test\t@mail.test"`: "alice@mail.test\t@mail.test",
+	} {
+		s := newSession(t, func(c *Config) {
+			c.Detectors = []Detector{Rules(), KnownNames("Maria Lopez"), Known(Private, `"Lopez`)}
+		})
+		redact(t, s, "Maria Lopez")
+		redact(t, s, `"Lopez`)
+		out, _ := s.RedactJSON(context.Background(), text)
+		var got string
+		if err := json.Unmarshal([]byte(out), &got); err != nil || show(s, got) != want {
+			t.Errorf("%s became %s, which is %q", text, out, show(s, got))
+		}
+	}
+	// Detectors read what a string stands for, also when it has no escapes.
+	strict := newSession(t, func(c *Config) {
+		c.Detectors = []Detector{DetectorFunc(func(_ context.Context, text string) ([]Span, error) {
+			if text == "Kingfisher" {
+				return []Span{{Start: 0, End: len(text), Kind: Private}}, nil
+			}
+			return nil, nil
+		})}
+	})
+	if out, _ := strict.RedactJSON(context.Background(), ` "Kingfisher" `); strings.Contains(out, "Kingfisher") {
+		t.Error(out)
+	}
+	// Each placeholder counts.
+	for text, want := range map[string]int{`"[REDACTED]"`: 1, `[1234.5678]`: 2, `{"a":"[1234.5678, 7]"}`: 2, `"5678 a\n1234"`: 2} {
+		s := newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Private, `"[REDACTED]"`, "1234", "5678")} })
+		if out, _ := s.RedactJSON(context.Background(), text); s.Stats().Replaced != want {
+			t.Errorf("%s became %s: %d", text, out, s.Stats().Replaced)
+		}
+	}
+	// Bytes that are no UTF-8 stay, and so does what is around the value.
+	for _, before := range []string{"\xff ", "\xff\xfe\xc3 ", "\xf0\x9f ", "\xed\xa0\x80 ", strings.Repeat("\xff", 40) + " ", "\xff\\n ", `\ud83d` + "\xff "} {
+		s := newSession(t)
+		tok := redact(t, s, "maria@mail.test")
+		if out, err := s.RedactJSON(context.Background(), `"`+before+"maria@mail.test \xff end\""); err != nil || out != `"`+before+tok+" \xff end\"" {
+			t.Errorf("%q: %q %v", before, out, err)
+		}
+	}
+	// A placeholder that was just written isn't replaced again.
+	fresh := newSession(t)
+	tok := redact(t, fresh, "alice@mail.test")
+	redact(t, fresh, "what is "+tok+"?")
+	if out, _ := fresh.RedactJSON(context.Background(), `"alice@mail.test\n"`); out != `"`+tok+`\n"` {
+		t.Error(out)
+	}
+	whole := newSession(t, func(c *Config) { c.Detectors = []Detector{Rules(), Known(Private, `"secret alice@mail.test"`)} })
+	redact(t, whole, `"secret alice@mail.test"`)
+	redact(t, whole, "alice@mail.test")
+	for _, text := range []string{`"secret alice@mail.test"`, ` "secret alice@mail.test" `} {
+		if out, _ := whole.RedactJSON(context.Background(), text); strings.Contains(out, "secret") || !json.Valid([]byte(out)) {
+			t.Error(out)
+		}
+	}
+	for _, text := range []string{`"a\u0062\/c\n"`, `{"a":"\"\\u0061\""}`, `"\uD800"`} {
+		if out := s.replaceAny(text, false); out != text {
+			t.Errorf("%s became %s", text, out)
+		}
+	}
+}
+
+// Random strings of JSON, with values written in any way: none is left, and what
+// comes out is JSON.
+func TestRandomQuotedText(t *testing.T) {
+	values := []string{"Q1x@mail.test", `C:\temp\Q2x`, "tQ3x", `nQ4x"Q5x`, "Q6x\nQ7x"}
+	s := newSession(t, func(c *Config) { c.Detectors = []Detector{Known(Private, values...)} })
+	rnd := rand.New(rand.NewPCG(3, 4))
+	// write writes text as a part of a JSON string, some of it as escapes.
+	write := func(text string) string {
+		out := ""
+		for _, r := range text {
+			if rnd.IntN(4) == 0 {
+				out += fmt.Sprintf(`\u%04x`, r)
+			} else {
+				out += strings.Trim(jsonString(string(r)), `"`)
+				if r == '"' {
+					out += `"`
+				}
+			}
+		}
+		return out
+	}
+	bits := []string{" ", `\`, `\n`, `\t`, `\"`, "é", `\ud83d\ude00`, `\ud83d`, "x", "@", `\/`, "-"}
+	for range 40000 {
+		text := `"`
+		for range 1 + rnd.IntN(6) {
+			switch rnd.IntN(4) {
+			case 0:
+				text += " " + write(values[rnd.IntN(len(values))]) + " "
+			case 1:
+				text += " " + values[rnd.IntN(len(values))] + " "
+			default:
+				text += bits[rnd.IntN(len(bits))]
+			}
+		}
+		text += `"`
+		if !json.Valid([]byte(text)) {
+			continue
+		}
+		out, err := s.RedactJSON(context.Background(), text)
+		if err != nil || !json.Valid([]byte(out)) {
+			t.Fatalf("%s became %s: %v", text, out, err)
+		}
+		if left := lost("["+out+"]", []string{"Q1x", "Q2x", "Q3x", "Q4x", "Q5x", "Q6x", "Q7x"}, 0); left != "" {
+			t.Fatalf("%s became %s", text, out)
+		}
 	}
 }

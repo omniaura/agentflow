@@ -4,10 +4,14 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // fixed are the keys, outside tool arguments, whose strings a provider reads
@@ -311,9 +315,30 @@ func (s *Session) learnNode(ctx context.Context, n *node, answer bool) error {
 // value: {"password": "..."}.
 func (s *Session) learnLabelled(ctx context.Context, label, text string, depth int, answer bool) error {
 	if label != "" && len(text) <= 128 && embedded(text) == nil {
-		return s.learn(ctx, spaced(label)+": "+text, answer)
+		if err := s.learn(ctx, spaced(label)+": "+text, answer); err != nil {
+			return err
+		}
+		if n := quoted(text); n != nil && depth < maxDepth {
+			return s.learnLabelled(ctx, label, n.str, depth+1, answer)
+		}
+		return nil
 	}
 	return s.learnDeep(ctx, text, depth, answer)
+}
+
+// quoted parses text that is a JSON string with escapes. It may as well be
+// something else in quotes, such as "C:\temp", so it is searched both ways: as it
+// is written, and as what it stands for.
+func quoted(text string) *node {
+	t := strings.Trim(text, " \t\r\n")
+	if len(t) < 2 || t[0] != '"' || strings.IndexByte(t, '\\') < 0 {
+		return nil
+	}
+	n, err := parseJSON(text)
+	if err != nil {
+		return nil
+	}
+	return n
 }
 
 // embedded parses text that is JSON itself, such as most tool results and
@@ -380,7 +405,13 @@ func spaced(key string) string {
 func (s *Session) learnDeep(ctx context.Context, text string, depth int, answer bool) error {
 	n := embedded(text)
 	if n == nil || depth >= maxDepth {
-		return s.learn(ctx, text, answer)
+		if err := s.learn(ctx, text, answer); err != nil {
+			return err
+		}
+		if q := quoted(text); q != nil && depth < maxDepth {
+			return s.learnDeep(ctx, q.str, depth+1, answer)
+		}
+		return nil
 	}
 	return leaves(n, "", func(v *node) error {
 		if v.kind == 0 {
@@ -392,44 +423,199 @@ func (s *Session) learnDeep(ctx context.Context, text string, depth int, answer 
 
 // replaceAny is replace, for text that may be JSON. The text around the
 // replaced values stays byte for byte the same.
-func (s *Session) replaceAny(text string, answer bool) string { return s.replaceDeep(text, answer, 0) }
+func (s *Session) replaceAny(text string, answer bool) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out, _ := s.write(text, s.find(text, answer, 0), false)
+	return out
+}
 
-func (s *Session) replaceDeep(text string, answer bool, depth int) string {
+// find is matches, for text that may be JSON. What it finds in a string of JSON is
+// given as places in text itself, so all of it is written once, at the end. The
+// caller holds mu.
+func (s *Session) find(text string, answer bool, depth int) []match {
 	// A field that is a value as a whole, whatever it looks like: a tool may have
 	// got it.
-	s.mu.Lock()
-	known := s.known(text)
-	if known != nil && !(answer && s.placeholderAt(text, 0) == len(text)) {
-		s.stats.Replaced++
-		s.mu.Unlock()
-		return known.token
+	if known := s.known(text); known != nil && !(answer && s.placeholderAt(text, 0) == len(text)) {
+		return []match{{end: len(text), token: known.token}}
 	}
-	s.mu.Unlock()
+	if depth >= maxDepth {
+		return s.matches(text, answer)
+	}
 	n := embedded(text)
-	if n == nil || depth >= maxDepth {
-		out, _ := s.replaceIn(text, false, answer)
-		return out
-	}
-	var b strings.Builder
-	last := 0
-	_ = leaves(n, "", func(v *node) error {
-		out := v.raw
-		if v.kind == 0 {
-			if r, _ := s.replaceIn(v.raw, false, answer); r != v.raw {
-				out = `"` + r + `"`
-			}
-		} else if r := s.replaceDeep(v.str, answer, depth+1); r != v.str {
-			out = `"` + escapeJSON(r) + `"`
+	if n == nil {
+		if q := quoted(text); q != nil {
+			return s.inString(q, true, answer, depth)
 		}
-		if out != v.raw {
-			b.WriteString(text[last:v.at])
-			b.WriteString(out)
-			last = v.at + len(v.raw)
+		return s.matches(text, answer)
+	}
+	var out []match
+	_ = leaves(n, "", func(v *node) error {
+		if v.kind != 0 {
+			out = append(out, s.inString(v, false, answer, depth)...)
+		} else if found := s.matches(v.raw, answer); len(found) > 0 {
+			// A number becomes a string.
+			r, _ := s.write(v.raw, found, false)
+			s.stats.Replaced -= len(found)
+			out = append(out, match{v.at, v.at + len(v.raw), `"` + r + `"`, len(found) - 1})
 		}
 		return nil
 	})
-	b.WriteString(text[last:])
-	return b.String()
+	return out
+}
+
+// inString finds the values in n, a JSON string, by what it stands for. With
+// written, it may as well be something else in quotes, such as "C:\temp", so values
+// are also found in it as it is written. The places are in the text that n is
+// from, and never a part of an escape, so that n stays a JSON string. The caller
+// holds mu.
+func (s *Session) inString(n *node, written, answer bool, depth int) []match {
+	found := s.find(n.str, answer, depth+1)
+	inner := n.raw[1 : len(n.raw)-1]
+	u := units{text: inner, escaped: n.str != inner}
+	u.next()
+	for i, m := range found {
+		for u.strEnd <= m.start {
+			u.next()
+		}
+		start := u.at
+		for u.strEnd < m.end {
+			u.next()
+		}
+		found[i] = match{start, u.end, escapeJSON(m.token), m.more}
+	}
+	if written {
+		u = units{text: inner}
+		u.next()
+		for _, m := range s.matches(n.raw, answer) {
+			// Without the quotes around it.
+			first, end := m.start-1, m.end-1
+			if end <= 0 || first >= len(inner) {
+				continue
+			}
+			for u.end <= first {
+				u.next()
+			}
+			start := u.at
+			for u.end < min(end, len(inner)) {
+				u.next()
+			}
+			whole := match{start: start, end: u.end, token: m.token}
+			if u.end > end && strings.HasSuffix(inner[:u.end], `\"`) {
+				// The value ended in the escape of the quote after it, which is still
+				// needed there, as are the backslashes before that.
+				whole.end = u.at
+				for whole.end-2 > start && inner[whole.end-2:whole.end] == `\\` {
+					whole.end -= 2
+				}
+			}
+			if whole.start != first || whole.end != end {
+				whole.token = ""
+			} else {
+				whole.token = s.follow(inner[start:u.end], m.token, unescape(inner[u.end:], maxPart))
+			}
+			if whole.end > whole.start {
+				found = append(found, whole)
+			}
+		}
+	}
+	found = s.merge(inner, found)
+	for i := range found {
+		found[i].start += n.at + 1
+		found[i].end += n.at + 1
+	}
+	return found
+}
+
+// merge sorts found, places in the inside of a JSON string, and makes one of those that overlap. The
+// caller holds mu.
+func (s *Session) merge(text string, found []match) []match {
+	// The longest first, and of two equal ones the one that came first.
+	slices.SortStableFunc(found, func(a, b match) int { return cmp.Or(a.start-b.start, b.end-a.end) })
+	out := found[:0]
+	for _, m := range found {
+		if len(out) == 0 || m.start >= out[len(out)-1].end {
+			out = append(out, m)
+		} else if last := &out[len(out)-1]; m.end > last.end {
+			last.end, last.token, last.more = m.end, "", 0
+		}
+	}
+	for i, m := range out {
+		if m.token != "" {
+			continue
+		}
+		// Its value is what the text stands for, as those of others are.
+		value := unescape(text[m.start:m.end], m.end-m.start)
+		out[i].token = s.follow(value, s.join(value), unescape(text[m.end:], maxPart))
+	}
+	return out
+}
+
+// units goes through the inside of a JSON string by characters and escapes.
+type units struct {
+	text string
+	// at and end are where the unit is in text, and strEnd is where it ends in what
+	// the string stands for.
+	at, end, strEnd int
+	// escaped is set if there is an escape in text. Only then bytes that are no
+	// UTF-8 were replaced.
+	escaped bool
+}
+
+func (u *units) next() {
+	u.at = u.end
+	if u.at >= len(u.text) {
+		return
+	}
+	r, size := utf8.DecodeRuneInString(u.text[u.at:])
+	length := size
+	if u.escaped && r == utf8.RuneError {
+		length = len("\uFFFD")
+	}
+	if r == '\\' {
+		size, length = 2, 1
+		if r, ok := hexEscape(u.text[u.at:]); ok {
+			size = 6
+			if utf16.IsSurrogate(r) {
+				// Two escapes may be one character.
+				low, _ := hexEscape(u.text[u.at+6:])
+				if r = utf16.DecodeRune(r, low); r != utf8.RuneError {
+					size = 12
+				}
+			}
+			length = utf8.RuneLen(r)
+		}
+	}
+	u.end += size
+	u.strEnd += length
+}
+
+// maxPart is more than the characters of any form's name.
+const maxPart = 24
+
+// unescape returns what the first characters of text, which is from the inside of a
+// JSON string, stand for: at most limit.
+func unescape(text string, limit int) string {
+	u := units{text: text}
+	for range limit {
+		if u.next(); u.end == len(text) {
+			break
+		}
+	}
+	out := text[:u.end]
+	if strings.IndexByte(out, '\\') >= 0 {
+		_ = json.Unmarshal([]byte(`"`+out+`"`), &out)
+	}
+	return out
+}
+
+// hexEscape returns the code of an escape such as \u0061 at the start of text.
+func hexEscape(text string) (rune, bool) {
+	if len(text) < 6 || text[:2] != `\u` {
+		return 0, false
+	}
+	r, err := strconv.ParseUint(text[2:6], 16, 16)
+	return rune(r), err == nil
 }
 
 // schema lists a JSON Schema's texts: not its property names.

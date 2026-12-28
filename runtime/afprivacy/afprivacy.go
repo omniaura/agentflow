@@ -279,12 +279,55 @@ func (s *Session) Prime(ctx context.Context, texts ...string) error {
 }
 
 // Redact returns text with its private values replaced. Every value the
-// session has seen is replaced, not only the ones detected in text.
+// session has seen is replaced, not only the ones detected in text. For text that
+// may be JSON, use RedactJSON.
 func (s *Session) Redact(ctx context.Context, text string) (string, error) {
 	if err := s.learn(ctx, text, false); err != nil {
 		return "", err
 	}
 	return s.replace(text), nil
+}
+
+// RedactJSON is Redact for text that may be JSON, such as a tool's result. In an
+// object, an array or a string it finds values however they are written, also in
+// keys, numbers and JSON in a string, and what it returns is JSON too. A number
+// that is replaced becomes a string. Strings that hold no value, and all around
+// them, keep every byte.
+//
+// Detectors read the strings, not the JSON around them, as in requests: a value that
+// is an object or a list itself isn't found.
+//
+// Any other text is redacted as it is. So is a number alone, such as a phone
+// number: put it in a list if the result has to be JSON.
+func (s *Session) RedactJSON(ctx context.Context, text string) (string, error) {
+	if err := s.learnDeep(ctx, text, 0, false); err != nil {
+		return "", err
+	}
+	inner := strings.Trim(text, " \t\r\n")
+	if embedded(inner) == nil && (inner == "" || inner[0] != '"' || !json.Valid([]byte(inner))) {
+		return s.replaceAny(text, false), nil
+	}
+	n, _ := parseJSON(inner)
+	if n.kind == '"' && n.str == n.raw[1:len(n.raw)-1] {
+		// Detectors have read it only with its quotes.
+		if err := s.learnDeep(ctx, n.str, 1, false); err != nil {
+			return "", err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var found []match
+	if known := s.known(inner); known != nil {
+		// All of it is one value.
+		found = []match{{end: len(inner), token: `"` + known.token + `"`}}
+	} else if n.kind == '"' {
+		found = s.inString(n, true, false, 0)
+	} else {
+		found = s.find(inner, false, 0)
+	}
+	out, _ := s.write(inner, found, false)
+	at := strings.Index(text, inner)
+	return text[:at] + out + text[at+len(inner):], nil
 }
 
 // learn records the private values in text. In the model's own earlier words,
@@ -477,9 +520,43 @@ func (s *Session) replace(text string) string {
 func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.write(text, s.matches(text, answer), mapped)
+}
+
+// write puts the placeholders of found, which are in order, into text. The caller
+// holds mu.
+func (s *Session) write(text string, found []match, mapped bool) (string, offsets) {
+	if len(found) == 0 {
+		return text, nil
+	}
 	var b strings.Builder
 	var off offsets
 	last := 0
+	for _, m := range found {
+		b.WriteString(text[last:m.start])
+		if mapped {
+			off.add(text[last:m.start], m.token, text[m.start:m.end])
+		}
+		b.WriteString(m.token)
+		s.stats.Replaced += 1 + m.more
+		last = m.end
+	}
+	b.WriteString(text[last:])
+	return b.String(), off
+}
+
+// match is a place in a text whose value is replaced by a placeholder, token. With
+// no token, it holds more than one value or a part of one.
+type match struct {
+	start, end int
+	token      string
+	// more is how many placeholders token has besides the first.
+	more int
+}
+
+// matches finds the values in text, in order. The caller holds mu.
+func (s *Session) matches(text string, answer bool) []match {
+	var out []match
 	// What follows a placeholder is not part of its word.
 	after := 0
 	for i := 0; i < len(text); {
@@ -496,29 +573,27 @@ func (s *Session) replaceIn(text string, mapped, answer bool) (string, offsets) 
 			continue
 		}
 		n, token = s.overlap(text, i, n, token)
-		if p, _ := partAt(text, i+n); p != "" {
-			// "Ana Ruiz_first.pdf" is not about Ana's first name.
-			token = s.alias(text[i:i+n], token)
-		} else if form := token[strings.LastIndexByte(token, '_'):]; !digit(form[1]) {
-			// Nor is a 4 after a last name about the last 4 digits.
-			if p, _ := partAt(form+text[i+n:min(len(text), i+n+len("dashed"))], 0); p != form {
-				token = s.alias(text[i:i+n], token)
-			}
-		}
-		b.WriteString(text[last:i])
-		if mapped {
-			off.add(text[last:i], token, text[i:i+n])
-		}
-		b.WriteString(token)
-		s.stats.Replaced++
+		token = s.follow(text[i:i+n], token, text[i+n:])
+		out = append(out, match{start: i, end: i + n, token: token})
 		i += n
-		last = i
 	}
-	if last == 0 {
-		return text, nil
+	return out
+}
+
+// follow returns token, the placeholder of value, or another one if rest, which
+// comes after it, would make it one of its forms. The caller holds mu.
+func (s *Session) follow(value, token, rest string) string {
+	// "Ana Ruiz_first.pdf" is not about Ana's first name.
+	if p, _ := partAt(rest, 0); p != "" {
+		return s.alias(value, token)
 	}
-	b.WriteString(text[last:])
-	return b.String(), off
+	// Nor is a 4 after a last name about the last 4 digits.
+	if form := token[strings.LastIndexByte(token, '_'):]; !digit(form[1]) {
+		if p, _ := partAt(form+rest[:min(len(rest), len("dashed"))], 0); p != form {
+			return s.alias(value, token)
+		}
+	}
+	return token
 }
 
 // maxOverlap is the longest part that two values are expected to share.
@@ -538,24 +613,27 @@ func (s *Session) overlap(text string, i, n int, token string) (int, string) {
 	if end == i+n {
 		return n, token
 	}
-	all := text[i:end]
-	if known := s.index.all[all]; known != nil {
+	return end - i, s.join(text[i:end])
+}
+
+// join returns a placeholder for text that holds more than one value. The caller
+// holds mu.
+func (s *Session) join(all string) string {
+	if known := s.known(all); known != nil {
 		known.inWord = true
-		return end - i, known.token
+		return known.token
 	}
-	if known := s.joined[all]; known != nil {
-		return end - i, known.token
-	}
-	// A full session still has room here: learn stops the next request, and until
-	// then nothing may get lost.
+	// It is no phone number or name, whose other forms would count too. It isn't
+	// in the index: its parts are always found first. A full session still has
+	// room for it: learn stops the next request, and until then nothing may get
+	// lost.
+	e := entry{value: all, kind: Private}
+	token := s.token(e)
 	if len(s.byToken) < 2*maxValues {
-		// It isn't in the index: its parts are always found first.
-		e := entry{value: all, kind: Private}
-		token = s.token(e)
 		s.byToken[strings.ToLower(token)] = e
 		s.joined[all] = &indexed{all, token, Private, true}
 	}
-	return end - i, token
+	return token
 }
 
 // known returns what is known about a value that is hidden, or nil. The caller
@@ -592,7 +670,13 @@ func (s *Session) alias(value, token string) string {
 	if a := s.aliases[token]; a != "" {
 		return a
 	}
-	e := entry{value: value, kind: literal, alias: s.known(value).kind}
+	if s.byToken[strings.ToLower(token)].alias != "" {
+		return token
+	}
+	e := entry{value: value, kind: literal, alias: Private}
+	if known := s.known(value); known != nil {
+		e.alias = known.kind
+	}
 	a := s.token(e)
 	s.byToken[strings.ToLower(a)], s.aliases[token] = e, a
 	return a
