@@ -529,7 +529,8 @@ func (s *Session) overlap(text string, i, n int, token string) (int, string) {
 	}
 	all := text[i:end]
 	if s.index.all[all] == nil && len(s.byToken) < maxValues {
-		s.add(entry{value: all, kind: s.index.all[first].kind}, "", true)
+		// It is no phone number or name, whose other forms would count too.
+		s.add(entry{value: all, kind: Private}, "", true)
 	}
 	if known := s.index.all[all]; known != nil {
 		token = known.token
