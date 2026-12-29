@@ -55,7 +55,7 @@ func (r Recording) GoString() string { return r.String() }
 // Formats are the recordings Transcribe takes. The list is the caller's own copy.
 func Formats() []string { return slices.Clone(formats) }
 
-var formats = []string{"ogg", "wav", "mp3", "m4a", "flac", "aac"}
+var formats = []string{"ogg", "wav", "mp3", "m4a", "flac", "aac", "webm"}
 
 // Route is one model at one provider. Naming one provider for each attempt tells who
 // answered also where a reply doesn't say it.

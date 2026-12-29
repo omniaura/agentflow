@@ -203,7 +203,7 @@ func TestRefusedBeforeAnythingIsSent(t *testing.T) {
 }
 
 func TestEveryKnownFormatIsTaken(t *testing.T) {
-	for _, format := range []string{"ogg", "wav", "mp3", "m4a", "flac", "aac"} {
+	for _, format := range []string{"ogg", "wav", "mp3", "m4a", "flac", "aac", "webm"} {
 		rec := recording()
 		rec.Format = format
 		f := &fake{answers: []answer{{reply: Reply{Text: "Hello.", USD: usd(0)}}}}
