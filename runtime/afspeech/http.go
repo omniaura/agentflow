@@ -23,13 +23,15 @@ type HTTP struct {
 	// URL is the full address.
 	URL string
 	// Client sends the requests and adds the credentials. Nil is http.DefaultClient.
+	// Its CheckRedirect isn't used: a redirect is never followed, because it would send
+	// the recording to an address nobody named.
 	Client *http.Client
 	// Fields are added to the body for a route. This is where the route's provider is
 	// named in the way the service expects. They can't replace the recording.
 	Fields func(Route) map[string]any
 }
 
-// StatusError is an answer other than 200. What the service wrote is left out,
+// StatusError is an answer other than 200, a redirect included. What the service wrote is left out,
 // because it may repeat the recording or its text.
 type StatusError struct{ Status int }
 
@@ -45,17 +47,17 @@ func (e *transportError) Unwrap() error { return e.cause }
 var errReply = errors.New("afspeech: unreadable reply")
 
 // Transcribe implements Transcriber.
-func (h *HTTP) Transcribe(ctx context.Context, rec Recording, route Route, language string) (Reply, error) {
+func (h *HTTP) Transcribe(ctx context.Context, a Attempt) (Reply, error) {
 	body := map[string]any{}
 	if h.Fields != nil {
-		maps.Copy(body, h.Fields(route))
+		maps.Copy(body, h.Fields(a.Route))
 	}
-	body["model"] = route.Model
-	body["input_audio"] = map[string]string{"data": base64.StdEncoding.EncodeToString(rec.Data), "format": rec.Format}
+	body["model"] = a.Route.Model
+	body["input_audio"] = map[string]string{"data": base64.StdEncoding.EncodeToString(a.Recording.Data), "format": a.Recording.Format}
 	body["response_format"] = "verbose_json"
 	delete(body, "language")
-	if language != "" {
-		body["language"] = code(language)
+	if a.Language != "" {
+		body["language"] = a.Language
 	}
 	free := 0.0
 	raw, err := json.Marshal(body)
@@ -67,18 +69,20 @@ func (h *HTTP) Transcribe(ctx context.Context, rec Recording, route Route, langu
 		return Reply{USD: &free}, errors.New("afspeech: unusable address")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	client := h.Client
-	if client == nil {
-		client = http.DefaultClient
+	client := http.Client{}
+	if h.Client != nil {
+		client = *h.Client
 	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	rsp, err := client.Do(req)
 	if err != nil {
 		return Reply{}, &transportError{err}
 	}
 	defer rsp.Body.Close()
 	if rsp.StatusCode != http.StatusOK {
-		// A refusal costs nothing. Behind a server's error the work may have been done.
-		if rsp.StatusCode < http.StatusInternalServerError {
+		// Only a clear refusal costs nothing. Behind anything else, such as a server's
+		// error or a time limit on its side, the work may have been done.
+		if rsp.StatusCode >= 400 && rsp.StatusCode < 500 && rsp.StatusCode != http.StatusRequestTimeout {
 			return Reply{USD: &free}, &StatusError{Status: rsp.StatusCode}
 		}
 		return Reply{}, &StatusError{Status: rsp.StatusCode}
@@ -97,7 +101,10 @@ func (h *HTTP) Transcribe(ctx context.Context, rec Recording, route Route, langu
 			Cost *float64 `json:"cost"`
 		} `json:"usage"`
 	}
-	if len(raw) > maxReplyBytes || json.Unmarshal(raw, &got) != nil || got.Text == nil {
+	if len(raw) > maxReplyBytes || json.Unmarshal(raw, &got) != nil {
+		return Reply{}, errReply // a price in a broken reply counts for nothing
+	}
+	if got.Text == nil {
 		return Reply{USD: got.Usage.Cost}, errReply
 	}
 	reply := Reply{Text: *got.Text, Language: isoCode(got.Language), USD: got.Usage.Cost}
@@ -130,7 +137,7 @@ func isoCode(language string) string {
 	if iso, ok := languageNames[c]; ok {
 		return iso
 	}
-	if len(c) == 2 {
+	if twoLetters(c) {
 		return c
 	}
 	return ""

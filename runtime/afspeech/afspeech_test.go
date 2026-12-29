@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -38,8 +39,8 @@ type fake struct {
 	calls   []call
 }
 
-func (f *fake) Transcribe(ctx context.Context, _ Recording, route Route, language string) (Reply, error) {
-	f.calls = append(f.calls, call{route, language})
+func (f *fake) Transcribe(ctx context.Context, attempt Attempt) (Reply, error) {
+	f.calls = append(f.calls, call{attempt.Route, attempt.Language})
 	a := f.answers[len(f.calls)-1]
 	if a.takes > 0 {
 		select {
@@ -118,6 +119,20 @@ func TestTranscribe(t *testing.T) {
 			languages: []string{"de"},
 			want:      Result{Outcome: Heard, Text: "Good morning.", Language: "en", Route: first, Cost: Cost{0.25, false}, Attempts: 2},
 			calls:     []call{{first, ""}, {first, "de"}},
+		},
+		{
+			name:      "the likeliest language isn't usable: the next one that is",
+			answers:   []answer{{reply: Reply{Text: "Good morning.", Language: "en", USD: usd(0.25)}}, {reply: Reply{Text: "Bom dia.", USD: usd(0.25)}}},
+			languages: []string{"", " ", "german", "d1", "PT_br"},
+			want:      Result{Outcome: Heard, Text: "Bom dia.", Language: "pt", Route: first, Cost: Cost{0.5, true}, Attempts: 2},
+			calls:     []call{{first, ""}, {first, "pt"}},
+		},
+		{
+			name:      "no usable language: any is accepted",
+			answers:   []answer{{reply: Reply{Text: "Good morning.", Language: "en", USD: usd(0.25)}}},
+			languages: []string{"", "german"},
+			want:      Result{Outcome: Heard, Text: "Good morning.", Language: "en", Route: first, Cost: Cost{0.25, true}, Attempts: 1},
+			calls:     []call{{first, ""}},
 		},
 		{
 			name:      "no language reported",
@@ -342,6 +357,43 @@ func TestLateSpeechCheckIsNoAnswer(t *testing.T) {
 				t.Errorf("says %v: %v, %#v, %d calls", speech, err, res, len(f.calls))
 			}
 		})
+	}
+}
+
+// ignoring answers late and doesn't look at its context.
+type ignoring struct{ calls int }
+
+func (i *ignoring) Transcribe(context.Context, Attempt) (Reply, error) {
+	i.calls++
+	time.Sleep(time.Hour)
+	return Reply{Text: "Good morning.", Language: "en", USD: usd(0.25)}, nil
+}
+
+func TestNoSecondRequestForTheLanguageWithoutTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		i := &ignoring{}
+		res, err := New(i, Options{}).Transcribe(t.Context(), Request{Recording: recording(), Routes: []Route{first}, Languages: []string{"de"}})
+		if err != nil || i.calls != 1 || res.Attempts != 1 || res.Text != "Good morning." {
+			t.Errorf("%d calls, %#v, %v", i.calls, res, err)
+		}
+	})
+}
+
+// A price that can't be one must not lower or spoil the sum.
+func TestImpossibleCosts(t *testing.T) {
+	for _, bad := range []float64{-1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		f := &fake{answers: []answer{{reply: Reply{USD: &bad}, err: errors.New("broken")}, {reply: Reply{Text: "Hello.", USD: usd(0.25)}}}}
+		res, err := New(f, Options{}).Transcribe(t.Context(), Request{Recording: recording(), Routes: []Route{first, second}})
+		if err != nil || res.Cost != (Cost{0.25, false}) {
+			t.Errorf("%v: %+v, %v", bad, res.Cost, err)
+		}
+	}
+}
+
+func TestFormatsIsACopy(t *testing.T) {
+	Formats()[0] = "exe"
+	if Formats()[0] != "ogg" {
+		t.Error("the list can be changed from outside")
 	}
 }
 

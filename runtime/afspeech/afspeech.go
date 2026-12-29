@@ -27,6 +27,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -37,7 +38,7 @@ import (
 type Recording struct {
 	// Data is only read, never changed or kept.
 	Data []byte
-	// Format is one of Formats.
+	// Format is one of Formats().
 	Format string
 	// Duration is the length of the recording, 0 when unknown.
 	Duration time.Duration
@@ -51,8 +52,10 @@ func (r Recording) String() string {
 // GoString leaves the sound out.
 func (r Recording) GoString() string { return r.String() }
 
-// Formats are the recordings Transcribe takes.
-var Formats = []string{"ogg", "wav", "mp3", "m4a", "flac", "aac"}
+// Formats are the recordings Transcribe takes. The list is the caller's own copy.
+func Formats() []string { return slices.Clone(formats) }
+
+var formats = []string{"ogg", "wav", "mp3", "m4a", "flac", "aac"}
 
 // Route is one model at one provider. Naming one provider for each attempt tells who
 // answered also where a reply doesn't say it.
@@ -67,7 +70,8 @@ type Request struct {
 	// Routes are tried in this order. Without any the request is refused.
 	Routes []Route
 	// Languages are the ISO 639-1 codes the speaker is expected to use, likeliest
-	// first. With none, whatever language a provider reports is accepted.
+	// first. A region such as in "pt-BR" is left out, and what isn't a language code is
+	// skipped. With none, whatever language a provider reports is accepted.
 	Languages []string
 }
 
@@ -130,15 +134,23 @@ func (r Reply) String() string { return fmt.Sprintf("reply (%d characters)", len
 // GoString leaves the text out.
 func (r Reply) GoString() string { return r.String() }
 
-// Transcriber sends one recording to one route, once. language is empty unless the
-// text is to be written in that language.
+// Attempt is one request to one route.
+type Attempt struct {
+	Recording Recording
+	Route     Route
+	// Language is an ISO 639-1 code when the text is to be written in that language,
+	// and empty otherwise.
+	Language string
+}
+
+// Transcriber makes one attempt, with one request.
 //
 // Its errors reach the caller of Transcribe through errors.Is and errors.As. Their
 // messages must not contain the recording, the text or what a provider answered. An
 // attempt that failed may still have cost something: return the Reply with USD set,
 // to 0 when it certainly cost nothing.
 type Transcriber interface {
-	Transcribe(ctx context.Context, rec Recording, route Route, language string) (Reply, error)
+	Transcribe(ctx context.Context, a Attempt) (Reply, error)
 }
 
 // Limits bound a recording and the time it may take.
@@ -192,7 +204,7 @@ type Options struct {
 var (
 	// ErrNoRoutes means the request names no route, or one without a model or provider.
 	ErrNoRoutes = errors.New("afspeech: no usable route named")
-	// ErrFormat means the recording's format isn't one of Formats.
+	// ErrFormat means the recording's format isn't one of Formats().
 	ErrFormat = errors.New("afspeech: recording format not supported")
 	// ErrTooLarge means the recording is empty or larger than Limits.MaxBytes.
 	ErrTooLarge = errors.New("afspeech: recording is empty or too large")
@@ -248,7 +260,7 @@ func New(t Transcriber, o Options) *Client {
 // The first request names no language, because models make up whole sentences for
 // silence when they are told one. When the provider reports a language that isn't
 // expected, the same route is asked once more for the likeliest one. If that fails,
-// the first text stays.
+// or there is no time left for it, the first text stays.
 //
 // When ctx ends, its error is returned as it is.
 func (c *Client) Transcribe(ctx context.Context, req Request) (Result, error) {
@@ -258,7 +270,7 @@ func (c *Client) Transcribe(ctx context.Context, req Request) (Result, error) {
 	}) {
 		return res, ErrNoRoutes
 	}
-	if !slices.Contains(Formats, req.Recording.Format) {
+	if !slices.Contains(formats, req.Recording.Format) {
 		return res, ErrFormat
 	}
 	limits := c.options.Limits
@@ -287,9 +299,10 @@ func (c *Client) Transcribe(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 
+	languages := codes(req.Languages)
 	var causes []error
 	for _, route := range req.Routes {
-		reply, err := c.ask(all, attempt, req.Recording, route, "", &res)
+		reply, err := c.ask(all, attempt, Attempt{Recording: req.Recording, Route: route}, &res)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return res, ctxErr
 		}
@@ -305,8 +318,8 @@ func (c *Client) Transcribe(ctx context.Context, req Request) (Result, error) {
 			res.Outcome = NothingHeard
 			return res, nil
 		}
-		if unexpected(reply.Language, req.Languages) {
-			again, err := c.ask(all, attempt, req.Recording, route, req.Languages[0], &res)
+		if unexpected(reply.Language, languages) && all.Err() == nil {
+			again, err := c.ask(all, attempt, Attempt{Recording: req.Recording, Route: route, Language: languages[0]}, &res)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				res.Route = Route{}
 				return res, ctxErr
@@ -314,7 +327,7 @@ func (c *Client) Transcribe(ctx context.Context, req Request) (Result, error) {
 			if err == nil && !c.nothing(again) {
 				reply = again
 				if reply.Language == "" {
-					reply.Language = code(req.Languages[0])
+					reply.Language = languages[0]
 				}
 			}
 		}
@@ -325,13 +338,13 @@ func (c *Client) Transcribe(ctx context.Context, req Request) (Result, error) {
 }
 
 // ask makes one attempt and adds its cost.
-func (c *Client) ask(ctx context.Context, limit time.Duration, rec Recording, route Route, language string, res *Result) (Reply, []error) {
+func (c *Client) ask(ctx context.Context, limit time.Duration, a Attempt, res *Result) (Reply, []error) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	res.Attempts++
-	reply, err := c.transcriber.Transcribe(ctx, rec, route, language)
-	if reply.USD != nil {
-		res.Cost.USD += *reply.USD
+	reply, err := c.transcriber.Transcribe(ctx, a)
+	if usd := reply.USD; usd != nil && *usd >= 0 && !math.IsInf(*usd, 0) { // NaN isn't >= 0
+		res.Cost.USD += *usd
 	} else {
 		res.Cost.Complete = false
 	}
@@ -357,8 +370,21 @@ func (c *Client) nothing(r Reply) bool {
 }
 
 func unexpected(reported string, expected []string) bool {
-	return reported != "" && len(expected) > 0 &&
-		!slices.ContainsFunc(expected, func(l string) bool { return code(l) == code(reported) })
+	return reported != "" && len(expected) > 0 && !slices.Contains(expected, code(reported))
+}
+
+// codes are the usable ones of languages, without regions.
+func codes(languages []string) (usable []string) {
+	for _, l := range languages {
+		if c := code(l); twoLetters(c) {
+			usable = append(usable, c)
+		}
+	}
+	return usable
+}
+
+func twoLetters(s string) bool {
+	return len(s) == 2 && s[0] >= 'a' && s[0] <= 'z' && s[1] >= 'a' && s[1] <= 'z'
 }
 
 // code is the language of a tag such as "pt-BR".

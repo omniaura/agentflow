@@ -43,12 +43,12 @@ func serve(t *testing.T, status int, reply string) (*HTTP, *sent) {
 
 func TestHTTPRequest(t *testing.T) {
 	h, got := serve(t, http.StatusOK, `{"text":"Hallo."}`)
-	for _, language := range []string{"", "de-AT"} {
-		if _, err := h.Transcribe(t.Context(), recording(), first, language); err != nil {
+	for _, language := range []string{"", "de"} {
+		if _, err := h.Transcribe(t.Context(), Attempt{recording(), first, language}); err != nil {
 			t.Fatal(err)
 		}
 		if got.Model != "vendor/a" || string(got.Input.Data) != secretSound || got.Input.Format != "ogg" || got.Format != "verbose_json" ||
-			got.Language != code(language) || len(got.Provider.Only) != 1 || got.Provider.Only[0] != "one" {
+			got.Language != language || len(got.Provider.Only) != 1 || got.Provider.Only[0] != "one" {
 			t.Errorf("language %q: sent %+v", language, got)
 		}
 	}
@@ -64,11 +64,12 @@ func TestHTTPReply(t *testing.T) {
 		{"text and cost", `{"text":"","usage":{"cost":0}}`, "", "", usd(0), nil},
 		{"text only", `{"text":"Hi","language":"en-US"}`, "Hi", "en", nil, nil},
 		{"a three-letter code", `{"text":"Hi","language":"eng"}`, "Hi", "en", nil, nil},
+		{"signs are no language", `{"text":"Hi","language":"??"}`, "Hi", "", nil, nil},
 		{"an unknown three-letter code", `{"text":"Hi","language":"xyz"}`, "Hi", "", nil, nil},
 		{"an unknown language name is not an unexpected language", `{"text":"Hi","language":"norwegian nynorsk"}`, "Hi", "", nil, nil},
 	} {
 		h, _ := serve(t, http.StatusOK, tc.reply)
-		got, err := h.Transcribe(t.Context(), recording(), first, "")
+		got, err := h.Transcribe(t.Context(), Attempt{Recording: recording(), Route: first})
 		if err != nil || got.Text != tc.text || got.Language != tc.language || !same(got.USD, tc.usd) || !same(got.Confidence, tc.confidence) {
 			t.Errorf("%s: text %q, language %q, usd %v, confidence %v, error %v", tc.name, got.Text, got.Language, got.USD, got.Confidence, err)
 		}
@@ -85,12 +86,16 @@ func TestHTTPFailuresShowNoContent(t *testing.T) {
 	}{
 		{"refused", secretText, http.StatusForbidden, usd(0)},
 		{"broken server", secretText, http.StatusBadGateway, nil},
+		{"time limit of the service", secretText, http.StatusRequestTimeout, nil},
+		{"accepted for later", `{"text":"` + secretText + `","usage":{"cost":0.25}}`, http.StatusAccepted, nil},
+		{"no content", "", http.StatusNoContent, nil},
+		{"a price in a broken reply", `{"usage":{"cost":0.25},"text":{"said":"` + secretText + `"}}`, http.StatusOK, nil},
 		{"no JSON", secretText, http.StatusOK, nil},
 		{"no text", `{"error":"` + secretText + `","usage":{"cost":0.25}}`, http.StatusOK, usd(0.25)},
 		{"too long", `{"text":"` + secretText + strings.Repeat("a", maxReplyBytes) + `"}`, http.StatusOK, nil},
 	} {
 		h, _ := serve(t, tc.status, tc.reply)
-		got, err := h.Transcribe(t.Context(), recording(), first, "")
+		got, err := h.Transcribe(t.Context(), Attempt{Recording: recording(), Route: first})
 		if err == nil || strings.Contains(err.Error(), "4711") || strings.Contains(err.Error(), secretSound) || got.Text != "" || !same(got.USD, tc.usd) {
 			t.Errorf("%s: error %v, usd %v", tc.name, err, got.USD)
 		}
@@ -98,6 +103,31 @@ func TestHTTPFailuresShowNoContent(t *testing.T) {
 		if tc.status != http.StatusOK && (!errors.As(err, &status) || status.Status != tc.status) {
 			t.Errorf("%s: %v has no status", tc.name, err)
 		}
+	}
+}
+
+// A redirect would hand the recording to whoever it names.
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		reached := 0
+		other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached++ }))
+		named := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL, status)
+		}))
+		follow := func(*http.Request, []*http.Request) error { return nil }
+		for name, client := range map[string]*http.Client{"no client": nil, "a client that follows": {CheckRedirect: follow}} {
+			h := &HTTP{URL: named.URL, Client: client}
+			got, err := h.Transcribe(t.Context(), Attempt{Recording: recording(), Route: first})
+			var answer *StatusError
+			if reached != 0 || !errors.As(err, &answer) || answer.Status != status || got.USD != nil {
+				t.Errorf("%d, %s: other server reached %d times, error %v, usd %v", status, name, reached, err, got.USD)
+			}
+			if client != nil && client.CheckRedirect == nil {
+				t.Error("the caller's client was changed")
+			}
+		}
+		other.Close()
+		named.Close()
 	}
 }
 
@@ -118,7 +148,7 @@ func TestTransportErrorsShowNoContent(t *testing.T) {
 	quoting := errors.New("malformed header: " + secretText)
 	for name, rt := range map[string]http.RoundTripper{"request": refusing{quoting}, "body": answering{brokenBody{quoting}}} {
 		h := &HTTP{URL: "https://speech.invalid/audio/transcriptions", Client: &http.Client{Transport: rt}}
-		_, err := h.Transcribe(t.Context(), recording(), first, "")
+		_, err := h.Transcribe(t.Context(), Attempt{Recording: recording(), Route: first})
 		if !errors.Is(err, quoting) || strings.Contains(err.Error(), secretText) {
 			t.Errorf("%s: %v", name, err)
 		}
