@@ -277,7 +277,8 @@ func (c *Client) Transcribe(ctx context.Context, req Request) (Result, error) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return res, ctxErr
 		}
-		if err != nil {
+		if err != nil || all.Err() != nil {
+			// An answer after the time limit may be one that the limit cut short.
 			return res, &failure{kind: ErrSpeechCheck, causes: withTimeout(all, err)}
 		}
 		if !speech {
@@ -340,12 +341,15 @@ func (c *Client) ask(ctx context.Context, limit time.Duration, rec Recording, ro
 	return reply, nil
 }
 
-// withTimeout adds ErrTimeout to err when ctx ran into a limit.
-func withTimeout(ctx context.Context, err error) []error {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return []error{err, ErrTimeout}
+// withTimeout is err, if there is one, and ErrTimeout when ctx ran into a limit.
+func withTimeout(ctx context.Context, err error) (causes []error) {
+	if err != nil {
+		causes = append(causes, err)
 	}
-	return []error{err}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		causes = append(causes, ErrTimeout)
+	}
+	return causes
 }
 
 func (c *Client) nothing(r Reply) bool {

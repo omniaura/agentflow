@@ -63,6 +63,8 @@ func TestHTTPReply(t *testing.T) {
 		{"all of it", `{"text":" Hallo.","language":"German","segments":[{"avg_logprob":-0.1},{"avg_logprob":-0.7},{}],"usage":{"cost":0.25}}`, " Hallo.", "de", usd(0.25), usd(-0.7)},
 		{"text and cost", `{"text":"","usage":{"cost":0}}`, "", "", usd(0), nil},
 		{"text only", `{"text":"Hi","language":"en-US"}`, "Hi", "en", nil, nil},
+		{"a three-letter code", `{"text":"Hi","language":"eng"}`, "Hi", "en", nil, nil},
+		{"an unknown three-letter code", `{"text":"Hi","language":"xyz"}`, "Hi", "", nil, nil},
 		{"an unknown language name is not an unexpected language", `{"text":"Hi","language":"norwegian nynorsk"}`, "Hi", "", nil, nil},
 	} {
 		h, _ := serve(t, http.StatusOK, tc.reply)
@@ -95,6 +97,30 @@ func TestHTTPFailuresShowNoContent(t *testing.T) {
 		var status *StatusError
 		if tc.status != http.StatusOK && (!errors.As(err, &status) || status.Status != tc.status) {
 			t.Errorf("%s: %v has no status", tc.name, err)
+		}
+	}
+}
+
+// brokenBody fails while it is read.
+type brokenBody struct{ err error }
+
+func (b brokenBody) Read([]byte) (int, error) { return 0, b.err }
+func (b brokenBody) Close() error             { return nil }
+
+type answering struct{ body io.ReadCloser }
+
+func (a answering) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: a.body}, nil
+}
+
+// A broken connection may quote what the service sent.
+func TestTransportErrorsShowNoContent(t *testing.T) {
+	quoting := errors.New("malformed header: " + secretText)
+	for name, rt := range map[string]http.RoundTripper{"request": refusing{quoting}, "body": answering{brokenBody{quoting}}} {
+		h := &HTTP{URL: "https://speech.invalid/audio/transcriptions", Client: &http.Client{Transport: rt}}
+		_, err := h.Transcribe(t.Context(), recording(), first, "")
+		if !errors.Is(err, quoting) || strings.Contains(err.Error(), secretText) {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

@@ -36,6 +36,13 @@ type StatusError struct{ Status int }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("afspeech: status %d", e.Status) }
 
+// transportError keeps its cause for errors.Is and errors.As. The cause may quote what
+// the service sent, such as a broken header, so its words stay out of the message.
+type transportError struct{ cause error }
+
+func (e *transportError) Error() string { return "afspeech: request failed" }
+func (e *transportError) Unwrap() error { return e.cause }
+
 var errReply = errors.New("afspeech: unreadable reply")
 
 // Transcribe implements Transcriber.
@@ -67,7 +74,7 @@ func (h *HTTP) Transcribe(ctx context.Context, rec Recording, route Route, langu
 	}
 	rsp, err := client.Do(req)
 	if err != nil {
-		return Reply{}, err
+		return Reply{}, &transportError{err}
 	}
 	defer rsp.Body.Close()
 	if rsp.StatusCode != http.StatusOK {
@@ -79,7 +86,7 @@ func (h *HTTP) Transcribe(ctx context.Context, rec Recording, route Route, langu
 	}
 	raw, err = io.ReadAll(io.LimitReader(rsp.Body, maxReplyBytes+1))
 	if err != nil {
-		return Reply{}, err
+		return Reply{}, &transportError{err}
 	}
 	var got struct {
 		Text     *string `json:"text"`
@@ -103,23 +110,28 @@ func (h *HTTP) Transcribe(ctx context.Context, rec Recording, route Route, langu
 	return reply, nil
 }
 
-// languageNames are the names some services report instead of codes.
+// languageNames are the names and three-letter codes some services report.
 var languageNames = map[string]string{
 	"arabic": "ar", "chinese": "zh", "czech": "cs", "danish": "da", "dutch": "nl", "english": "en", "finnish": "fi",
 	"french": "fr", "german": "de", "greek": "el", "hebrew": "he", "hindi": "hi", "hungarian": "hu", "indonesian": "id",
 	"italian": "it", "japanese": "ja", "korean": "ko", "norwegian": "no", "polish": "pl", "portuguese": "pt",
 	"romanian": "ro", "russian": "ru", "spanish": "es", "swedish": "sv", "thai": "th", "turkish": "tr",
 	"ukrainian": "uk", "vietnamese": "vi",
+	"ara": "ar", "chi": "zh", "zho": "zh", "cze": "cs", "ces": "cs", "dan": "da", "dut": "nl", "nld": "nl", "eng": "en",
+	"fin": "fi", "fre": "fr", "fra": "fr", "ger": "de", "deu": "de", "gre": "el", "ell": "el", "heb": "he", "hin": "hi",
+	"hun": "hu", "ind": "id", "ita": "it", "jpn": "ja", "kor": "ko", "nor": "no", "pol": "pl", "por": "pt", "rum": "ro",
+	"ron": "ro", "rus": "ru", "spa": "es", "swe": "sv", "tha": "th", "tur": "tr", "ukr": "uk", "vie": "vi",
 }
 
-// isoCode is a two- or three-letter code as it is, a known name as its code, and
-// empty for anything else: an unknown name must not look like an unexpected language.
+// isoCode is a two-letter code as it is, a known name or three-letter code as its
+// two-letter one, and empty for anything else: an unknown name must not look like an
+// unexpected language.
 func isoCode(language string) string {
-	language = strings.ToLower(strings.TrimSpace(language))
-	if iso, ok := languageNames[language]; ok {
+	c := code(language)
+	if iso, ok := languageNames[c]; ok {
 		return iso
 	}
-	if c := code(language); len(c) == 2 || len(c) == 3 {
+	if len(c) == 2 {
 		return c
 	}
 	return ""

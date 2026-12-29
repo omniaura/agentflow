@@ -328,6 +328,23 @@ func TestLimitsLeftOutHaveTime(t *testing.T) {
 	}
 }
 
+// A speech check that ignores its deadline and then says "no speech" was cut short.
+func TestLateSpeechCheckIsNoAnswer(t *testing.T) {
+	for _, speech := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			f := &fake{}
+			o := Options{HasSpeech: func(context.Context, Recording) (bool, error) {
+				time.Sleep(time.Hour)
+				return speech, nil
+			}}
+			res, err := New(f, o).Transcribe(t.Context(), Request{Recording: recording(), Routes: []Route{first}})
+			if !errors.Is(err, ErrSpeechCheck) || !errors.Is(err, ErrTimeout) || res.Outcome != "" || len(f.calls) != 0 {
+				t.Errorf("says %v: %v, %#v, %d calls", speech, err, res, len(f.calls))
+			}
+		})
+	}
+}
+
 func TestCallerStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
