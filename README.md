@@ -1259,6 +1259,30 @@ agent := &SupportAgent{Model: model, Tools: impl}
 
 A call that already streamed text is never retried or sent to another model, so a client never sees an answer start twice. The SDKs also retry on their own; pass `option.WithMaxRetries(0)` when `Retry` should own the policy.
 
+### Recordings to text
+
+`runtime/afspeech` turns a finished recording into text. You name the routes, each a model at one provider, and their order:
+
+```go
+client := afspeech.New(&afspeech.HTTP{URL: url, Client: authorized, Fields: fields}, afspeech.Options{
+	HasSpeech: hasSpeech,              // looks at the sound before anything is sent
+	Invented:  afspeech.InventedThanks, // "Thank you." that Whisper models write for silence
+})
+res, err := client.Transcribe(ctx, afspeech.Request{
+	Recording: afspeech.Recording{Data: data, Format: "ogg", Duration: length},
+	Routes:    []afspeech.Route{{Model: "vendor/large", Provider: "first"}, {Model: "vendor/small", Provider: "second"}},
+	Languages: []string{"de", "en"},
+})
+```
+
+- **Nothing heard** is an outcome of its own (`afspeech.NothingHeard`), so made-up text for silence or music isn't passed on. When `HasSpeech` fails, nothing is sent and you get `ErrSpeechCheck`.
+- **Language:** the first request never names one, because models make up sentences for silence when they are told a language. If the provider reports one that isn't in `Languages`, the same route is asked once more for the first of them.
+- **Cost** adds up every attempt, also failed ones, and comes with an error too. `Cost.Complete` is false when an attempt may have cost something nobody reported.
+- **Limits:** one attempt may take longer for a longer recording, and all attempts share one limit. An earlier deadline of `ctx` always wins.
+- **Privacy:** the package logs and stores nothing. Its messages contain neither sound nor text, and `errors.Is` and `errors.As` still reach what your `Transcriber` returned. Don't log those causes unless you know what they say.
+
+`HTTP` speaks the common JSON form of `/audio/transcriptions`; implement `Transcriber` for anything else. `TranscriptNote` tells the model that reads the text what it is reading.
+
 ### Private values
 
 `runtime/afprivacy` lowers what a model provider sees. It replaces emails, phone numbers, cards, keys and other private values with placeholders before a request leaves. Answers keep the placeholders, and a separate list says what they stand for. Tools get the real values where you say so:
