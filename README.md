@@ -1424,6 +1424,19 @@ if ok {
 
 A lone message after a quiet channel waits a random delay between `LoneDelayMin` and `LoneDelayMax`. A burst waits until the channel pauses for `Debounce`; debouncing never postpones it past `MaxWait` from its first message, though the rate limits below can. One turn gets at most `MaxBatch` messages, the newest; `Batch.Dropped` counts the rest. A newer message a person wrote from the watched account (`Self`) marks everything before it handled, while the agent's own posts (`Echo`) are skipped without clearing what it has not seen. Primed history stays handled by time, even after the ID cache evicts it. Turns are spaced by `MinInterval` and capped at `MaxPerHour`. `State` is JSON, so a host can store it per channel and resume after a restart. The package does no I/O.
 
+### Embeddings
+
+`runtime/afembed` turns texts into vectors for search. Most embedding models want a question written differently from a stored text, and vectors from two models, or from one model cut to two lengths, can't be compared, although nothing fails when they are:
+
+```go
+e := &afembed.OpenAI{BaseURL: "http://localhost:8080/v1", Spec: afembed.EmbeddingGemma2(768)}
+stored, err := e.Embed(ctx, afembed.Document, texts)
+question, err := e.Embed(ctx, afembed.Query, []string{"Where do I live?"})
+space := e.Model().Space() // "embeddinggemma-2/768": store it with each vector, compare only within it
+```
+
+`OpenAI` works with any OpenAI-compatible `/embeddings` route, such as llama.cpp, vLLM and most hosts. `Google` calls Gemini's `embedContent`. For another model, fill in `afembed.Model` with the prompts from its model card. Every answer is checked before you get it: one vector per text, in order, long enough, and neither zero nor NaN. The vectors are cut to `Dims` and have length 1. Errors never contain your texts. The package doesn't retry; `StatusError` says whether trying again makes sense and how long the server asked you to wait.
+
 ### Difficulty-based cache-aware model routing
 
 `runtime/afrouter.DifficultyRouter` maps a single ordered difficulty level onto concrete `(model, reasoning_effort)` pairs while keeping the model sticky across a hot provider prompt cache:
@@ -1663,7 +1676,7 @@ Code generated for `.tool`, `.route` and `.agent` imports small runtime packages
     go tool af eject          # or: af eject aftool
     go tool af gen prompts ./...
 
-The adapters `afanthropic` and `afopenai`, and `afmodel` and `afprivacy`, are ejected only when named: `af eject afanthropic afmodel`. Ejected, they are your LLM gateway, and you can add routing, logging or your own retry rules to them. Ejected packages import each other's copies. If you eject a package after something that imports it, `af eject` updates the earlier copy and keeps your edits.
+The adapters `afanthropic` and `afopenai`, and `afembed`, `afmodel` and `afprivacy`, are ejected only when named: `af eject afanthropic afmodel`. Ejected, they are your LLM gateway, and you can add routing, logging or your own retry rules to them. Ejected packages import each other's copies. If you eject a package after something that imports it, `af eject` updates the earlier copy and keeps your edits.
 
 `af eject` copies the packages to `internal/agentflow/<package>` (choose another place with `--dir`) and records them in `agentflow.json` at the module root. From then on, `af gen` makes generated code import your copies. Their only dependencies are the model SDKs (for the adapters) and `go-kit/errs` (for `afhttp`), so a module that ejects everything doesn't need agentflow as a library at all.
 
