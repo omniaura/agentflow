@@ -10,7 +10,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"strings"
 )
 
 // maxReplyBytes bounds what is read of an answer.
