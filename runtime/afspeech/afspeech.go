@@ -146,9 +146,11 @@ type Limits struct {
 	// MaxBytes is the largest recording, 0 for no limit.
 	MaxBytes int
 	// One attempt may take Attempt, and PerMinute more for each minute of sound.
+	// An Attempt of 0 is DefaultLimits.Attempt; there is no attempt without a limit.
 	Attempt   time.Duration
 	PerMinute time.Duration
-	// AttemptUnknown is for one attempt when the length is unknown.
+	// AttemptUnknown is for one attempt when the length is unknown. 0 is
+	// DefaultLimits.AttemptUnknown.
 	AttemptUnknown time.Duration
 	// All attempts together, and Options.HasSpeech, may take one full attempt and
 	// Extra. An earlier deadline of the caller's context always wins.
@@ -230,6 +232,12 @@ type Client struct {
 func New(t Transcriber, o Options) *Client {
 	if o.Limits == (Limits{}) {
 		o.Limits = DefaultLimits
+	}
+	if o.Limits.Attempt <= 0 {
+		o.Limits.Attempt = DefaultLimits.Attempt
+	}
+	if o.Limits.AttemptUnknown <= 0 {
+		o.Limits.AttemptUnknown = DefaultLimits.AttemptUnknown
 	}
 	return &Client{transcriber: t, options: o}
 }

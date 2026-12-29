@@ -309,6 +309,25 @@ func TestTimeLimits(t *testing.T) {
 	}
 }
 
+// Setting one limit must not leave an attempt without any time.
+func TestLimitsLeftOutHaveTime(t *testing.T) {
+	for _, tc := range []struct{ length, took time.Duration }{
+		{5 * time.Second, DefaultLimits.Attempt},
+		{0, DefaultLimits.AttemptUnknown},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			rec := recording()
+			rec.Duration = tc.length
+			start := time.Now()
+			f := &fake{answers: []answer{{takes: time.Hour}}}
+			_, err := New(f, Options{Limits: Limits{MaxBytes: 100}}).Transcribe(t.Context(), Request{Recording: rec, Routes: []Route{first}})
+			if took := time.Since(start); took != tc.took || !errors.Is(err, ErrTimeout) {
+				t.Errorf("length %v: %v after %v, want %v", tc.length, err, took, tc.took)
+			}
+		})
+	}
+}
+
 func TestCallerStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
