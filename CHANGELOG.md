@@ -4,6 +4,7 @@
 
 ### Features
 
+* **runtime:** `afboard`, the rules for a task board agents share: blockers without cycles, what is ready to start, and claims that run out unless renewed.
 * **agent:** coding agents. `.computer` (or `.computer virtual [size [files]]`) gives an agent a `Computer afcomputer.Computer`, and the Pi-style built-ins `read`, `write`, `edit`, `bash`, `ls`, `grep` and `glob` (all of them: `.tools coding`) run on it. `bash` is offered only when the computer is an `afcomputer.Shell`. Subagents with `.computer` share their caller's computer. New lint error AF014 for a coding built-in without `.computer`; LSP completion and hover for both.
 * **runtime:** `afcomputer`, with `Local` (a directory whose file tools are jailed to it, with a process-group-killed, env-allowlisted, non-login bash that runs as the host user and is not sandboxed) and `Virtual` (in memory), the coding tool funcs generated code calls, and `afcomputer/conformance.Run` for host sandboxes.
 

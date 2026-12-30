@@ -1448,6 +1448,21 @@ if ok {
 
 A lone message after a quiet channel waits a random delay between `LoneDelayMin` and `LoneDelayMax`. A burst waits until the channel pauses for `Debounce`; debouncing never postpones it past `MaxWait` from its first message, though the rate limits below can. One turn gets at most `MaxBatch` messages, the newest; `Batch.Dropped` counts the rest. A newer message a person wrote from the watched account (`Self`) marks everything before it handled, while the agent's own posts (`Echo`) are skipped without clearing what it has not seen. Primed history stays handled by time, even after the ID cache evicts it. Turns are spaced by `MinInterval` and capped at `MaxPerHour`. `State` is JSON, so a host can store it per channel and resume after a restart. The package does no I/O.
 
+### Sharing a task board between agents
+
+`runtime/afboard` holds the rules for one board several agents work from: what blocks what, what is ready to start, and who is working on it. You keep the board in your own storage, and the package decides:
+
+```go
+err := blockers.Check(task, blocker)            // ErrSelf or ErrCycle: no task in a cycle could ever start
+ready := afboard.Ready(tasks, blockers, now)    // nothing unfinished blocks it and nobody holds it
+claim, err := afboard.DefaultLease.Take(task, blocked, uuid.NewString(), now, 0) // ErrHeld, ErrBlocked, ErrFinished
+claim, err = afboard.DefaultLease.Renew(task, claim.ID, now, 0)                  // ErrClaimLost after a takeover
+```
+
+Readiness is worked out, never stored, so finishing a task frees the tasks behind it. A claim lasts 30 minutes unless you ask for 1 minute to 4 hours. The holder renews it while it works, and a claim nobody renews runs out, so a crashed agent never keeps a task for good. Every claim gets a new ID, so two agents acting as the same user can't renew or release each other's claims. A task somebody started without a claim is not ready until they move it back.
+
+The package does no I/O and takes no locks. Hold the task's row locked from reading it until its claim is stored, and hold one lock per board while adding a blocker, because two blockers added at once can close a cycle together.
+
 ### Embeddings
 
 `runtime/afembed` turns texts into vectors for search. Most embedding models want a question written differently from a stored text, and vectors from two models, or from one model cut to two lengths, can't be compared, although nothing fails when they are:
