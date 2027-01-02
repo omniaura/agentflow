@@ -1461,6 +1461,20 @@ space := e.Model().Space() // "embeddinggemma-2/768": store it with each vector,
 
 `OpenAI` works with any OpenAI-compatible `/embeddings` route, such as llama.cpp, vLLM and most hosts. `Google` calls Gemini's `embedContent`. For another model, fill in `afembed.Model` with the prompts from its model card. Every answer is checked before you get it: one vector per text, in order, long enough, and neither zero nor NaN. The vectors are cut to `Dims` and have length 1. Errors never contain your texts. The package doesn't retry; `StatusError` says whether trying again makes sense and how long the server asked you to wait.
 
+### Accounts on a profile: claimed or proven
+
+Anybody who controls a profile can write any address on it. `runtime/afidentity` keeps that apart from an address whose holder confirmed it:
+
+```go
+networks := afidentity.Networks{"ethereum": afidentity.EVM(), "solana": afidentity.Solana(), "bitcoin": afidentity.Bitcoin()}
+address, err := networks.Normalize("ethereum", typed) // checks the format and checksum; the entry is Claimed
+message, err := afidentity.Statement{Domain: "example.org", Account: userID, Label: "@alice", Address: address, Nonce: nonce, ExpiresAt: soon}.Message()
+// store message, let the wallet sign it, then check the signature against what you stored
+err = networks.Verify("ethereum", address, message, afidentity.Proof{Signature: signature}) // nil: Proven
+```
+
+The message is one line that names the profile, the address and the site, so it can be signed in a browser wallet or copied to an offline machine. `EVM` checks `personal_sign` signatures and `Solana` ed25519 ones. `Bitcoin` checks addresses only. Add a `Network` of your own for other chains. The package makes no requests and stores nothing: keep the message, accept it once, and drop `Proven` when the address changes.
+
 ### Difficulty-based cache-aware model routing
 
 `runtime/afrouter.DifficultyRouter` maps a single ordered difficulty level onto concrete `(model, reasoning_effort)` pairs while keeping the model sticky across a hot provider prompt cache:
